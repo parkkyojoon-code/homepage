@@ -25,13 +25,16 @@ function summary(settings) {
   }
 }
 
-// Bootstrap one private listing before the web admin is deployed. Use the same
-// validator, revision check and storage as the administrator. No student reads.
-async function saveInitialDraft(db,input,config,rosterFile) {
-  const settings=operonSettings(input.settings)
+// Before the web administrator is deployed, allow only the initial draft or
+// one additional campus. A stale snapshot must not overwrite another edit.
+async function writePrivateDraft(db,input,config,rosterFile,append) {
+  const expected=operonSettings(input.settings)
+  const settings=append ? operonSettings({...expected,classes:[...expected.classes,input.campus]}) : expected
   const catalog=catalogSchema.parse(input.catalog)
   const discord=discordSettings(config)
   const [lecture]=catalog.lectures
+  if(append && expected.classes.some(c=>c.campus===settings.classes.at(-1).campus))
+    throw Error('DRAFT_CAMPUS_EXISTS')
   if(!rosterFile || !isDeepStrictEqual(settings.offlineLectureIds,[settings.lectureId]) ||
     !canSelectLessons(lecture.lessons,false))throw Error('INVALID_DRAFT')
   const offer=makeOperon(settings,catalog,false)
@@ -40,24 +43,40 @@ async function saveInitialDraft(db,input,config,rosterFile) {
   return automationTransaction(db,async()=>{
     await db.query("SET LOCAL lock_timeout='5s'")
     const ready=await db.query(`SELECT singleton FROM regular27.intake WHERE singleton
-      AND roster_imported_at IS NOT NULL AND roster_file=$1 AND offer IS NULL FOR UPDATE`,[rosterFile])
+      AND roster_imported_at IS NOT NULL AND roster_file=$1 AND (offer IS NOT NULL)=$2 FOR UPDATE`,[rosterFile,append])
     if(ready.rows.length!==1)throw Error('DRAFT_NOT_EMPTY_OR_NOT_READY')
-    await saveOperon(db,null,offer,false)
+    let revision=null
+    if(append){
+      const {current}=await readOperon(db)
+      if(!current || current.offer.webPublished!==false || current.tenantId!==catalog.tenantId ||
+         !isDeepStrictEqual(current.settings,expected))throw Error('DRAFT_MISMATCH')
+      revision=current.offer.revision
+    }
+    await saveOperon(db,revision,offer,false)
     const {current}=await readOperon(db)
     if(!current || current.offer.webPublished!==false || current.offer.revision!==offer.revision ||
        current.tenantId!==catalog.tenantId || !isDeepStrictEqual(current.settings,settings))
       throw Error('DRAFT_MISMATCH')
-    return {scope:'regular27-draft',published:false,...summary(current.settings)}
+    return {scope:append?'regular27-campus':'regular27-draft',published:false,...summary(current.settings)}
   })
+}
+
+function saveInitialDraft(db,input,config,rosterFile) {
+  return writePrivateDraft(db,input,config,rosterFile,false)
+}
+function addDraftCampus(db,input,config,rosterFile) {
+  return writePrivateDraft(db,input,config,rosterFile,true)
 }
 
 // The operator obtains only the selected course through the homepage's
 // authenticated read-only catalog. No LMS credentials are copied to this job.
 function readDraft(raw,file) {
   const input=JSON.parse(raw)
+  if(input?.action==='add-campus' ? !input.campus : input?.action!==undefined || input?.campus!==undefined)
+    throw Error('INVALID_DRAFT')
   const now=Date.now()
   if(!file || input.file!==file || !Number.isSafeInteger(input.until) ||
     input.until<=now || input.until>now+1800000)throw Error('DRAFT_EXPIRED')
   return input
 }
-module.exports={saveInitialDraft,readDraft,summary}
+module.exports={saveInitialDraft,addDraftCampus,readDraft,summary}

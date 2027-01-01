@@ -8,12 +8,12 @@ const {insertJanuary,rosterTargets}=require('../.regular-build/lib/regular/worke
 const {automationTransaction}=require('../.regular-build/lib/daechion/automation-store.js')
 const {run}=require('./regular-discord.cjs')
 const {readOperon}=require('../.regular-build/lib/regular/operon.js')
-const {saveInitialDraft,readDraft,summary}=require('./regular-operon-draft.cjs')
+const {saveInitialDraft,addDraftCampus,readDraft,summary}=require('./regular-operon-draft.cjs')
 
 const migrations=['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery']
 const role='regular27_discord'
 const safe=new Set(['INVALID_TARGET','UNSAFE_SETUP','EXISTING_SCHEMA_OR_ROLE','INVALID_INITIAL_ROSTER',
-  'DRAFT_MAPPING','DRAFT_NOT_EMPTY_OR_NOT_READY','DRAFT_MISMATCH','INVALID_DRAFT','DRAFT_EXPIRED',
+  'DRAFT_MAPPING','DRAFT_NOT_EMPTY_OR_NOT_READY','DRAFT_MISMATCH','INVALID_DRAFT','DRAFT_EXPIRED','DRAFT_CAMPUS_EXISTS',
   'REGULAR_ROSTER_READ_UNCONFIRMED','WRONG_DATABASE','UNEXPECTED_ACCESS','SCHEMA_INCOMPLETE','ROSTER_READ_EXPIRED'])
 function guard(ok,reason='UNSAFE_SETUP') {
   if(!ok)throw Error(reason)
@@ -115,7 +115,9 @@ async function execute(env){
     guard(target.name===name,'WRONG_DATABASE')
     if(draft){
       await assertScope(db)
-      return await saveInitialDraft(db,readDraft(draft,file),JSON.parse(env.REGULAR27_DISCORD_CONFIG),file)
+      const input=readDraft(draft,file)
+      const save=input.action==='add-campus'?addDraftCampus:saveInitialDraft
+      return await save(db,input,JSON.parse(env.REGULAR27_DISCORD_CONFIG),file)
     }
     if(setup){
       const january=rosterTargets(file,env.REGULAR27_MONTH_GIDS)['2027-01']
