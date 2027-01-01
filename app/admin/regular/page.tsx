@@ -2,9 +2,10 @@
 
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { ArrowLeft, CheckCircle2, ChevronDown, RefreshCw } from 'lucide-react'
 import type { DiscordView } from '@/lib/regular/discord-contract'
+import { watchVisibleStatus } from '@/lib/regular/visible-status'
 
 interface ClassOption {
   classId: string
@@ -59,6 +60,7 @@ const welcomeStatus = {
 }
 
 const koreaTime = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', dateStyle: 'short', timeStyle: 'short' })
+const boardTime = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', timeStyle: 'medium', hour12: false })
 const checkedTime = (value: string) => Number.isFinite(Date.parse(value)) ? koreaTime.format(new Date(value)) : '시각 미확인'
 
 interface Registration {
@@ -129,10 +131,10 @@ const disabledMessage = '정규반 등록 기능이 아직 열리지 않았습�
 const sheetStatus = { pending: '반영 대기', synced: '반영 완료', review: '확인 필요' }
 const monthLabel = (month: string) => `${month.slice(0, 4)}년 ${Number(month.slice(5))}월`
 const displayPhone = (phone: string) => phone.replace(/^(010)(\d{4})(\d{4})$/, '$1-$2-$3')
-const initial = { course: '', name: '', studentPhone: '', guardianPhone: '', checkedBy: '', reference: '', paidOn: '', amount: '', paid: false }
+const initial = { course: '', courseLabel: '', name: '', studentPhone: '', guardianPhone: '', checkedBy: '', reference: '', paidOn: '', amount: '', paid: false }
 
 // Keep the one-time URL out of the registration list and discard it when the dialog closes.
-function DiscordLinkDialog({ row, dismiss }: { row: Registration; dismiss: (reload: boolean) => void }) {
+function DiscordLinkDialog({ row, dismiss }: { row: Registration; dismiss: () => void }) {
   const router = useRouter()
   const dialog = useRef<HTMLDialogElement>(null)
   const request = useRef<AbortController | null>(null)
@@ -196,7 +198,7 @@ function DiscordLinkDialog({ row, dismiss }: { row: Registration; dismiss: (relo
     }
   }
 
-  return <dialog ref={dialog} aria-labelledby="link-title" onClose={() => dismiss(!!issued || !!error)}
+  return <dialog ref={dialog} aria-labelledby="link-title" onClose={dismiss}
     onCancel={event => { if (sending) event.preventDefault() }}>
     <h2 id="link-title">디스코드 전용 링크 {reissue ? '재발급' : '발급'}</h2>
     <strong>{row.studentName} · {row.studentKey}</strong>
@@ -254,7 +256,9 @@ export default function RegularAdminPage() {
   const visible = board?.registrations.filter(registrationFilters[filter]) ?? []
   const [linkTarget, setLinkTarget] = useState<Registration | null>(null)
   const [loadError, setLoadError] = useState('')
-  const [revision, setRevision] = useState(0)
+  const [updatedAt, setUpdatedAt] = useState('')
+  const [refreshing, setRefreshing] = useState(false)
+  const activeRead = useRef<AbortController | null>(null)
   const [draft, setDraft] = useState(initial)
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null)
   const [saved, setSaved] = useState<{ id: string; duplicate: boolean } | null>(null)
@@ -263,40 +267,78 @@ export default function RegularAdminPage() {
   const [uncertain, setUncertain] = useState(false)
   const [saving, setSaving] = useState(false)
   const submitting = useRef(false)
+  const paused = !!confirmation || saving || !!linkTarget
+  const savedId = saved?.id
 
-  useEffect(() => {
+  const cancelRead = useCallback(() => {
+    activeRead.current?.abort()
+    activeRead.current = null
+  }, [])
+
+  const refresh = useCallback(async () => {
+    if (paused || submitting.current || activeRead.current) return
     const controller = new AbortController()
-    async function load() {
-      try {
-        const res = await fetch(endpoint, { cache: 'no-store', signal: controller.signal })
+    activeRead.current = controller
+    setRefreshing(true)
+    const timer = window.setTimeout(() => controller.abort(), 20000)
+    try {
+      const res = await fetch(endpoint, { cache: 'no-store', signal: controller.signal })
+      if (activeRead.current !== controller) return
+      controller.signal.throwIfAborted()
+      if (res.status === 401 || res.status === 404) {
+        setBoard(null)
+        setUpdatedAt('')
+        setDraft(initial)
+        setSaved(null)
+        setError('')
         if (res.status === 401) return router.replace('/admin')
-        if (res.status === 404) return setLoadError(disabledMessage)
-        const data = await res.json()
-        if (controller.signal.aborted) return
-        if (!res.ok || !Array.isArray(data?.classes) || !Array.isArray(data?.registrations)) {
-          setLoadError(data?.error || '정규반 목록을 불러오지 못했습니다.')
-          return
-        }
-        setBoard(data)
-      } catch {
-        if (!controller.signal.aborted) setLoadError('정규반 목록을 불러오지 못했습니다. 잠시 뒤 다시 시도해 주세요.')
+        return setLoadError(disabledMessage)
+      }
+      const data = await res.json()
+      if (activeRead.current !== controller) return
+      controller.signal.throwIfAborted()
+      if (!res.ok || !Array.isArray(data?.classes) || !Array.isArray(data?.registrations)) {
+        setLoadError(data?.error || '정규반 목록을 불러오지 못했습니다.')
+        return
+      }
+      const next: Board = data
+      if (savedId && !next.registrations.some(item => item.id === savedId)) {
+        setLoadError('저장된 학생이 조회 목록에 아직 없습니다. 다시 등록하지 말고 목록을 새로고침해 주세요.')
+        return
+      }
+      setDraft(previous => {
+        if (!previous.course || next.classes.some(c => c.classId === previous.course && c.label === previous.courseLabel)) return previous
+        return { ...previous, course: '' }
+      })
+      setBillingOpen(open => open ?? next.billing?.some(bill => bill.status === 'review'))
+      setBoard(next)
+      setUpdatedAt(boardTime.format(new Date()))
+      setLoadError('')
+    } catch {
+      if (activeRead.current === controller) setLoadError('정규반 목록을 불러오지 못했습니다. 잠시 뒤 다시 시도해 주세요.')
+    } finally {
+      window.clearTimeout(timer)
+      if (activeRead.current === controller) {
+        activeRead.current = null
+        setRefreshing(false)
       }
     }
-    void load()
-    return () => controller.abort()
-  }, [revision, router])
+  }, [paused, router, savedId])
 
-  function refresh() {
-    if (confirmation || submitting.current) return
-    setBoard(null)
-    setLoadError('')
-    setDraft(previous => ({ ...previous, course: '' }))
-    setRevision(value => value + 1)
-  }
+  useEffect(() => {
+    if (paused) return
+    // Read again after saving or closing a dialog, including any service updates.
+    void refresh()
+    const stop = watchVisibleStatus(() => { void refresh() }, { intervalMs: 60000 })
+    return () => {
+      stop()
+      cancelRead()
+    }
+  }, [paused, refresh, cancelRead])
 
   function review(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const course = board?.classes.find(item => item.classId === draft.course)
+    const course = board?.classes.find(item => item.classId === draft.course && item.label === draft.courseLabel)
     const name = draft.name.trim().replace(/\s+/g, ' ')
     const studentPhone = draft.studentPhone.replace(/[ -]/g, '')
     const guardianPhone = draft.guardianPhone.replace(/[ -]/g, '') || null
@@ -309,6 +351,7 @@ export default function RegularAdminPage() {
       return setError('연락처는 010으로 시작하는 11자리 번호를 입력해 주세요.')
     }
     if (studentPhone === guardianPhone) return setError('학생과 보호자 번호가 같으면 보호자 연락처를 비워 주세요.')
+    cancelRead()
     setError('')
     setConfirmation({
       key: crypto.randomUUID(), checkedBy, course, student: { name, studentPhone, guardianPhone },
@@ -335,6 +378,8 @@ export default function RegularAdminPage() {
       if (res.status === 404) {
         setLoadError(disabledMessage)
         setBoard(null)
+        setUpdatedAt('')
+        setDraft(initial)
         setConfirmation(null)
         setUncertain(false)
         return
@@ -357,8 +402,6 @@ export default function RegularAdminPage() {
       setConfirmation(null)
       setUncertain(false)
       setDraft(initial)
-      // Optional service statuses come from the read-only board.
-      setRevision(value => value + 1)
     } catch {
       // Keep the exact request and key while the server may have committed the registration.
       setUncertain(true)
@@ -374,14 +417,17 @@ export default function RegularAdminPage() {
       <nav>
         <Link href="/admin/dashboard"><ArrowLeft size={16} aria-hidden /> 대시보드</Link>
         <Link href="/admin/regular/operon">오페론 상품 설정</Link>
-        <button type="button" disabled={!!confirmation || (!board && !loadError)} onClick={refresh}>
+        <button type="button" disabled={paused || refreshing} onClick={refresh}>
           <RefreshCw size={14} aria-hidden /> 목록 새로고침
         </button>
       </nav>
       <h1>정규반 최초 등록</h1>
       <p>현장에서 등록한 학생은 수강을 확정한 날짜가 속한 달의 명단에 기록합니다. 다음 달부터는 실장님이 직접 청구합니다.</p>
 
-      {loadError && <p role="alert">{loadError}</p>}
+      {board && updatedAt && <p className="updated">
+        목록 갱신 {updatedAt} (한국 시간) · {paused ? '등록 확인이나 링크 발급 중에는 자동 갱신을 잠시 멈춥니다.' : '이 화면을 보는 동안 1분마다 갱신합니다.'}
+      </p>}
+      {loadError && <p role="alert">{loadError}{board && ' 이전 목록을 표시하고 있습니다.'}</p>}
       {!board && !loadError && <p role="status">수업과 등록 내역을 불러오는 중입니다.</p>}
       {board && <>
         {board.billing && <section aria-labelledby="billing-title" className="billing">
@@ -463,15 +509,21 @@ export default function RegularAdminPage() {
                 </button>
               </div>
             </>
-          ) : !board.classes.length ? (
+          ) : !board.classes.length && draft === initial ? (
             <p role="status">등록 가능한 현강 반이 없습니다. 수업 설정에서 반과 공개 상태를 확인해 주세요.</p>
           ) : (
             <form onSubmit={review} autoComplete="off">
               <label>수강 반
-                <select required value={draft.course} onChange={e => setDraft({ ...draft, course: e.target.value })}>
+                <select required value={draft.course} onChange={e => {
+                  const course = board.classes.find(item => item.classId === e.target.value)
+                  setDraft({ ...draft, course: course?.classId ?? '', courseLabel: course?.label ?? '' })
+                }}>
                   <option value="">현강 반을 선택해 주세요</option>
                   {board.classes.map(c => <option key={c.classId} value={c.classId}>{c.label}</option>)}
                 </select>
+                {!board.classes.length
+                  ? <span role="status">등록 가능한 현강 반이 없습니다. 수업 설정에서 반과 공개 상태를 확인해 주세요.</span>
+                  : !draft.course && draft.courseLabel && <span role="status">반 정보가 변경되었습니다. 수강 반을 다시 선택해 주세요.</span>}
               </label>
               <div className="fields">
                 <label>학생 이름<input required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></label>
@@ -497,7 +549,7 @@ export default function RegularAdminPage() {
                 <input required maxLength={40} value={draft.checkedBy} placeholder="직접 확인한 담당자 본인의 이름" onChange={e => setDraft({ ...draft, checkedBy: e.target.value })} />
               </label>
               {error && <p role="alert">{error}</p>}
-              <button className="primary" type="submit">등록 내용 확인</button>
+              <button className="primary" type="submit" disabled={!board.classes.length}>등록 내용 확인</button>
             </form>
           )}
         </section>
@@ -546,8 +598,8 @@ export default function RegularAdminPage() {
                       <p data-shipping={item.card.shipping}>교재 {textbookLabel(item.card)}</p>
                     </>}
                     {item.welcome && <p data-welcome={item.welcome.status}>첫 안내 문자 {welcomeStatus[item.welcome.status]}</p>}
-                    {item.discord?.canIssue && <button type="button" className="link-button" disabled={!!confirmation}
-                      onClick={() => setLinkTarget(item)}>
+                    {item.discord?.canIssue && <button type="button" className="link-button" disabled={paused || !!loadError}
+                      onClick={() => { cancelRead(); setLinkTarget(item) }}>
                       전용 링크 {reissueLink(item.discord) ? '재발급' : '발급'}
                     </button>}
                   </div>
@@ -563,14 +615,7 @@ export default function RegularAdminPage() {
           </>}
         </section>
       </>}
-      {linkTarget && <DiscordLinkDialog row={linkTarget} dismiss={reload => {
-        setLinkTarget(null)
-        if (reload) {
-          setBoard(null)
-          setLoadError('')
-          setRevision(value => value + 1)
-        }
-      }} />}
+      {linkTarget && <DiscordLinkDialog row={linkTarget} dismiss={() => setLinkTarget(null)} />}
       <style jsx>{`
         main { max-width: 840px; margin: auto; padding: 34px 20px 80px; font-size: 15px; color-scheme: dark; word-break: keep-all; overflow-wrap: anywhere; }
         nav, .actions, .choices, button, nav :global(a), .result { display: flex; align-items: center; gap: 8px; }
@@ -581,6 +626,8 @@ export default function RegularAdminPage() {
         p, dt { color: #aab5c8; font-size: 14px; font-weight: 400; }
         section { margin-top: 24px; border: 1px solid #ffffff1f; background: #ffffff0a; border-radius: 18px; padding: 26px; }
         .hint { margin-bottom: 22px; }
+        .updated { margin-top: 8px; font-size: 13px; font-variant-numeric: tabular-nums; }
+        label [role=status] { color: #ffcf85; }
         label, legend { font-size: 14px; font-weight: 600; }
         label { display: grid; gap: 7px; min-width: 0; }
         input, select, button { border: 1px solid #ffffff30; border-radius: 10px; background: #0b111c; color: #fff; font: inherit; }

@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs'
 import { PGlite } from '@electric-sql/pglite'
 import { adminBoard, confirmOnsite, previewWeb, registerWeb, readReceiptStatus } from '../.regular-build/lib/regular/ledger.js'
 import { runNextWelcome } from '../.regular-build/lib/regular/welcome.js'
+import { discordStudent } from '../.regular-build/lib/regular/discord-http.js'
 import { solapiReadyProvider } from '../.regular-build/lib/daechion/ready-message.js'
 import { syncCards } from '../.regular-build/lib/regular/cards.js'
 import { regularAdmin } from '../.regular-build/lib/regular/admin-http.js'
@@ -28,13 +29,16 @@ describe('오페론 최초 안내와 학생카드', () => {
   const admin = { enabled: true, origin, discordSheet: sheet, followup: true, authed: async () => true, run: fn => fn(db) }
   const messages = []
   const accepted = { accepted: true, messageId: 'fixture-accepted' }
-  function run(scope = batch, reply = async () => accepted, config = settings) {
+  const webPorts = { ...settings, enabled:true, followup:true, clientId:'100000000000000001',clientSecret:'fixture',
+    cardUrl:'https://forms.gle/Testing12345',run:fn=>fn(db),fetch:async()=>{throw Error('unexpected OAuth')} }
+  const webCheck = (url,init) => discordStudent(new Request(url,init),webPorts)
+  function run(scope = batch, reply = async () => accepted, config = settings, check = webCheck) {
     return runNextWelcome(db, {
       async send(message) {
         messages.push(message)
         return reply(message)
       },
-    }, config, scope)
+    }, config, scope, check)
   }
   before(async () => {
     for (const file of ['001_initial.sql', '002_billing.sql', '003_lms.sql', '004_discord.sql', '005_welcome.sql'])
@@ -62,6 +66,54 @@ describe('오페론 최초 안내와 학생카드', () => {
     })
     return { registrationId: registration.id, studentKey: registration.studentKey }
   }
+  it('웹과 안내 설정이 다르거나 연결이 끊기면 전용 링크를 소진하지 않고 복구 후 한 번만 보낸다',async()=>{
+    const target=await onsite()
+    const blocked=async check=>assert.rejects(run(target,undefined,settings,check),/^Error: WELCOME_WEB_NOT_READY$/)
+    for (const change of [
+      {enabled:false},{clientSecret:''},{clientId:''},{followup:false},{sheetId:'wrong-roster'},
+      {cardUrl:'https://docs.google.com/forms/d/editor/edit'},
+      {notionUrl:undefined},{notionUrl:settings.notionUrl.replace('guide','outdated')},
+    ]) await blocked((url,init)=>discordStudent(new Request(url,init),{...webPorts,...change}))
+    await blocked(async()=>{throw Error('network-private')})
+    await blocked(async()=>new Response(null,{status:204}))
+    await blocked(async()=>new Response('login page'))
+    await blocked((url,init)=>webCheck(url,{...init,body:JSON.stringify({...JSON.parse(init.body),roster:'X'.repeat(43)})}))
+    assert.equal(messages.length,0)
+    for (const table of ['discord_links','discord_sessions','welcome_messages']) {
+      assert.equal((await db.query('SELECT 1 FROM regular27.'+table)).rows.length,0)
+    }
+    let checks=0
+    const recover=()=>run(target,undefined,settings,async(url,init)=>{
+      checks++
+      assert.equal(url,origin+'/api/regular/discord')
+      assert.equal(init.redirect,'error')
+      assert.equal(init.credentials,'omit')
+      const body=JSON.parse(init.body)
+      assert.deepEqual(Object.keys(body).sort(),['action','guide','roster'])
+      assert.equal(body.action,'readiness')
+      for (const value of [student.studentPhone,student.name,sheet,target.registrationId,settings.notionUrl]) {
+        assert.ok(!init.body.includes(value))
+      }
+      const response=await webCheck(url,init)
+      assert.equal(response.headers.get('set-cookie'),null)
+      assert.equal(await response.text(),'')
+      return response
+    })
+    assert.equal(await recover(),'accepted')
+    assert.equal(await recover(),'empty')
+    assert.equal(checks,1)
+    assert.equal(messages.length,1)
+  })
+
+  it('사전 확인 도중 담당자가 링크를 먼저 발급하면 발송을 건너뛴다',async()=>{
+    const target=await onsite()
+    assert.equal(await run(target,undefined,settings,async(url,init)=>{
+      await issueDiscord(db,target.registrationId,target.studentKey,false)
+      return webCheck(url,init)
+    }),'empty')
+    assert.equal(messages.length,0)
+    assert.equal((await board()).registrations[0].welcome.status,'manual')
+  })
   async function web(classId = 'online') {
     const request = randomUUID()
     const input = { student, classId, payerPhone }
@@ -347,14 +399,14 @@ describe('오페론 최초 안내와 학생카드', () => {
         return Response.json({groupInfo:{count:{registeredSuccess:1,registeredFailed:0}},
           messageList:[{messageId:'mock-sms',statusCode:'2000',customFields:{pkjmathReceiptId:randomUUID()}}]})
       }})
-    assert.equal(await runNextWelcome(db,provider,settings,target),'review')
+    assert.equal(await runNextWelcome(db,provider,settings,target,webCheck),'review')
     assert.equal(payload.allowDuplicates,false)
     assert.equal(payload.messages.length,1)
     assert.equal(payload.messages[0].to,student.studentPhone)
     assert.equal(payload.messages[0].type,'LMS')
     assert.ok(payload.messages[0].text.includes('현장'))
     assert.ok(Buffer.byteLength(payload.messages[0].text,'utf8')<=2000)
-    assert.equal(await runNextWelcome(db,provider,settings,target),'empty')
+    assert.equal(await runNextWelcome(db,provider,settings,target,webCheck),'empty')
   })
 
   it('카드 조회가 실패하거나 오래되면 기존 미제출 표시를 조회 대기로 바꾸고 복구 후 새 결과를 표시한다', async () => {

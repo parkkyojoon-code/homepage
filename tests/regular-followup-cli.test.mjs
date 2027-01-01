@@ -68,6 +68,29 @@ test('두 작업자의 check는 각자의 설정과 DB만 확인하고 발송·�
   await assert.rejects(run(once,ready,{provider:{},withClient:fn=>fn({query:async()=>({rows:[{name:'other'}]})})}),/DATABASE_MISMATCH/)
 })
 
+test('안내 사전 점검은 문자 설정이나 발송 권한 없이 학생용 웹과 명단만 확인한다',async()=>{
+  const args=['welcome','preflight','fixture']
+  const config={...env,REGULAR27_WELCOME_GUIDE_REVIEWED:'true'}
+  let checked=0
+  const deps={
+    withClient:fn=>fn({query:async sql=>{
+      assert.match(sql,/^SELECT /)
+      return {rows:[{name:'fixture',db:'fixture',imported:'123.45'}]}
+    }}),
+    fetch:async(url,init)=>{
+      checked++
+      assert.equal(url,env.REGULAR27_ORIGIN+'/api/regular/discord')
+      assert.equal(JSON.parse(init.body).action,'readiness')
+      return new Response(null,{status:204,headers:{'X-Regular-Welcome':'ready-v1'}})
+    },
+  }
+  await assert.rejects(run(args,env,deps),/GUIDE_NOT_VERIFIED/)
+  await assert.rejects(run([...args,'other'],config,deps),/INVALID_COMMAND/)
+  await assert.rejects(run(['cards','preflight','fixture'],config,deps),/INVALID_COMMAND/)
+  assert.deepEqual(await run(args,config,deps),{welcome:'web_checked'})
+  assert.equal(checked,1)
+})
+
 test('학생카드 전용 연결은 지정 파일 외 조회와 변경 요청을 네트워크 전에 거절한다',async()=>{
   const api=cardApi(credentials,config.spreadsheetId)
   const path='/spreadsheets/'+config.spreadsheetId+'?fields=spreadsheetId'

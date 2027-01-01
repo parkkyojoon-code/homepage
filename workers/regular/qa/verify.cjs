@@ -14,6 +14,8 @@ const {sendNextBill,pollNextPayment} = require('../../../.regular-build/lib/regu
 const {run} = require('../../../scripts/regular-followup.cjs')
 const {cardConfig} = require('../../../.regular-build/lib/regular/card-reader.js')
 const {regularAdmin} = require('../../../.regular-build/lib/regular/admin-http.js')
+const {discordStudent} = require('../../../.regular-build/lib/regular/discord-http.js')
+const {runNextWelcome} = require('../../../.regular-build/lib/regular/welcome.js')
 const {syncCards} = require('../../../.regular-build/lib/regular/cards.js')
 const dbName = 'regular27_qa'
 const origin = 'https://regular.example.test'
@@ -33,6 +35,69 @@ function getOnly(file,token) {
   }}
 }
 
+// Use the real dispatch reservation and student endpoint, but no live sender,
+// real OAuth client or HTTP requests. Each student keeps a separate cookie.
+function mockWelcome(db) {
+  const settings={origin,sheetId:target.spreadsheetId,
+    notionUrl:'https://example.notion.site/guide-0123456789abcdef0123456789abcdef'}
+  const ports={...settings,enabled:true,followup:true,cardUrl:'https://forms.gle/Testing12345',
+    clientId:'100000000000000001',clientSecret:'fixture',run:fn=>fn(db),
+    fetch:async()=>{throw Error('unexpected network')}}
+  const outbox=[]
+  const next=()=>runNextWelcome(db,{async send(message) {
+    outbox.push(message)
+    return {accepted:true,messageId:'fixture-'+outbox.length}
+  }},settings,{from:'2001-01-01T00:00:00Z'},(url,init)=>discordStudent(new Request(url,init),ports))
+  async function empty() {
+    const count=outbox.length
+    assert.equal(await next(),'empty')
+    assert.equal(outbox.length,count)
+  }
+  async function open(phone,online) {
+    const count=outbox.length
+    assert.equal(await next(),'accepted')
+    assert.equal(outbox.length,count+1)
+    const message=outbox[count]
+    assert.ok(message.phone===phone)
+    assert.ok(message.text.includes(online?'교재 배송지':'수업 현장'))
+    const urls=message.text.match(/https?:\/\/\S+/g)??[]
+    assert.equal(urls.length,2)
+    assert.ok(urls.includes(settings.notionUrl))
+    const link=new URL(urls.find(url=>url!==settings.notionUrl))
+    assert.ok(link.origin+link.pathname+link.search===origin+'/regular/discord')
+    assert.ok(/^#link=[A-Za-z0-9_-]{43}$/.test(link.hash))
+    const token=link.hash.slice(6)
+    let cookie
+    async function post(body) {
+      const response=await discordStudent(new Request(origin+'/api/regular/discord',{
+        method:'POST',headers:{origin,'Content-Type':'application/json',...(cookie?{cookie}:{})},
+        body:JSON.stringify(body),
+      }),ports)
+      assert.equal(response.status,200)
+      assert.match(response.headers.get('cache-control')??'',/no-store/)
+      if (body.action==='open') {
+        const set=response.headers.get('set-cookie')??''
+        assert.ok(/^__Host-regular27_discord=[\w-]{43};/.test(set) && set.includes('HttpOnly; Secure'))
+        cookie=set.split(';')[0]
+      }
+      const view=await response.json()
+      const serialized=JSON.stringify(view)
+      assert.ok(!/010[ -]?\d{4}[ -]?\d{4}|phone|guardian|address|receiptId/i.test(serialized))
+      assert.ok(!serialized.includes(token) && !serialized.includes(cookie.split('=')[1]))
+      assert.equal(view.status,'login')
+      assert.equal(view.notionUrl,settings.notionUrl)
+      assert.equal(view.cardUrl,view.card.status==='missing'?ports.cardUrl:undefined)
+      return view
+    }
+    const initial=await post({action:'open',token})
+    assert.equal(initial.lms,'pending')
+    assert.deepEqual(initial.card,{status:'waiting',shipping:online?'pending':'pickup'})
+    await empty()
+    return ()=>post({action:'status'})
+  }
+  return {open,empty}
+}
+
 async function exercise(db,source,api,expectedDb=dbName,watchSubmission=false) {
   if (watchSubmission && !source) throw Error('missing source')
   phase = 'migrations'
@@ -48,17 +113,23 @@ async function exercise(db,source,api,expectedDb=dbName,watchSubmission=false) {
     f.month.push(['R27-00'+i,'검수 명단 '+i])
   }
   assert.equal((await seedJanuary(db,f.api,target)).imported,7)
+  const welcome=mockWelcome(db)
+  await welcome.empty()
   phase = 'registrations'
   const offer=makeOperon({onlineTuition:10000,offlineTuition:20000,textbookFee:1000,lectureId:'10',lessonId:'20',
     offlineLectureIds:['10'],classes:[{classId:'sat',campus:'검수관',schedule:'토요일 오전'}]},
     {tenantId:'fixture',lectures:[{id:'10',name:'검수',opened:true,lessons:[{id:'20',name:'1~4주'}]}]},true)
   await db.query('UPDATE regular27.intake SET offer=$1',[JSON.stringify(offer)])
   const {classes}=await adminBoard(db)
+  const onsiteStudent={name:'가상검수현장',studentPhone:'01000001111',guardianPhone:'01000003333'}
   const {registration}=await confirmOnsite(db,randomUUID(),{
-    student:{name:'가상검수현장',studentPhone:'01000001111',guardianPhone:null},classId:classes[0].classId,
+    student:onsiteStudent,classId:classes[0].classId,
     evidence:{kind:'roster',reference:'검수 명단'},checkedBy:'QA'})
+  phase='onsite-welcome'
+  const onsiteStatus=await welcome.open(onsiteStudent.studentPhone,false)
+  phase='web-payment'
   const input={student:{name:'가상검수온라인',studentPhone:'01000002222',guardianPhone:null},
-    classId:'online',payerPhone:'01000002222'}
+    classId:'online',payerPhone:'01000004444'}
   const {snapshot}=await previewWeb(db,input)
   const {id}=await registerWeb(db,randomUUID(),input,snapshot,{productId:offer.productId,version:offer.revision,agreed:true})
   let bill
@@ -66,26 +137,39 @@ async function exercise(db,source,api,expectedDb=dbName,watchSubmission=false) {
     return {state:'F',billId:bill.billId,amountWon:bill.amountWon,paidAt:new Date().toISOString()}}}
   const selected={registrationId:id,studentKey:'R27-009'}
   assert.equal(await sendNextBill(db,mock,selected),'sent')
+  assert.ok(bill.recipientPhone===input.payerPhone)
+  await welcome.empty()
   await db.query('UPDATE regular27.bills SET next_check=now()')
   assert.equal(await pollNextPayment(db,mock,selected),'paid')
+  phase='web-welcome'
+  const onlineStatus=await welcome.open(input.student.studentPhone,true)
+  const summary={mockWelcome:2,studentSessions:2,duplicateSends:0}
   const board=async()=>{
-    const response=await regularAdmin(new Request(origin),{enabled:true,origin,rosterSheet:target.spreadsheetId,
+    const response=await regularAdmin(new Request(origin),{enabled:true,origin,discordSheet:target.spreadsheetId,
       followup:true,authed:async()=>true,run:fn=>fn(db)})
     assert.equal(response.status,200)
     const rows=(await response.json()).registrations
     assert.equal(rows.length,2)
-    return [selected,registration].map(({studentKey})=>{
+    const views=[await onlineStatus(),await onsiteStatus()]
+    return [selected,registration].map(({studentKey},index)=>{
       const row=rows.find(r=>r.studentKey===studentKey)
       assert.ok(row)
       if (studentKey===selected.studentKey) assert.equal(row.id,id)
+      assert.equal(row.welcome.status,'accepted')
+      assert.equal(row.discord.status,'issued')
+      assert.equal(views[index].classLabel,row.classLabel)
+      assert.equal(views[index].lms,row.lms.status)
+      assert.deepEqual(views[index].card,{status:row.card.status,shipping:row.card.shipping})
       return row.card.status+'/'+row.card.shipping
     })
   }
   phase='card-status'
-  await syncCards(db,target.spreadsheetId,async()=>new Map([
+  assert.deepEqual(await board(),['waiting/pending','waiting/pickup'])
+  const submitted=async()=>new Map([
     [registration.studentKey,{status:'submitted',shipping:'pickup',reason:null}],
     [selected.studentKey,{status:'submitted',shipping:'provided',reason:null}],
-  ]))
+  ])
+  await syncCards(db,target.spreadsheetId,submitted)
   assert.deepEqual(await board(),['submitted/provided','submitted/pickup'])
   await assert.rejects(syncCards(db,target.spreadsheetId,async()=>{throw Error('fixture')}),/CARD_SYNC_UNCONFIRMED/)
   assert.deepEqual(await board(),['waiting/pending','waiting/pickup'])
@@ -95,7 +179,15 @@ async function exercise(db,source,api,expectedDb=dbName,watchSubmission=false) {
       [selected.studentKey,{status:'missing',shipping:'pending',reason:null}],
     ]))
     assert.deepEqual(await board(),['missing/pending','missing/pickup'])
-    return {source:'synthetic'}
+    await syncCards(db,target.spreadsheetId,async()=>new Map([
+      [registration.studentKey,{status:'submitted',shipping:'pickup',reason:null}],
+      [selected.studentKey,{status:'submitted',shipping:'incomplete',reason:null}],
+    ]))
+    assert.deepEqual(await board(),['submitted/incomplete','submitted/pickup'])
+    await syncCards(db,target.spreadsheetId,submitted)
+    assert.deepEqual(await board(),['submitted/provided','submitted/pickup'])
+    await welcome.empty()
+    return {source:'synthetic',...summary,cardQA:'passed',studentRecovery:true}
   }
   phase='sheet-connection'
   const env={REGULAR27_SHEET_ID:target.spreadsheetId,REGULAR27_DATABASE_NAME:expectedDb,
@@ -137,10 +229,10 @@ async function exercise(db,source,api,expectedDb=dbName,watchSubmission=false) {
     assert.equal(after.prior,cards.prior)
     assert.equal(after.needsReview,cards.needsReview)
     assert.ok(after.current>cards.current)
-    return {source:'read-only',...after,cardQA:'passed',online:'submitted/provided',
+    return {source:'read-only',...summary,...after,cardQA:'passed',online:'submitted/provided',
       onsite:'missing/pickup',passes,consecutive}
   }
-  return {source:'read-only',checkedColumns:cards.checkedColumns,prior:cards.prior,current:cards.current,needsReview:cards.needsReview}
+  return {source:'read-only',...summary,checkedColumns:cards.checkedColumns,prior:cards.prior,current:cards.current,needsReview:cards.needsReview}
 }
 
 async function main() {

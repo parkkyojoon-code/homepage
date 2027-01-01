@@ -7,16 +7,17 @@ const {requireRoster}=require('../.regular-build/lib/regular/discord-store.js')
 function plan(args,env) {
   const [task,command,dbName,studentKey,registrationId]=args
   const welcome=task==='welcome'
+  const preflight=welcome && command==='preflight'
   if (task==='cards' && command==='verify' && args.length===2) {
     if (!env.REGULAR27_SHEET_ID?.trim()) throw Error('INVALID_COMMAND')
     if (env.REGULAR27_CARD_ENABLED!=='true') throw Error('FOLLOWUP_DISABLED')
     return {task,command,welcome:false}
   }
-  if ((!welcome && task!=='cards')||!['check',welcome?'one':'once','worker'].includes(command)||
+  if ((!welcome && task!=='cards')||(!preflight && !['check',welcome?'one':'once','worker'].includes(command))||
       args.length!==(command==='one'?5:3)||!dbName||dbName!==env.REGULAR27_DATABASE_NAME||
       !env.REGULAR27_SHEET_ID?.trim()) throw Error('INVALID_COMMAND')
   const prefix=welcome?'REGULAR27_WELCOME':'REGULAR27_CARD'
-  if (command!=='check' && env[prefix+'_ENABLED']!=='true') throw Error('FOLLOWUP_DISABLED')
+  if (command!=='check' && !preflight && env[prefix+'_ENABLED']!=='true') throw Error('FOLLOWUP_DISABLED')
   if (command==='worker' && env[prefix+'_LOOP_ENABLED']!=='true') throw Error('LOOP_DISABLED')
   if (command==='one' && (!/^R27-\d{3,10}$/.test(studentKey)||!z.uuidv4().safeParse(registrationId).success))
     throw Error('INVALID_COMMAND')
@@ -35,10 +36,15 @@ function prepare(p,env,deps) {
     const {solapiReadyProvider}=require('../.regular-build/lib/daechion/ready-message.js')
     const settings=welcomeSettings({sheetId,origin:env.REGULAR27_ORIGIN,notionUrl:env.REGULAR27_WELCOME_NOTION_URL})
     if (p.command!=='check' && env.REGULAR27_WELCOME_GUIDE_REVIEWED!=='true') throw Error('GUIDE_NOT_VERIFIED')
+    if (p.command==='preflight') return async db=>{
+      const {verifyWelcomeWeb}=require('../.regular-build/lib/regular/welcome-readiness.js')
+      await verifyWelcomeWeb(db,settings,deps.fetch??fetch)
+      return 'web_checked'
+    }
     const provider=deps.provider??solapiReadyProvider({
       apiKey:env.SOLAPI_API_KEY,apiSecret:env.SOLAPI_API_SECRET,sender:env.SOLAPI_SENDER,
     })
-    return db=>runNextWelcome(db,provider,settings,p.scope)
+    return db=>runNextWelcome(db,provider,settings,p.scope,deps.fetch??fetch)
   }
   const {cardConfig,readCards,verifyCardSource}=require('../.regular-build/lib/regular/card-reader.js')
   const {cardApi}=require('../.regular-build/lib/regular/card-api.js')
@@ -74,8 +80,8 @@ async function run(args,env,deps={}) {
       if (status!=='empty') console.log(JSON.stringify({[p.task]:status}))
       delay=p.welcome?(status==='empty'?5000:1000):120000
       backoff=10000
-    } catch {
-      console.error('REGULAR_FOLLOWUP_STEP_FAILED')
+    } catch (error) {
+      console.error(error?.message==='WELCOME_WEB_NOT_READY'?'WELCOME_WEB_NOT_READY':'REGULAR_FOLLOWUP_STEP_FAILED')
       delay=backoff
       backoff=Math.min(120000,backoff*2)
     }
@@ -93,7 +99,7 @@ if (require.main===module) {
     .then(result=>console.log(JSON.stringify(result)))
     .catch(error=>{
       const safe=['INVALID_COMMAND','FOLLOWUP_DISABLED','LOOP_DISABLED','INVALID_CUTOFF','GUIDE_NOT_VERIFIED',
-        'DATABASE_MISMATCH','INVALID_CARD_TARGET','INVALID_CARD_CONFIG','INVALID_CARD_CREDENTIALS',
+        'DATABASE_MISMATCH','WELCOME_WEB_NOT_READY','INVALID_CARD_TARGET','INVALID_CARD_CONFIG','INVALID_CARD_CREDENTIALS',
         'CARD_READ_UNCONFIRMED','CARD_SYNC_UNCONFIRMED','INVALID_WELCOME_CONFIG','READY_MESSAGE_CONFIGURATION_REQUIRED']
       console.error(safe.includes(error?.message)?error.message:'REGULAR_FOLLOWUP_FAILED')
       process.exitCode=1

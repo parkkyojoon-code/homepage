@@ -7,6 +7,8 @@
     "../../../lib/regular/operon.ts",
     "../../../lib/regular/card-api.ts",
     "../../../lib/regular/cards.ts",
+    "../../../lib/regular/discord-http.ts",
+    "../../../lib/regular/welcome.ts",
     "../../../lib/regular/worker.ts",
     "../../../tests/regular-fixture.ts",
     "../../../tests/regular-card-reader.test.ts"

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowUpRight, Check, LockKeyhole, RefreshCw } from 'lucide-react'
 import type { DiscordView } from '@/lib/regular/discord-contract'
 import { safeCardUrl, safeNotionUrl } from '@/lib/regular/welcome-links'
+import { studentPollMs, watchVisibleStatus } from '@/lib/regular/visible-status'
 import s from './operon.module.css'
 import d from './discord.module.css'
 
@@ -20,6 +21,7 @@ const reopen = '학생 본인에게 온 가장 최근 문자의 전용 링크를
 const cardStatus = { waiting: '조회 대기', missing: '미제출', review: '대조 필요', submitted: '제출 확인' }
 
 function StudentGuide({ card, cardUrl, notionUrl }: Pick<DiscordView, 'card' | 'cardUrl' | 'notionUrl'>) {
+  const [opened, setOpened] = useState(false)
   const notion = safeNotionUrl(notionUrl)
   // A lookup delay or a conflicting response must not prompt another submission.
   const form = card?.status === 'missing' ? safeCardUrl(cardUrl) : null
@@ -30,19 +32,23 @@ function StudentGuide({ card, cardUrl, notionUrl }: Pick<DiscordView, 'card' | '
     {card && <>
       <div className={d.cardHeading}>
         <h2>학생카드와 교재</h2>
-        <strong data-card={card.status}>{cardStatus[card.status]}</strong>
+        <strong data-card={card.status}>{opened && form ? '제출 여부 확인 중' : cardStatus[card.status]}</strong>
       </div>
       {card.status === 'waiting' && <p>학생카드 제출 여부를 확인하고 있습니다. 이미 제출했다면 다시 작성하지 않아도 됩니다.</p>}
       {card.status === 'review' && <p>학원에서 학생카드를 대조하고 있습니다. 다시 제출하지 말고 학원 실장님께 문의해 주세요.</p>}
-      {card.status === 'missing' && <p>{card.shipping === 'pickup' ? '현강 학생도 ' : ''}기존 Google 학생카드를 작성해 주세요.</p>}
+      {card.status === 'missing' && <>
+        {!opened && <p>{card.shipping === 'pickup' ? '현강 학생도 ' : ''}Google 학생카드를 작성해 주세요.</p>}
+        <p className={s.note}>이미 제출했다면 다시 작성하지 마세요. 약 2분마다 제출 여부를 확인합니다.</p>
+      </>}
       {card.shipping === 'pickup' && <p>교재는 수업 현장에서 받으세요.</p>}
       {card.status === 'submitted' && card.shipping === 'pending' && <p>교재 배송지를 확인하고 있습니다.</p>}
       {card.status === 'submitted' && card.shipping === 'incomplete' && <p>교재 배송 정보에 빠진 항목이 있습니다. 제출한 학생카드를 수정하기 어려우면 학원 실장님께 문의해 주세요.</p>}
       {needsDeliveryInfo && <p>학생카드 2쪽에 교재를 받을 학생의 이름, 우편번호, 주소, 상세주소, 학생 휴대폰 번호를 모두 적어 주세요.</p>}
       {card.status === 'submitted' && card.shipping === 'provided' && <p>교재 배송 정보가 입력되어 있습니다. 발송 여부는 학원에 문의해 주세요.</p>}
       {card.status !== 'submitted' && <p className={s.note}>학생카드 제출 전에도 수강과 디스코드 연결이 가능합니다.</p>}
-      {form && <a className={s.secondary} href={form} target="_blank" rel="noopener noreferrer">
-        학생카드 작성하기 <ArrowUpRight size={18} aria-hidden />
+      {form && <a className={opened ? s.link : s.secondary} href={form} target="_blank" rel="noopener noreferrer"
+        onClick={() => setOpened(true)} onAuxClick={() => setOpened(true)}>
+        {opened ? '작성 중인 경우에만 설문 다시 열기' : '학생카드 작성하기'} <ArrowUpRight size={18} aria-hidden />
       </a>}
     </>}
     {notion && <a className={s.link} href={notion} target="_blank" rel="noopener noreferrer">
@@ -82,12 +88,17 @@ export default function DiscordConnect() {
   const [retry, setRetry] = useState(false)
   const [busy, setBusy] = useState(false)
   const [cooldown, setCooldown] = useState(false)
-  const pending = useRef<AbortController | null>(null)
+  const [updated, setUpdated] = useState('')
+  const pending = useRef<{ controller: AbortController; passive: boolean } | null>(null)
 
   const run = useCallback(async (body: RequestBody, passive = false) => {
-    if (pending.current) return
+    // Never drop an explicit login, confirmation or check behind a slow poll.
+    if (pending.current) {
+      if (passive || !pending.current.passive) return
+      pending.current.controller.abort()
+    }
     const controller = new AbortController()
-    pending.current = controller
+    pending.current = { controller, passive }
     const timeout = window.setTimeout(() => controller.abort(), 20000)
     if (!passive) {
       setBusy(true)
@@ -101,7 +112,7 @@ export default function DiscordConnect() {
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
       })
       const data = await res.json()
-      if (pending.current !== controller) return
+      if (pending.current?.controller !== controller) return
       if (!res.ok) {
         const temporary = res.status === 429 || res.status >= 500
         if (!temporary || body.action === 'confirm') setView(null)
@@ -119,15 +130,18 @@ export default function DiscordConnect() {
       if (!Object.hasOwn(stage, data.status) || !data.classLabel) throw new Error()
       if (body.action === 'check') setCooldown(true)
       setView(data)
+      setUpdated(new Date().toLocaleTimeString('ko-KR', { timeZone: 'Asia/Seoul', hour12: false }))
+      setError('')
+      setRetry(false)
     } catch {
-      if (pending.current !== controller) return
+      if (pending.current?.controller !== controller) return
       // A confirmation may already have succeeded. Read its status before offering any new action.
       if (body.action === 'confirm') setView(null)
       setRetry(body.action !== 'open')
       setError('연결 상태를 확인하지 못했습니다. 잠시 후 다시 확인해 주세요.')
     } finally {
       window.clearTimeout(timeout)
-      if (pending.current === controller) {
+      if (pending.current?.controller === controller) {
         pending.current = null
         setBusy(false)
       }
@@ -137,9 +151,10 @@ export default function DiscordConnect() {
   useEffect(() => {
     let mounted = true
     function clear() {
-      pending.current?.abort()
+      pending.current?.controller.abort()
       pending.current = null
       setView(null)
+      setUpdated('')
       setBusy(false)
       setCooldown(false)
       setError('')
@@ -172,7 +187,7 @@ export default function DiscordConnect() {
     window.addEventListener('pageshow', restore)
     return () => {
       mounted = false
-      pending.current?.abort()
+      pending.current?.controller.abort()
       pending.current = null
       window.removeEventListener('hashchange', start)
       window.removeEventListener('pagehide', clear)
@@ -187,16 +202,12 @@ export default function DiscordConnect() {
   }, [cooldown])
 
   const status = view?.status
+  const intervalMs = view ? studentPollMs(view) : null
   useEffect(() => {
-    if (!status || error || !['checking', 'creating', 'invite', 'rules'].includes(status)) return
-    let attempts = 0
-    const id = window.setInterval(() => {
-      if (document.hidden) return
-      void run({ action: 'status' }, true)
-      if (++attempts === 20) window.clearInterval(id)
-    }, status === 'checking' || status === 'creating' ? 6000 : 15000)
-    return () => window.clearInterval(id)
-  }, [status, error, run])
+    if (!status) return
+    return watchVisibleStatus(() => { void run({ action: 'status' }, true) },
+      { intervalMs: error ? 30000 : intervalMs, maxPolls: 20 })
+  }, [status, error, intervalMs, run])
 
   const disabled = busy || cooldown
   const current = status ? stage[status] : -1
@@ -269,7 +280,13 @@ export default function DiscordConnect() {
               개인관리방 열기 <ArrowUpRight size={18} aria-hidden />
             </a>}
           {view.lms && view.lms !== 'done' && <p className={s.note}>대치온 등록 전에도 디스코드는 연결할 수 있습니다.</p>}
-          <StudentGuide card={view.card} cardUrl={view.cardUrl} notionUrl={view.notionUrl} />
+          <StudentGuide card={error ? undefined : view.card} cardUrl={view.cardUrl} notionUrl={view.notionUrl} />
+          <div className={d.refresh}>
+            <span>{error ? '최근 상태를 확인하지 못했습니다.' : '마지막 확인 ' + updated}</span>
+            <button type="button" disabled={disabled} onClick={() => run({ action: 'status' })}>
+              <RefreshCw size={15} aria-hidden /> 등록 상태 새로고침
+            </button>
+          </div>
         </>}
       </section>
       <p className={d.privacy}><LockKeyhole size={15} aria-hidden />전용 링크를 다른 사람에게 보내지 마세요. 디스코드에 전화번호를 입력할 필요가 없습니다.</p>

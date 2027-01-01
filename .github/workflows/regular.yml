@@ -58,6 +58,10 @@ jobs:
         run: |
           docker run --rm --network none -e RAILWAY_SERVICE_NAME=regular27-cards-check regular-cards-qa:ci | tee qa.log
           grep -F '"source":"synthetic"' qa.log
+          grep -F '"mockWelcome":2' qa.log
+          grep -F '"studentSessions":2' qa.log
+          grep -F '"duplicateSends":0' qa.log
+          grep -F '"studentRecovery":true' qa.log
   worker-image:
     runs-on: ubuntu-24.04
     timeout-minutes: 12

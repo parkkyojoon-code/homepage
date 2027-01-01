@@ -5,6 +5,8 @@ import type { LedgerClient } from '../daechion/ledger'
 import { readRegularBody, sameSite } from './admin-http'
 import { DiscordFlowError } from './discord-contract'
 import { studentFollowup,type FollowupOptions } from './followup'
+import { safeCardUrl, safeNotionUrl } from './welcome-links'
+import { guideVersion, rosterVersion } from './welcome-readiness'
 import {
   beginDiscord, checkDiscord, confirmDiscord, consumeDiscordState, finishDiscord, openDiscord, readDiscord, requireRoster,
 } from './discord-store'
@@ -42,6 +44,7 @@ const verifierName=(state:string)=>'__Host-regular27_pkce_'+hash(state).slice(0,
 const opaque=z.string().regex(/^[A-Za-z0-9_-]{43}$/)
 const snowflake=z.string().regex(/^[1-9]\d{16,19}$/)
 const input=z.discriminatedUnion('action',[
+  z.strictObject({action:z.literal('readiness'),guide:opaque,roster:opaque}),
   z.strictObject({action:z.literal('open'),token:opaque}),
   z.strictObject({action:z.literal('status')}),
   z.strictObject({action:z.literal('login')}),
@@ -105,6 +108,21 @@ export async function discordStudent(request:Request,ports:DiscordWebPorts) {
     const parsed=input.safeParse(body.data)
     if (!parsed.success) return error('연결 요청 내용을 확인해 주세요.',400)
     const data=parsed.data
+    if (data.action==='readiness') {
+      const notionUrl=safeNotionUrl(ports.notionUrl)
+      if (!ports.followup || !notionUrl || !safeCardUrl(ports.cardUrl) ||
+          data.guide!==guideVersion({...ports,notionUrl})) return disabled()
+      const ready=await run(ports,async db=>{
+        if (data.roster!==await rosterVersion(db,ports.sheetId)) return false
+        // Validate the student read path without issuing a link or opening a session.
+        await db.query(`SELECT e.lms_state,c.shipping,d.generation,s.session_hash
+          FROM regular27.discord_eligible e JOIN regular27.card_board c USING(registration_id)
+          JOIN regular27.discord_links d USING(registration_id)
+          JOIN regular27.discord_sessions s USING(registration_id,generation) LIMIT 0`)
+        return true
+      })
+      return ready ? new Response(null,{status:204,headers:{...headers,'X-Regular-Welcome':'ready-v1'}}) : disabled()
+    }
     if (data.action==='open') {
       const {session,view}=await run(ports,async db=>{
         const opened=await openDiscord(db,data.token)

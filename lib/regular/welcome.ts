@@ -5,6 +5,7 @@ import type {ReadyMessageProvider} from '../daechion/ready-message'
 import {automationTransaction} from '../daechion/automation-store'
 import {mintDiscordLink,requireRoster} from './discord-store'
 import {safeNotionUrl} from './welcome-links'
+import {verifyWelcomeWeb} from './welcome-readiness'
 
 type Settings={origin:string;notionUrl:string;sheetId:string}
 type Scope={studentKey:string;registrationId:string}|{from:string}
@@ -40,19 +41,22 @@ function textFor(settings:Settings,token:string,online:boolean) {
 // Only a confirmed, unissued registration may reserve a send. Committing before
 // calling SOLAPI means lost replies never turn into another send after restart.
 export async function runNextWelcome(db:LedgerClient,provider:ReadyMessageProvider,settings:Settings,
-  scope:Scope):Promise<'empty'|'accepted'|'review'> {
+  scope:Scope,request:typeof fetch=fetch):Promise<'empty'|'accepted'|'review'> {
   const cfg=welcomeSettings(settings)
   if (!target.safeParse(scope).success) throw Error('INVALID_WELCOME_SCOPE')
   await requireRoster(db,cfg.sheetId)
   const one='registrationId' in scope
-  const job=await automationTransaction(db,async()=>{
-    const {rows:[row]}=await db.query(`SELECT r.id,s.student_phone,r.mode
-      FROM regular27.discord_eligible e JOIN regular27.registrations r ON e.registration_id=r.id
+  const params=one?[scope.registrationId,scope.studentKey]:[scope.from]
+  const eligible=`FROM regular27.discord_eligible e JOIN regular27.registrations r ON e.registration_id=r.id
       JOIN regular27.students s ON s.student_key=e.student_key
       WHERE ${one?'e.registration_id=$1 AND e.student_key=$2':'e.confirmed_at>=$1::timestamptz'}
-        AND NOT EXISTS (SELECT 1 FROM regular27.discord_links d WHERE d.registration_id=r.id)
-      ORDER BY e.confirmed_at,r.id LIMIT 1 FOR UPDATE OF r,s SKIP LOCKED`,
-      one?[scope.registrationId,scope.studentKey]:[scope.from])
+        AND NOT EXISTS (SELECT 1 FROM regular27.discord_links d WHERE d.registration_id=r.id)`
+  // Skip network checks when idle. Never hold locks during an HTTP request.
+  if (!(await db.query(`SELECT 1 ${eligible} LIMIT 1`,params)).rows.length) return 'empty'
+  await verifyWelcomeWeb(db,cfg,request)
+  const job=await automationTransaction(db,async()=>{
+    const {rows:[row]}=await db.query(`SELECT r.id,s.student_phone,r.mode ${eligible}
+      ORDER BY e.confirmed_at,r.id LIMIT 1 FOR UPDATE OF r,s SKIP LOCKED`,params)
     if (!row) return null
     const id=String(row.id),receiptId=randomUUID()
     const {token}=await mintDiscordLink(db,id)
