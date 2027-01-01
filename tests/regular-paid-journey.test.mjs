@@ -1,6 +1,5 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {PGlite} from '@electric-sql/pglite'
 import qa from '../workers/regular/qa/first-payment.cjs'
 import {cardFixture} from '../workers/regular/qa/cards-fixture.cjs'
 import {run as followup} from '../scripts/regular-followup.cjs'
@@ -21,14 +20,33 @@ const notionUrl='https://example.notion.site/guide-0123456789abcdef0123456789abc
 const id=n=>'1000000000000000'+String(n).padStart(2,'0')
 const account={id:id(10),username:'fixture_student'}
 
-test('오페론 1,200원 검수용 한 건으로 결제부터 알림톡 링크, 디스코드 입장, 배송지까지 연결한다',async t=>{
-  // Use the operator's single-order guard with a fresh, disposable DB. No deployed service or credentials.
+// The QA container has no network, no provider credentials and its own socket.
+// Never accept an externally supplied connection string or database name.
+async function isolatedDatabase(t){
+  if(process.env.REGULAR27_QA_SOCKET==='paid'){
+    assert.equal(process.env.RAILWAY_SERVICE_NAME,'regular27-cards-check')
+    const {default:pg}=await import('pg')
+    const db=new pg.Client({host:'/tmp',port:5432,user:'postgres',database:'regular27_paid_qa',ssl:false})
+    await db.connect()
+    t.after(()=>db.end())
+    const {rows:[identity]}=await db.query('SELECT current_database() AS name,inet_server_addr() AS remote')
+    assert.deepEqual(identity,{name:'regular27_paid_qa',remote:null})
+    return {query:db.query.bind(db),exec:sql=>db.query(sql)}
+  }
+  const {PGlite}=await import('@electric-sql/pglite')
   const db=new PGlite()
   t.after(()=>db.close())
+  return db
+}
+
+test('오페론 1,200원 검수용 한 건으로 결제부터 알림톡 링크, 디스코드 입장, 배송지까지 연결한다',async t=>{
+  // Use the operator's single-order guard with a fresh, disposable DB. No deployed service or credentials.
+  const db=await isolatedDatabase(t)
   await qa.initialize(db,catalog,pin)
   t.mock.method(globalThis,'fetch',()=>assert.fail('Unexpected network request'))
-  // Keep PGlite, Discord session expiry, payment and card dates on one clock.
-  t.mock.timers.enable({apis:['Date'],now:Date.parse('2027-03-01T00:30:00+09:00')})
+  // Payment and card fixtures share a fixed calendar. PostgreSQL has its own clock.
+  const fixtureTime=Date.parse('2027-03-01T00:30:00+09:00')
+  t.mock.timers.enable({apis:['Date'],now:fixtureTime})
   const {revision}=await qa.inspect(db,catalog,pin)
   const form={...student,revision}
   await qa.apply(db,catalog,pin,form)
@@ -96,6 +114,9 @@ test('오페론 1,200원 검수용 한 건으로 결제부터 알림톡 링크, 
   assert.equal(await grant(),'empty')
   assert.equal(profiles.length,1)
   assert.deepEqual(opened,[[101,8001,201]])
+  // The invitation must be valid both in the provider and in the database.
+  const {rows:[clock]}=await db.query('SELECT now() AS current_time_qa')
+  t.mock.timers.setTime(new Date(clock.current_time_qa).getTime())
   assert.equal(await welcome(),'accepted')
   assert.equal(await welcome(),'empty')
   assert.equal(messages.length,1)
@@ -147,6 +168,7 @@ test('오페론 1,200원 검수용 한 건으로 결제부터 알림톡 링크, 
   const ready=await status()
   assert.equal(ready.roomUrl,'https://discord.com/channels/'+config.guildId+'/'+id(11))
   assert.equal(ready.lms,'done')
+  t.mock.timers.setTime(fixtureTime)
   const cards=cardFixture()
   const {rows:[{name}]}=await db.query('SELECT current_database() AS name')
   const syncCards=()=>followup(['cards','once',name],{REGULAR27_DATABASE_NAME:name,REGULAR27_SHEET_ID:qa.sheet,

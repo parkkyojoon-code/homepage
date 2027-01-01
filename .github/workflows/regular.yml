@@ -86,6 +86,7 @@ jobs:
         run: |
           docker run --rm --network none -e RAILWAY_SERVICE_NAME=regular27-cards-check regular-cards-qa:ci | tee qa.log
           grep -F '"syntheticIntake":"passed","routes":3' qa.log
+          grep -F '"syntheticPaidJourney":"passed","orders":1' qa.log
           grep -F '"source":"synthetic"' qa.log
           grep -F '"mockWelcome":2' qa.log
           grep -F '"studentSessions":2' qa.log

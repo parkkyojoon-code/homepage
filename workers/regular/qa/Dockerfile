@@ -25,8 +25,8 @@ COPY --from=runtime /app/node_modules ./node_modules
 COPY --from=build /app/.regular-build ./.regular-build
 COPY db/regular/ ./db/regular/
 COPY scripts/regular-followup.cjs ./scripts/
-COPY workers/regular/qa/launch.sh workers/regular/qa/verify.cjs workers/regular/qa/cards-fixture.cjs ./workers/regular/qa/
-COPY tests/regular-journey.test.mjs ./tests/
+COPY workers/regular/qa/launch.sh workers/regular/qa/verify.cjs workers/regular/qa/cards-fixture.cjs workers/regular/qa/first-payment.cjs ./workers/regular/qa/
+COPY tests/regular-journey.test.mjs tests/regular-paid-journey.test.mjs ./tests/
 USER postgres
 RUN node -e "require('./workers/regular/qa/verify.cjs');require('pg')" && sh -n ./workers/regular/qa/launch.sh
 ENTRYPOINT ["/bin/sh","/app/workers/regular/qa/launch.sh"]

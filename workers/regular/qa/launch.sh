@@ -17,5 +17,8 @@ if [ -z "$readonly_input" ]; then
   createdb regular27_journey
   REGULAR27_QA_SOCKET=journey node --test /app/tests/regular-journey.test.mjs
   printf '%s\n' '{"syntheticIntake":"passed","routes":3}'
+  createdb regular27_paid_qa
+  REGULAR27_QA_SOCKET=paid node --test /app/tests/regular-paid-journey.test.mjs
+  printf '%s\n' '{"syntheticPaidJourney":"passed","orders":1}'
 fi
 REGULAR27_QA_CARD_READ="$readonly_input" node /app/workers/regular/qa/verify.cjs
