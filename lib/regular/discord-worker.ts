@@ -42,7 +42,15 @@ export function discordSettings(input:unknown) {
   const campuses=values.filter(c=>c.match==='campus').map(c=>c.label)
   const ids=[cfg.guildId,cfg.botId,cfg.entryChannelId,cfg.coachRoleId,cfg.ascenderRoleId,
     ...values.map(c=>c.roleId)]
-  const groups=[[cfg.categoryId,...(cfg.fallbackCategoryIds ?? [])],...values.map(c=>roomCategories(cfg,c))]
+  const classPools=values.map(c=>roomCategories(cfg,c))
+  // In campus mode each group owns its primary and overflow categories.
+  // Two timetables for the same campus still resolve to the same group.
+  if (campuses.length) {
+    const assigned=classPools.flat()
+    if (values.some(c=>!c.categoryId) || new Set(assigned).size!==assigned.length)
+      throw new DiscordProviderError('settings')
+  }
+  const groups=[[cfg.categoryId,...(cfg.fallbackCategoryIds ?? [])],...classPools]
   if (!values.length || new Set(ids).size!==ids.length || new Set(campuses).size!==campuses.length ||
       campuses.some(label=>label.length>80) || cfg.classes.online?.match==='campus' ||
       groups.some(group=>new Set(group).size!==group.length || group.some(value=>ids.includes(value))) ||

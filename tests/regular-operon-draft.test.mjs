@@ -25,10 +25,10 @@ const id=n=>'1000000000000000'+String(n).padStart(2,'0')
 const config=discordSettings({
   guildId:id(1),botId:id(2),entryChannelId:id(3),categoryId:id(4),coachRoleId:id(5),
   ascenderRoleId:id(6),protectedUserIds:[id(7)],classes:{
-    online:{label:'온라인',roleId:id(8)},
-    daechi:{label:'대치',match:'campus',roleId:id(9)},
-    songdo:{label:'송도',match:'campus',roleId:id(10)},
-    busan:{label:'부산',match:'campus',roleId:id(11)},
+    online:{label:'온라인',roleId:id(8),categoryId:id(4)},
+    daechi:{label:'대치',match:'campus',roleId:id(9),categoryId:id(13)},
+    songdo:{label:'송도',match:'campus',roleId:id(10),categoryId:id(14)},
+    busan:{label:'부산',match:'campus',roleId:id(11),categoryId:id(15)},
   },
 })
 

@@ -120,6 +120,7 @@ describe('정규반 디스코드 입장과 개인관리방',()=>{
   function campusConfig(){
     const cfg=structuredClone(config)
     delete cfg.classes.sat
+    cfg.classes.online.categoryId=cfg.categoryId
     cfg.classes.main={match:'campus',label:'검수관',roleId:id(9),categoryId:id(10)}
     return cfg
   }
@@ -182,7 +183,7 @@ describe('정규반 디스코드 입장과 개인관리방',()=>{
     for (const [index,label] of ['검수','검수관'].entries()){
       const cfg=campusConfig()
       cfg.classes.main.label=label
-      if(index) cfg.classes.sat={...config.classes.sat,roleId:id(21)}
+      if(index) cfg.classes.sat={...config.classes.sat,roleId:id(21),categoryId:id(24)}
       const reg=await onsite({name:index?'중복 학생':'대조 학생',studentPhone:'0100000333'+index})
       await connect(reg,{...user,id:id(22+index)})
       assert.equal(await run(scope,cfg),'review')
@@ -222,18 +223,18 @@ describe('정규반 디스코드 입장과 개인관리방',()=>{
     assert.equal((await check('check')).classes.find(c=>c.classId==='online').mapped,false)
     await assert.rejects(check('preflight'),/MAPPING_REQUIRED/)
     delete cfg.classes.extra
-    cfg.classes.online={...config.classes.online}
+    cfg.classes.online={...config.classes.online,categoryId:cfg.categoryId}
     cfg.classes.main.label='검수관 별관'
     assert.equal((await check('check')).configured,false)
     await assert.rejects(check('preflight'),/MAPPING_REQUIRED/)
     cfg.classes.main.label='검수관'
-    cfg.classes.sat={...config.classes.sat,roleId:id(21)}
+    cfg.classes.sat={...config.classes.sat,roleId:id(21),categoryId:id(24)}
     const conflict=await check('check')
     assert.equal(conflict.configured,false)
     assert.deepEqual(conflict.classes.map(c=>[c.classId,c.mapped]),[['online',true],['sat',false],['sun',true]])
     await assert.rejects(check('preflight'),/MAPPING_REQUIRED/)
     delete cfg.classes.sat
-    cfg.classes.second={...cfg.classes.main,roleId:id(21)}
+    cfg.classes.second={...cfg.classes.main,roleId:id(21),categoryId:id(24)}
     assert.throws(()=>discordSettings(cfg))
     await assert.rejects(check('preflight'))
     assert.equal(reads,1)
