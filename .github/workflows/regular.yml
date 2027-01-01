@@ -93,6 +93,12 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
+      - name: Verify the Discord-only image starts in read-only mode
+        run: |
+          docker build -f workers/regular/discord/Dockerfile -t regular-discord:ci .
+          test "$(docker image inspect -f '{{json .Config.Cmd}}' regular-discord:ci)" = '["node","scripts/regular-discord.cjs","inspect"]'
+          if docker run --rm --network none regular-discord:ci > discord-startup.log 2>&1; then exit 1; fi
+          test "$(cat discord-startup.log)" = "REGULAR_DISCORD_FAILED"
       - run: docker build --file workers/regular/Dockerfile --tag regular-worker:ci .
       - name: Verify isolated worker dependencies and safe startup
         run: |

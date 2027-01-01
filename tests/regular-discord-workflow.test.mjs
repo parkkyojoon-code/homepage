@@ -117,6 +117,88 @@ describe('정규반 디스코드 입장과 개인관리방',()=>{
     return session
   }
 
+  function campusConfig(){
+    const cfg=structuredClone(config)
+    delete cfg.classes.sat
+    cfg.classes.main={match:'campus',label:'검수관',roleId:id(9),categoryId:id(10)}
+    return cfg
+  }
+
+  it('현장 등록 당시의 캠퍼스로 역할과 방을 결정하고 이후 판매 반 변경은 따라가지 않는다',async()=>{
+    const cfg=campusConfig()
+    const reg=await onsite()
+    await connect(reg)
+    const next=structuredClone(offer)
+    next.sections.find(s=>s.classId==='sat').campus='다른 검수관'
+    await db.query('UPDATE regular27.intake SET offer=$1',[JSON.stringify(next)])
+    bot.status='member'
+    assert.equal(await run(scope,cfg),'ready')
+    assert.deepEqual(bot.grant,{who:user.id,role:id(9)})
+    assert.equal((await db.query('SELECT category_id FROM regular27.discord_links')).rows[0].category_id,id(10))
+    assert.equal(bot.rooms,1)
+  })
+
+  it('이름 일부만 일치하는 캠퍼스나 반별 역할과 캠퍼스 역할이 동시에 맞는 건은 보류한다',async()=>{
+    for (const [index,label] of ['검수','검수관'].entries()){
+      const cfg=campusConfig()
+      cfg.classes.main.label=label
+      if(index) cfg.classes.sat={...config.classes.sat,roleId:id(21)}
+      const reg=await onsite({name:index?'중복 학생':'대조 학생',studentPhone:'0100000333'+index})
+      await connect(reg,{...user,id:id(22+index)})
+      assert.equal(await run(scope,cfg),'review')
+      assert.equal((await db.query('SELECT issue FROM regular27.discord_links WHERE registration_id=$1',[reg.id])).rows[0].issue,'settings')
+    }
+    assert.equal(bot.invites+bot.roles+bot.rooms,0)
+  })
+
+  it('같은 캠퍼스의 두 반은 사전 점검에서 같은 역할과 여유 공간을 사용한다',async()=>{
+    const cfg=campusConfig()
+    const next=structuredClone(offer)
+    next.sections.push({...next.sections.find(s=>s.classId==='sat'),classId:'sun',schedule:'일요일 오후'})
+    await db.query('UPDATE regular27.intake SET offer=$1',[JSON.stringify(next)])
+    const name=(await db.query('SELECT current_database() AS name')).rows[0].name
+    let reads=0
+    const check=command=>cli.run([command,name],{REGULAR27_DATABASE_NAME:name,REGULAR27_SHEET_ID:sheet,
+      REGULAR27_DISCORD_CONFIG:JSON.stringify(cfg),REGULAR27_DISCORD_BOT_TOKEN:'fixture'},{
+      withClient:fn=>fn(db),makeProvider:()=>({
+        async inspectServer(ids){
+          reads++
+          assert.deepEqual(ids,[id(4),id(10)])
+          return {serverRemaining:50,categories:ids.map((categoryId,i)=>({categoryId,remaining:[5,3][i]}))}
+        },
+      }),
+    })
+    const report=await check('check')
+    assert.equal(report.configured,true)
+    assert.deepEqual(report.classes.map(c=>[c.classId,c.mapped]),[['online',true],['sat',true],['sun',true]])
+    assert.equal(reads,0)
+    const result=await check('preflight')
+    assert.equal(result.remaining,8)
+    assert.equal(result.hasSpace,true)
+    assert.deepEqual(result.classes,[{classId:'online',remaining:5},{classId:'sat',remaining:3},{classId:'sun',remaining:3}])
+    // A campus labelled "온라인" cannot stand in for the online course.
+    cfg.classes.extra={...cfg.classes.online,match:'campus'}
+    delete cfg.classes.online
+    assert.equal((await check('check')).classes.find(c=>c.classId==='online').mapped,false)
+    await assert.rejects(check('preflight'),/MAPPING_REQUIRED/)
+    delete cfg.classes.extra
+    cfg.classes.online={...config.classes.online}
+    cfg.classes.main.label='검수관 별관'
+    assert.equal((await check('check')).configured,false)
+    await assert.rejects(check('preflight'),/MAPPING_REQUIRED/)
+    cfg.classes.main.label='검수관'
+    cfg.classes.sat={...config.classes.sat,roleId:id(21)}
+    const conflict=await check('check')
+    assert.equal(conflict.configured,false)
+    assert.deepEqual(conflict.classes.map(c=>[c.classId,c.mapped]),[['online',true],['sat',false],['sun',true]])
+    await assert.rejects(check('preflight'),/MAPPING_REQUIRED/)
+    delete cfg.classes.sat
+    cfg.classes.second={...cfg.classes.main,roleId:id(21)}
+    assert.throws(()=>discordSettings(cfg))
+    await assert.rejects(check('preflight'))
+    assert.equal(reads,1)
+  })
+
   it('온라인은 첫 결제 확인 뒤만 발급된다. 대치온·명단 반영을 기다리지 않고 온라인 역할만 준다',async()=>{
     const input={classId:'online',student,payerPhone:'01000002222'}
     const q=await previewWeb(db,input)

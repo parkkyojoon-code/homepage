@@ -2,7 +2,7 @@
 const { setTimeout: sleep }=require('node:timers/promises')
 const { z }=require('zod')
 const { withAutomationClient }=require('../.regular-build/lib/daechion/database.js')
-const { botSettings,discordSettings,roomCategories,runNextDiscord }=require('../.regular-build/lib/regular/discord-worker.js')
+const { botSettings,discordClassKey,discordSettings,roomCategories,runNextDiscord }=require('../.regular-build/lib/regular/discord-worker.js')
 const { discordBot }=require('../.regular-build/lib/regular/discord-rest.js')
 const { requireRoster }=require('../.regular-build/lib/regular/discord-store.js')
 
@@ -22,13 +22,13 @@ function argumentsFor(args,env) {
 }
 
 // Count shared capacity once, even if several classes use the same pool.
-async function inspectPools(config,make,classIds) {
-  const pools=classIds.map(id=>roomCategories(config,config.classes[id]))
+async function inspectPools(config,make,targets) {
+  const pools=targets.map(({key})=>roomCategories(config,config.classes[key]))
   const ids=[...new Set(pools.flat())]
   const {serverRemaining,categories}=await make(botSettings(config)).inspectServer(ids)
   const free=new Map(categories.map(c=>[c.categoryId,c.remaining]))
   const remaining=pool=>Math.min(serverRemaining,pool.reduce((n,id)=>n+free.get(id),0))
-  const classes=classIds.map((classId,i)=>({classId,remaining:remaining(pools[i])}))
+  const classes=targets.map(({classId},i)=>({classId,remaining:remaining(pools[i])}))
   return {serverRemaining,remaining:remaining(ids),classes,hasSpace:classes.every(c=>c.remaining>0)}
 }
 
@@ -49,24 +49,25 @@ async function run(args,env,deps={}) {
   if (command==='inspect') {
     // No roster, database connection, invite, or student mutation. This does
     // not establish that the live offer's sections match these roles.
-    const {classes,...report}=await inspectPools(config,make,Object.keys(config.classes))
+    const targets=Object.keys(config.classes).map(key=>({key,classId:key}))
+    const {classes,...report}=await inspectPools(config,make,targets)
     return {scope:'discord-only',checkedRoles:classes.length,...report}
   }
   if (command==='check' || command==='preflight') {
-    const report=await checked(async db=>{
+    const {report,targets}=await checked(async db=>{
       await db.query('SELECT registration_id,discord_id,room_id FROM regular27.discord_links LIMIT 0')
       await db.query('SELECT registration_id FROM regular27.discord_eligible LIMIT 0')
       const {rows:[row]}=await db.query('SELECT offer FROM regular27.intake WHERE singleton')
-      const classes=(row?.offer?.sections ?? []).filter(c=>c.enabled).map(c=>{
+      const targets=(row?.offer?.sections ?? []).filter(c=>c.enabled).map(c=>{
         const label=c.mode==='online'?'온라인':c.campus+' · '+c.schedule
-        return {classId:c.classId,label,mapped:Object.hasOwn(config.classes,c.classId) &&
-          config.classes[c.classId].label===label}
+        return {classId:c.classId,label,key:discordClassKey(config,c,c.classId,label)}
       })
-      return {schema:'regular27',classes,configured:classes.length>0 && classes.every(c=>c.mapped)}
+      const classes=targets.map(({classId,label,key})=>({classId,label,mapped:!!key}))
+      return {targets,report:{schema:'regular27',classes,configured:classes.length>0 && classes.every(c=>c.mapped)}}
     })
     if (command==='check') return report
     if (!report.configured) throw Error('MAPPING_REQUIRED')
-    return inspectPools(config,make,report.classes.map(c=>c.classId))
+    return inspectPools(config,make,targets)
   }
   const once=()=>checked(db=>deps.signal?.aborted ? 'empty' : runNextDiscord(db,config,make,scope))
   if (command==='one') return {discord:await once()}

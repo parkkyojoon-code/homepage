@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { LedgerClient } from '../daechion/ledger'
+import { sectionSchema } from './policy'
 import { DiscordProviderError, type DiscordConfig, type DiscordPort, type RoomTarget } from './discord-contract'
 
 const id=z.string().regex(/^[1-9]\d{16,19}$/)
 const fallbackCategoryIds=z.array(id).max(49).optional()
-const section=z.strictObject({label:z.string().trim().min(1).max(300),roleId:id,categoryId:id.optional(),fallbackCategoryIds})
+const section=z.strictObject({label:z.string().trim().min(1).max(300),roleId:id,categoryId:id.optional(),
+  fallbackCategoryIds,match:z.literal('campus').optional()})
 const settings=z.strictObject({
   guildId:id,botId:id,entryChannelId:id,categoryId:id,fallbackCategoryIds,coachRoleId:id,ascenderRoleId:id,
   protectedUserIds:z.array(id).min(1),classes:z.record(z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/),section),
@@ -37,21 +39,39 @@ export function botSettings(cfg:DiscordSettings,categoryId=cfg.categoryId):Disco
 export function discordSettings(input:unknown) {
   const cfg=settings.parse(input)
   const values=Object.values(cfg.classes)
+  const campuses=values.filter(c=>c.match==='campus').map(c=>c.label)
   const ids=[cfg.guildId,cfg.botId,cfg.entryChannelId,cfg.coachRoleId,cfg.ascenderRoleId,
     ...values.map(c=>c.roleId)]
   const groups=[[cfg.categoryId,...(cfg.fallbackCategoryIds ?? [])],...values.map(c=>roomCategories(cfg,c))]
-  if (!values.length || new Set(ids).size!==ids.length ||
+  if (!values.length || new Set(ids).size!==ids.length || new Set(campuses).size!==campuses.length ||
+      campuses.some(label=>label.length>80) || cfg.classes.online?.match==='campus' ||
       groups.some(group=>new Set(group).size!==group.length || group.some(value=>ids.includes(value))) ||
       new Set(groups.flat()).size>50)
     throw new DiscordProviderError('settings')
   return cfg
 }
 
+// Use the confirmed section, never a substring of the public label.
+export function discordClassKey(cfg:DiscordSettings,input:unknown,classId:unknown,label:unknown) {
+  const parsed=sectionSchema.safeParse(input)
+  if (!parsed.success || !parsed.data.enabled || parsed.data.classId!==classId) return null
+  const item=parsed.data
+  const expected=item.mode==='online'?'온라인':item.campus+' · '+item.schedule
+  if (label!==expected) return null
+  const explicit=Object.hasOwn(cfg.classes,item.classId) ? cfg.classes[item.classId] : undefined
+  const campus=item.mode==='offline' ? Object.entries(cfg.classes).find(([,c])=>
+    c.match==='campus' && c.label===item.campus) : undefined
+  if (explicit && !explicit.match)
+    return !campus && explicit.label===expected ? item.classId : null
+  return campus?.[0] ?? null
+}
+
 async function claim(db:DB,scope:DiscordScope) {
   const lease=randomUUID()
   const {rows:[row]}=await db.query(`WITH candidate AS (
-    SELECT d.registration_id,e.student_key,e.class_id,e.class_label
+    SELECT d.registration_id,e.student_key,e.class_id,e.class_label,r.section
     FROM regular27.discord_links d JOIN regular27.discord_eligible e USING(registration_id)
+    JOIN regular27.registrations r ON r.id=e.registration_id
     WHERE d.next_try<=now() AND (d.lease IS NULL OR d.lease_until<=now())
       AND d.state IN ('checking','invite','rules','creating') AND d.discord_id IS NOT NULL
       AND ((d.registration_id=$1::uuid AND e.student_key=$2 AND d.discord_id=$3)
@@ -59,7 +79,7 @@ async function claim(db:DB,scope:DiscordScope) {
     ORDER BY d.next_try,d.registration_id LIMIT 1 FOR UPDATE OF d SKIP LOCKED)
     UPDATE regular27.discord_links d SET lease=$5,lease_until=now()+interval '3 minutes'
     FROM candidate c WHERE d.registration_id=c.registration_id
-    RETURNING d.*,c.student_key,c.class_id,c.class_label,
+    RETURNING d.*,c.student_key,c.class_id,c.class_label,c.section,
       d.invite_until>now() AS active_invite,d.bound_at>now()-interval '24 hours' AS recent`,
     ['registrationId' in scope?scope.registrationId:null,'studentKey' in scope?scope.studentKey:null,
       'discordId' in scope?scope.discordId:null,'from' in scope?scope.from:null,lease])
@@ -70,9 +90,10 @@ async function claim(db:DB,scope:DiscordScope) {
     const end=release ? 'lease=NULL,lease_until=NULL' : "lease_until=now()+interval '3 minutes'"
     const result=await db.query(`UPDATE regular27.discord_links d SET ${changes},${end}
       WHERE registration_id=$1 AND lease=$2 AND lease_until>now()
-        AND EXISTS(SELECT 1 FROM regular27.discord_eligible e WHERE e.registration_id=d.registration_id
-          AND e.class_id=$3 AND e.class_label=$4)
-      RETURNING registration_id`,[row.registration_id,lease,row.class_id,row.class_label,...values])
+        AND EXISTS(SELECT 1 FROM regular27.discord_eligible e
+          JOIN regular27.registrations r ON r.id=e.registration_id WHERE e.registration_id=d.registration_id
+          AND e.class_id=$3 AND e.class_label=$4 AND r.section=$${5+values.length}::jsonb)
+      RETURNING registration_id`,[row.registration_id,lease,row.class_id,row.class_label,...values,JSON.stringify(row.section)])
     if (!result.rows.length) throw new Stale()
   }
   return {row,save}
@@ -82,9 +103,9 @@ type Job=NonNullable<Awaited<ReturnType<typeof claim>>>
 
 async function provision(job:Job,cfg:DiscordSettings,makeProvider:Provider):Promise<Outcome> {
   const {row,save}=job
-  const key=String(row.class_id)
-  const target=Object.hasOwn(cfg.classes,key) && cfg.classes[key]
-  if (!target || target.label!==row.class_label) throw new DiscordProviderError('settings')
+  const key=discordClassKey(cfg,row.section,row.class_id,row.class_label)
+  if (!key) throw new DiscordProviderError('settings')
+  const target=cfg.classes[key]
   const userId=String(row.discord_id),roleId=target.roleId
   const categories=roomCategories(cfg,target)
   const categoryId=String(row.category_id ?? categories[0])
