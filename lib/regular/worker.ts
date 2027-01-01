@@ -1,0 +1,92 @@
+import {randomUUID} from 'node:crypto'
+import {automationTransaction as transaction} from '../daechion/automation-store'
+import type {LedgerClient} from '../daechion/ledger'
+import type {SheetsApi} from '../daechion/sheets-publisher'
+import {januaryRoster,publishRoster,type RosterEntry,type RosterTarget} from './sheets'
+
+export async function seedJanuary(db:LedgerClient,api:SheetsApi,target:RosterTarget) {
+  const entries=await januaryRoster(api,target)
+  return transaction(db,async()=>{
+    const existing=await db.query('SELECT roster_imported_at FROM regular27.intake WHERE singleton FOR UPDATE')
+    if(existing.rows.length!==1||existing.rows[0].roster_imported_at ||
+       (await db.query('SELECT 1 FROM regular27.students LIMIT 1')).rows.length)
+      throw new Error('INITIAL_ROSTER_ALREADY_IMPORTED')
+    for(const entry of entries){
+      await db.query(`INSERT INTO regular27.students(student_key,name,student_phone,guardian_phone,preexisting)
+        VALUES ($1,$2,$3,$4,true)`,[entry.studentKey,entry.name,entry.studentPhone,entry.guardianPhone])
+    }
+    await db.query('UPDATE regular27.intake SET roster_imported_at=now(),roster_file=$1,master_gid=$2,january_gid=$3 WHERE singleton',
+      [target.spreadsheetId,target.masterGid,target.monthGid])
+    return {imported:entries.length,missingStudentPhone:entries.filter(e=>!e.studentPhone).length}
+  })
+}
+
+type Job=RosterEntry & {attempts:number}
+type Targets=Record<string,RosterTarget>
+export function rosterTargets(spreadsheetId:string, raw:string):Targets {
+  const map:unknown=JSON.parse(raw)
+  if(!/^[\w-]{20,200}$/.test(spreadsheetId)||!map||Array.isArray(map)||typeof map!=='object')
+    throw Error('INVALID_ROSTER_TARGETS')
+  const result:Targets={}
+  const used=new Set([0])
+  for(const [month,gid] of Object.entries(map)) {
+    if(!/^2027-(0[1-9]|1[0-2])$/.test(month)||!Number.isSafeInteger(gid)||gid<=0||gid>2147483647||used.has(gid))
+      throw Error('INVALID_ROSTER_TARGETS')
+    used.add(gid)
+    result[month]={spreadsheetId,masterGid:0,monthGid:gid}
+  }
+  if(!result['2027-01'])throw Error('INVALID_ROSTER_TARGETS')
+  return result
+}
+
+// A lease survives a process crash. The next worker checks both tabs and the
+// original registration marker before attempting any write.
+export async function syncOne(db:LedgerClient,api:SheetsApi,targets:Targets) {
+  const {rows:[cfg]}=await db.query('SELECT roster_file,master_gid,january_gid FROM regular27.intake WHERE singleton AND roster_imported_at IS NOT NULL')
+  if(!cfg || !targets['2027-01'] || cfg.january_gid!==targets['2027-01'].monthGid ||
+     Object.values(targets).some(t=>t.spreadsheetId!==cfg.roster_file || t.masterGid!==cfg.master_gid))
+    throw Error('ROSTER_FILE_MISMATCH')
+  const lease=randomUUID()
+  const {rows:[job]}=await db.query<Job & Record<string,unknown>>(`
+    WITH next_job AS (
+      SELECT j.registration_id FROM regular27.roster_jobs j
+        JOIN regular27.registrations r ON r.id=j.registration_id
+      WHERE j.state='pending' AND next_try<=now() AND r.state='confirmed' AND r.month=ANY($2::text[])
+      ORDER BY next_try,registration_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+    ), claimed AS (
+      UPDATE regular27.roster_jobs j SET attempts=j.attempts+1,lease=$1,next_try=now()+interval '3 minutes'
+      FROM next_job n WHERE n.registration_id=j.registration_id RETURNING j.registration_id,j.attempts
+    )
+    SELECT r.id,r.student_key AS "studentKey",s.name AS "studentName",s.student_phone AS "studentPhone",
+      s.guardian_phone AS "guardianPhone",r.month,r.class_label AS "classLabel",r.source,r.mode,
+      (r.paid_amount IS NOT NULL) AS paid,r.tuition,c.attempts,
+      EXISTS(SELECT 1 FROM regular27.lms_jobs l WHERE l.registration_id=r.id) AS "managedLms"
+    FROM claimed c JOIN regular27.registrations r ON r.id=c.registration_id
+    JOIN regular27.students s ON s.student_key=r.student_key`,[lease,Object.keys(targets)])
+  if(!job) {
+    const {rows}=await db.query(`SELECT 1 FROM regular27.roster_jobs j JOIN regular27.registrations r
+      ON r.id=j.registration_id WHERE j.state='pending' AND NOT(r.month=ANY($1::text[])) LIMIT 1`,[Object.keys(targets)])
+    return rows.length?'missing-month':'empty'
+  }
+  let state:'pending'|'review'|'synced'
+  try{
+    const target=targets[job.month]
+    state=target ? await publishRoster(api,target,job) : 'review'
+  }catch{
+    state=job.attempts<5?'pending':'review'
+  }
+  const saved=await db.query(`UPDATE regular27.roster_jobs SET state=$3,lease=NULL,
+      synced_at=CASE WHEN $3='synced' THEN now() ELSE NULL END,
+      next_try=now()+interval '1 minute'*least(attempts,5)
+    WHERE registration_id=$1 AND lease=$2 AND state='pending' RETURNING state`,[job.id,lease,state])
+  return saved.rows.length ? state : 'stale'
+}
+
+// Explicitly recheck one reviewed projection, never repeat payment, enrollment or notification.
+export async function requeueReview(db:LedgerClient,studentKey:string) {
+  if(!/^R27-\d{3,10}$/.test(studentKey)) throw Error('INVALID_STUDENT_KEY')
+  const {rows}=await db.query(`UPDATE regular27.roster_jobs j SET state='pending',attempts=0,next_try=now()
+    FROM regular27.registrations r WHERE j.registration_id=r.id AND r.student_key=$1
+    AND r.state='confirmed' AND j.state='review' RETURNING j.registration_id`,[studentKey])
+  return {requeued:rows.length}
+}

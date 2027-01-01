@@ -13,6 +13,7 @@
 # testing
 /coverage
 /.test-build/
+/.regular-build/
 /.daechion-test-build/
 /.daechion-worker-build/
 

@@ -1,0 +1,209 @@
+import { createHash, randomBytes } from 'node:crypto'
+import { z } from 'zod'
+import { withAutomationClient } from '../daechion/database'
+import type { LedgerClient } from '../daechion/ledger'
+import { readRegularBody, sameSite } from './admin-http'
+import { DiscordFlowError } from './discord-contract'
+import { studentFollowup,type FollowupOptions } from './followup'
+import {
+  beginDiscord, checkDiscord, confirmDiscord, consumeDiscordState, finishDiscord, openDiscord, readDiscord, requireRoster,
+} from './discord-store'
+
+interface DiscordWebPorts extends FollowupOptions {
+  enabled:boolean
+  origin:string
+  sheetId:string
+  clientId:string
+  clientSecret:string
+  run:typeof withAutomationClient
+  fetch:typeof fetch
+}
+
+export function discordWebPorts(env=process.env):DiscordWebPorts {
+  return {
+    enabled:env.REGULAR27_DISCORD_ENABLED==='true',
+    followup:env.REGULAR27_FOLLOWUP_ENABLED==='true',
+    notionUrl:env.REGULAR27_WELCOME_GUIDE_REVIEWED==='true'?env.REGULAR27_WELCOME_NOTION_URL:undefined,
+    cardUrl:env.REGULAR27_CARD_URL,
+    origin:env.REGULAR27_ORIGIN ?? '',
+    sheetId:env.REGULAR27_SHEET_ID ?? '',
+    clientId:env.REGULAR27_DISCORD_CLIENT_ID ?? '',
+    clientSecret:env.REGULAR27_DISCORD_CLIENT_SECRET ?? '',
+    run:withAutomationClient, fetch,
+  }
+}
+
+const discord='https://discord.com'
+const callbackPath='/api/regular/discord/callback'
+const sessionName='__Host-regular27_discord'
+const hash=(value:string)=>createHash('sha256').update(value).digest('base64url')
+// A slow response from a previous tab must not clear a more recent login's verifier.
+const verifierName=(state:string)=>'__Host-regular27_pkce_'+hash(state).slice(0,16)
+const opaque=z.string().regex(/^[A-Za-z0-9_-]{43}$/)
+const snowflake=z.string().regex(/^[1-9]\d{16,19}$/)
+const input=z.discriminatedUnion('action',[
+  z.strictObject({action:z.literal('open'),token:opaque}),
+  z.strictObject({action:z.literal('status')}),
+  z.strictObject({action:z.literal('login')}),
+  z.strictObject({action:z.literal('confirm'),userId:snowflake,confirmation:opaque}),
+  z.strictObject({action:z.literal('check')}),
+])
+const headers={
+  'Cache-Control':'private, no-store', 'Referrer-Policy':'no-referrer',
+  'X-Robots-Tag':'noindex, nofollow', 'X-Content-Type-Options':'nosniff',
+}
+const json=(body:unknown,status=200)=>Response.json(body,{headers,status})
+const error=(message:string,status:number)=>json({error:message},status)
+const disabled=()=>error('현재 디스코드 연결을 준비 중입니다.',404)
+const invalid=()=>error('연결 시간이 지났거나 이미 사용한 링크입니다. 가장 최근 문자로도 열리지 않으면 학원에 재발급을 요청해 주세요.',401)
+
+export function configured(ports:DiscordWebPorts) {
+  return ports.enabled && !!ports.sheetId.trim() && snowflake.safeParse(ports.clientId).success &&
+    /^\S+$/.test(ports.clientSecret) && ports.origin.startsWith('https://') &&
+    URL.canParse(ports.origin) && new URL(ports.origin).origin===ports.origin
+}
+
+function run<T>(ports:DiscordWebPorts,fn:(db:LedgerClient)=>Promise<T>) {
+  return ports.run(async db=>{
+    await requireRoster(db,ports.sheetId)
+    return fn(db)
+  })
+}
+
+// Lax allows the top-level GET from Discord. All other actions require a same-origin JSON POST.
+function setCookie(response:Response,name:string,value:string,seconds:number) {
+  response.headers.append('Set-Cookie',`${name}=${value}; Path=/; Max-Age=${seconds}; HttpOnly; Secure; SameSite=Lax`)
+  return response
+}
+
+function cookie(request:Request,name:string) {
+  const matches=request.headers.get('cookie')?.split(';').map(x=>x.trim()).filter(x=>x.startsWith(name+'='))
+  if (matches?.length!==1) return
+  return opaque.safeParse(matches[0].slice(name.length+1)).data
+}
+
+function authorize(ports:DiscordWebPorts,state:string) {
+  const verifier=randomBytes(32).toString('base64url')
+  const params=new URLSearchParams({
+    response_type:'code',client_id:ports.clientId,scope:'identify',prompt:'consent',
+    redirect_uri:ports.origin+callbackPath,state,
+    code_challenge_method:'S256',code_challenge:hash(verifier),
+  })
+  return setCookie(json({url:discord+'/oauth2/authorize?'+params}),verifierName(state),verifier,600)
+}
+
+export async function discordStudent(request:Request,ports:DiscordWebPorts) {
+  try {
+    if (!configured(ports)) return disabled()
+    if (request.method!=='POST') return error('지원하지 않는 요청입니다.',405)
+    const site=request.headers.get('sec-fetch-site')
+    if (!sameSite(request,ports.origin) || (site!==null && site!=='same-origin'))
+      return error('요청 출처를 확인해 주세요.',403)
+    if (new URL(request.url).search) return error('문자에서 연결 링크를 다시 열어 주세요.',400)
+    const body=await readRegularBody(request,1024)
+    if ('failure' in body) return error('연결 요청 형식과 크기를 확인해 주세요.',body.failure.status)
+    const parsed=input.safeParse(body.data)
+    if (!parsed.success) return error('연결 요청 내용을 확인해 주세요.',400)
+    const data=parsed.data
+    if (data.action==='open') {
+      const {session,view}=await run(ports,async db=>{
+        const opened=await openDiscord(db,data.token)
+        return {session:opened.session,view:await studentFollowup(db,opened.session,opened.view,ports)}
+      })
+      return setCookie(json(view),sessionName,opaque.parse(session),86400)
+    }
+    const session=cookie(request,sessionName)
+    if (!session) return invalid()
+    switch (data.action) {
+      case 'login': return authorize(ports,opaque.parse(await run(ports,db=>beginDiscord(db,session))))
+      case 'status':
+      case 'confirm':
+      case 'check': return json(await run(ports,async db=>{
+        const view=data.action==='confirm'?await confirmDiscord(db,session,data.userId,data.confirmation):
+          data.action==='check'?await checkDiscord(db,session):await readDiscord(db,session)
+        return studentFollowup(db,session,view,ports)
+      }))
+    }
+  } catch (e) {
+    if (e instanceof DiscordFlowError) {
+      if (e.code==='invalid') return invalid()
+      if (e.code==='disabled') return disabled()
+      if (e.code==='conflict') return error('계정이나 연결 상태가 바뀌었습니다. 새로고침 후 계정과 반을 다시 확인해 주세요.',409)
+      if (e.code==='wait') {
+        const response=error('5초 뒤에 입장을 다시 확인해 주세요.',429)
+        response.headers.set('Retry-After','5')
+        return response
+      }
+    }
+    return error('연결 상태를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.',503)
+  }
+}
+
+const profile=z.object({
+  id:snowflake,username:z.string().trim().min(2).max(64),
+  bot:z.literal(false).optional(),system:z.literal(false).optional(),
+})
+const noCache={cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'} as const
+async function identify(ports:DiscordWebPorts,code:string,verifier:string) {
+  const auth='Basic '+Buffer.from(ports.clientId+':'+ports.clientSecret).toString('base64')
+  const agent='DiscordBot ('+ports.origin+', 1.0)'
+  const post=(path:string,params:Record<string,string>,timeout:number)=>ports.fetch(discord+'/api/oauth2/token'+path,{
+    ...noCache, method:'POST', signal:AbortSignal.timeout(timeout), body:new URLSearchParams(params),
+    headers:{Authorization:auth,'Content-Type':'application/x-www-form-urlencoded','User-Agent':agent},
+  })
+  const response=await post('',{
+    grant_type:'authorization_code',code,code_verifier:verifier,redirect_uri:ports.origin+callbackPath,
+  },8000)
+  if (!response.ok) throw Error('DISCORD_TOKEN')
+  const token=z.object({access_token:z.string().min(1).max(4096),token_type:z.string(),scope:z.string()})
+    .parse(await response.json())
+  try {
+    if (token.token_type!=='Bearer' || token.scope!=='identify') throw Error('DISCORD_SCOPE')
+    const me=await ports.fetch(discord+'/api/v10/users/@me',{
+      ...noCache, signal:AbortSignal.timeout(8000),
+      headers:{Authorization:'Bearer '+token.access_token,'User-Agent':agent,'Content-Type':'application/json'},
+    })
+    if (!me.ok) throw Error('DISCORD_ACCOUNT')
+    const {id,username}=profile.parse(await me.json())
+    return {id,username}
+  } finally {
+    // This dedicated login app needs no ongoing access. Never persist either OAuth token.
+    try {await post('/revoke',{token:token.access_token,token_type_hint:'access_token'},2500)}
+    catch { /* A failed revocation must not replay the authorization code. */ }
+  }
+}
+
+function redirect(result:''|'failed'|'cancelled') {
+  const location='/regular/discord'+(result ? '?auth='+result : '')
+  return new Response(null,{status:303,headers:{...headers,Location:location}})
+}
+
+export async function discordCallback(request:Request,ports:DiscordWebPorts) {
+  let consumedCookie=''
+  let result:''|'failed'|'cancelled'='failed'
+  try {
+    if (request.method!=='GET' || !configured(ports)) return redirect('failed')
+    const session=cookie(request,sessionName)
+    const query=new URL(request.url).searchParams
+    const states=query.getAll('state')
+    if (!session || states.length!==1 || !opaque.safeParse(states[0]).success) return redirect('failed')
+    const name=verifierName(states[0])
+    const verifier=cookie(request,name)
+    if (!verifier) return redirect('failed')
+    // Commit the one-use state before any network I/O. finishDiscord rechecks the attempt
+    // in case another login started while Discord was answering.
+    const attempt=await run(ports,db=>consumeDiscordState(db,session,states[0]))
+    consumedCookie=name
+    const errors=query.getAll('error'),codes=query.getAll('code')
+    if (query.getAll('iss').length===1 && query.get('iss')===discord) {
+      if (errors.length===1 && errors[0]==='access_denied' && !codes.length) result='cancelled'
+      if (!errors.length && codes.length===1 && /^[\x21-\x7e]{1,512}$/.test(codes[0])) {
+        const account=await identify(ports,codes[0],verifier)
+        await run(ports,db=>finishDiscord(db,session,attempt,account))
+        result=''
+      }
+    }
+  } catch { result='failed' }
+  const response=redirect(result)
+  return consumedCookie ? setCookie(response,consumedCookie,'',0) : response
+}

@@ -1,0 +1,338 @@
+import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
+import { z } from 'zod'
+import type { LedgerClient } from '../daechion/ledger'
+import type { StudentPort, DaechionEnrollment, StudentInput } from '../daechion/client'
+import { firstLessonTarget, type FirstLessonAccessInput, type FirstLessonAccessResult,
+  type LessonCourse } from '../daechion/first-lesson'
+import type { PaymentProvider } from '../daechion/payssam'
+import { frozenJob } from './billing'
+import { decidePayment } from './payment'
+import { parseStudent } from './policy'
+import { canSelectLessons, pinnedTargets, type lmsIssues } from './lms-store'
+import { RegularIdentityError, resolveRegularStudent } from './lms-identity'
+
+type Course=Omit<LessonCourse,'weeklyLectures'> & {weeklyLectures:{id:number;name:string}[]}
+interface Ports {
+  tenantId:string
+  payment:PaymentProvider
+  api:StudentPort & {
+    me():Promise<{tenantId:string|number}>
+    lectures():Promise<Course[]>
+    enroll(lectureId:number,studentId:number):Promise<DaechionEnrollment>
+  }
+  access:{
+    isAvailable():boolean
+    refreshSession():Promise<{refreshed:true}>
+    ensureFirstLessonAccess(input:FirstLessonAccessInput):Promise<FirstLessonAccessResult>
+    ensureContentAccess(input:{
+      lectureId:number;studentId:number;studentName:string;studentPhone:string
+      weeklyLectureIds:number[];beforeWrite():Promise<void>
+    }):Promise<FirstLessonAccessResult>
+  }
+}
+
+const scopeSchema=z.union([
+  z.strictObject({studentKey:z.string().regex(/^R27-[0-9]{3,10}$/),registrationId:z.uuidv4()}),
+  z.strictObject({from:z.iso.datetime({offset:true})}),
+])
+type Scope=z.infer<typeof scopeSchema>
+type Issue=keyof typeof lmsIssues
+type Row=Record<string,unknown>
+type Outcome='empty'|'pending'|'done'|'review'|'stale'
+class Halt extends Error {
+  constructor(readonly issue:Issue,readonly retry=false) { super(issue) }
+}
+class Stale extends Error {}
+const current="registration_id=$1 AND lease=$2 AND state='running' AND lease_until>now()"
+const extend="lease_until=now()+interval '10 minutes'"
+
+async function claim(db:LedgerClient,scope:Scope) {
+  const lease=randomUUID()
+  const {rows:[job]}=await db.query(`WITH candidate AS (
+    SELECT l.registration_id FROM regular27.lms_jobs l JOIN regular27.registrations r ON r.id=l.registration_id
+    WHERE r.state='confirmed' AND ((l.state='pending' AND l.next_try<=now()) OR
+      (l.state='running' AND l.lease_until<=now()))
+      AND ((r.student_key=$1 AND r.id=$2::uuid) OR r.confirmed_at>=$3::timestamptz)
+    ORDER BY l.next_try,l.registration_id LIMIT 1 FOR UPDATE OF l SKIP LOCKED)
+    UPDATE regular27.lms_jobs l SET state='running',lease=$4,${extend},attempts=attempts+1,issue=NULL
+    FROM candidate c WHERE c.registration_id=l.registration_id RETURNING l.*`,
+    ['studentKey' in scope ? scope.studentKey : null,'registrationId' in scope ? scope.registrationId : null,
+      'from' in scope ? scope.from : null,lease])
+  if (!job) return null
+  const args=[String(job.registration_id),lease]
+  async function update(fields:string,...params:unknown[]) {
+    const result=await db.query(`UPDATE regular27.lms_jobs SET ${fields} WHERE ${current}
+      RETURNING registration_id`,[...args,...params])
+    if (!result.rows.length) throw new Stale()
+  }
+  async function evidence() {
+    const {rows:[row]}=await db.query(`SELECT r.*,s.name,s.student_phone,s.guardian_phone,s.preexisting,
+      b.account,b.bill_id,b.reserved_at,b.paid_at,b.phase,
+      EXISTS(SELECT 1 FROM regular27.requests a WHERE a.registration_id=r.id AND a.source=r.source) AS has_request
+      FROM regular27.registrations r JOIN regular27.students s USING(student_key)
+      LEFT JOIN regular27.bills b ON b.registration_id=r.id
+      WHERE r.id=$1 AND EXISTS(SELECT 1 FROM regular27.lms_jobs WHERE ${current})`,args)
+    if (!row) throw new Stale()
+    return row
+  }
+  async function advance(lectureId:number,prior:string,state:string,ids:number[],studentId:number) {
+    const result=await db.query(`UPDATE regular27.lms_grants g SET state=$5,lesson_ids=$6::jsonb,
+      verified_at=CASE WHEN $5='done' THEN now() END
+      WHERE g.registration_id=$1 AND g.lecture_id=$3 AND g.state=$4
+        AND (g.lesson_ids IS NULL OR g.lesson_ids=$6::jsonb)
+        AND EXISTS(SELECT 1 FROM regular27.lms_jobs WHERE ${current} AND student_id=$7)
+      RETURNING lecture_id`,[...args,lectureId,prior,state,JSON.stringify(ids),studentId])
+    if (!result.rows.length) {
+      // A replaced lease belongs to the new worker. A mismatch under our
+      // own lease is an inconsistent grant and must not loop indefinitely.
+      await evidence()
+      throw new Halt('unconfirmed')
+    }
+  }
+  return {job,args,update,evidence,advance}
+}
+type Claim=NonNullable<Awaited<ReturnType<typeof claim>>>
+
+async function reserveCreation(db:LedgerClient,work:Claim) {
+  const {rows}=await db.query(`UPDATE regular27.lms_jobs SET creation_attempted=true,${extend}
+    WHERE ${current} AND student_id IS NULL AND NOT creation_attempted RETURNING registration_id`,work.args)
+  if (rows.length!==1) throw new Stale()
+}
+
+async function checkEvidence(row:Row,payment:PaymentProvider) {
+  if (row.state!=='confirmed' || row.preexisting || !row.has_request) throw new Halt('payment')
+  if (row.source==='onsite') {
+    const proof=row.evidence as {kind?:string;reference?:string}|null
+    if (row.mode!=='offline' || row.bill_id || !row.checked_by || !proof?.reference ||
+        !['roster','receipt'].includes(proof.kind ?? '')) throw new Halt('payment')
+    return
+  }
+  const bill=frozenJob(row,String(row.bill_id))
+  if (row.source!=='web' || row.phase!=='paid' || !row.paid_at || row.account!==payment.accountId ||
+      !bill || bill.amountWon!==row.paid_amount) throw new Halt('payment')
+  const observation=await payment.read(bill.billId).catch(()=>{throw new Halt('payment_read',true)})
+  const decision=decidePayment(observation,{bill_id:bill.billId,total:bill.amountWon,reserved_at:row.reserved_at},Date.now())
+  if (decision.state==='retry') throw new Halt('payment_read',true)
+  if (decision.state!=='paid' || Date.parse(decision.approvedAt)!==new Date(row.paid_at as string).getTime())
+    throw new Halt('payment')
+}
+
+// Coordinate with Process 2 in the same PostgreSQL database. Keep the session
+// lock only while resolving a login, never a transaction across network I/O.
+class UnlockFailure extends Error {}
+async function withPhones<T>(db:LedgerClient,student:StudentInput,fn:()=>Promise<T>) {
+  const held:string[]=[]
+  try {
+    for (const phone of [student.studentPhone,...(student.guardianPhone?[student.guardianPhone]:[])].sort()) {
+      const {rows:[lock]}=await db.query('SELECT pg_try_advisory_lock(61131,hashtext($1)) AS ok',[phone])
+      if (!lock.ok) throw new Halt('busy',true)
+      held.push(phone)
+      for (const table of ['daechion_orders.phone_claims','daechion_automation.identity_phone_claims']) {
+        if ((await db.query('SELECT to_regclass($1) IS NOT NULL AS present',[table])).rows[0].present &&
+            (await db.query(`SELECT 1 FROM ${table} WHERE phone=$1`,[phone])).rows.length)
+          throw new Halt('busy',true)
+      }
+    }
+    return await fn()
+  } finally {
+    for (const phone of held.reverse()) {
+      const result=await db.query('SELECT pg_advisory_unlock(61131,hashtext($1)) AS ok',[phone])
+        .catch(()=>{throw new UnlockFailure()})
+      if (!result.rows[0]?.ok) throw new UnlockFailure()
+    }
+  }
+}
+
+function sameIds(ids:number[],actual:number[]) {
+  return Array.isArray(actual) && actual.length===ids.length && new Set(actual).size===ids.length &&
+    ids.every(id=>actual.includes(id))
+}
+
+function selectLessons(courses:Course[],lectureId:number,firstLessonId:number|null) {
+  const course=courses.find(c=>c.id===lectureId)
+  if (!course?.opened) throw new Halt('course')
+  try {firstLessonTarget(courses,lectureId,firstLessonId ? [firstLessonId] : [])}
+  catch {throw new Halt('lesson')}
+  if (!canSelectLessons(course.weeklyLectures,firstLessonId!==null)) throw new Halt('lesson')
+  return firstLessonId ? [firstLessonId] : course.weeklyLectures.map(week=>week.id)
+}
+
+async function checkLogin(api:Ports['api'],contact:StudentInput,knownId:number) {
+  try {
+    const {student}=await resolveRegularStudent(api,contact,{
+      knownId,creationAttempted:true,async beforeCreate(){throw new Halt('binding')},
+    })
+    return student.name
+  } catch (error) {
+    if (error instanceof RegularIdentityError) throw new Halt(error.code,error.code==='lookup')
+    throw error
+  }
+}
+
+async function runJob(db:LedgerClient,ports:Ports,work:Claim) {
+  const {api,access,payment}=ports
+  const {job,args,update,evidence,advance}=work
+  const row=await evidence()
+  const recheck=async()=>{
+    if (!isDeepStrictEqual(row,await evidence())) throw new Halt('payment')
+    await checkEvidence(row,payment)
+    await update(extend)
+  }
+  await checkEvidence(row,payment)
+  const {tenantId,targets}=pinnedTargets(row.section)
+  if (tenantId!==ports.tenantId || tenantId!==job.tenant_id) throw new Halt('tenant')
+  const {rows:grants}=await db.query(`SELECT lecture_id,first_lesson_id,state,lesson_ids
+    FROM regular27.lms_grants WHERE registration_id=$1`,[args[0]])
+  if (!targets.length || grants.length!==targets.length) throw new Halt('course')
+  for (const target of targets) {
+    const grant=grants.find(g=>Number(g.lecture_id)===target.lectureId)
+    if (!grant || (grant.first_lesson_id===null ? null : Number(grant.first_lesson_id))!==target.firstLessonId)
+      throw new Halt('course')
+    // Only classroom registrations have an independently confirmed enrollment
+    // before the browser stage. Never resume an indeterminate browser write.
+    const readyForAccess=target.firstLessonId===null && grant.state==='enrolled'
+    if ((!readyForAccess && !['pending','done'].includes(String(grant.state))) ||
+        (grant.state!=='pending' && !job.student_id))
+      throw new Halt('unconfirmed')
+  }
+  const catalog=async()=>{
+    const me=await api.me().catch(()=>{throw new Halt('auth',true)})
+    if (String(me.tenantId)!==tenantId) throw new Halt('tenant')
+    return api.lectures().catch(()=>{throw new Halt('catalog',true)})
+  }
+  const courses=await catalog()
+  const plans=targets.map(({lectureId,firstLessonId})=>{
+    const ids=selectLessons(courses,lectureId,firstLessonId)
+    const grant=grants.find(g=>Number(g.lecture_id)===lectureId)!
+    if (grant.lesson_ids && !sameIds(ids,grant.lesson_ids as number[])) throw new Halt('lesson')
+    // Preserve the enrollment response order across a classroom access retry.
+    // The picker accepts a set, while the database fence compares JSON arrays.
+    return {lectureId,firstLessonId,ids:(grant.lesson_ids as number[]|null) ?? ids,state:String(grant.state)}
+  })
+  if (!access.isAvailable()) throw new Halt('auth',true)
+  try {
+    if (!(await access.refreshSession()).refreshed) throw new Halt('auth',true)
+  } catch (error) {
+    throw new Halt(error instanceof Error && error.message==='CONTENT_SESSION_BUSY'?'busy':'auth',true)
+  }
+  const contact=parseStudent({name:row.name,studentPhone:row.student_phone,guardianPhone:row.guardian_phone})
+  const input:StudentInput={name:contact.name,studentPhone:contact.studentPhone,
+    ...(contact.guardianPhone ? {guardianPhone:contact.guardianPhone} : {})}
+  const profile=await withPhones(db,input,async()=>{
+    let blocked:unknown
+    try {
+      // The resolver performs a second lookup after reserving creation. Guard
+      // the POST itself as well, even if that lookup was unusually slow.
+      const {student}=await resolveRegularStudent({
+        students:(phone,name)=>api.students(phone,name),student:id=>api.student(id),
+        async createStudent(data) {
+          try {
+            await recheck()
+            await reserveCreation(db,work)
+          } catch (error) {blocked=error;throw error}
+          return api.createStudent(data)
+        },
+      },input,{
+        knownId:job.student_id ? Number(job.student_id) : undefined,
+        creationAttempted:job.creation_attempted===true,
+        async beforeCreate() {
+          await update(extend)
+        },
+      })
+      await update(`student_id=$3,linked_at=coalesce(linked_at,now()),${extend}`,student.id)
+      return student
+    } catch (error) {
+      if (blocked) throw blocked
+      if (error instanceof RegularIdentityError)
+        throw new Halt(error.code,error.code==='lookup' || (error.code==='create_unknown' && !job.creation_attempted))
+      if (error instanceof Stale) throw error
+      throw new Halt('binding')
+    }
+  })
+
+  const studentId=profile.id
+  for (const {lectureId,firstLessonId,ids,state} of plans) {
+    if (state==='done') continue
+    const common={lectureId,studentId,studentName:profile.name,studentPhone:input.studentPhone}
+    let stage=state
+    const move=async(next:string)=>{
+      await advance(lectureId,stage,next,ids,studentId)
+      stage=next
+    }
+    let blocked:unknown
+    // The browser provider can call the guard at more than one confirmation
+    // step. Preserve the underlying reason even if the provider sanitizes it.
+    const beforeWrite=async()=>{
+      try {
+        await checkLogin(api,input,studentId)
+        await recheck()
+        await move(firstLessonId ? 'writing' : 'applying')
+      } catch (error) {blocked=error;throw error}
+    }
+    let result:FirstLessonAccessResult
+    try {
+      if (firstLessonId) {
+        // The lecture enrollment endpoint would also grant future months.
+        result=await access.ensureFirstLessonAccess({...common,weeklyLectureId:firstLessonId,
+          enrollmentRecorded:false,beforeWrite,recordEnrollment:async()=>{
+            if (stage!=='writing') throw new Halt('unconfirmed')
+            await move('enrolled')
+          }})
+      } else {
+        if (stage==='pending') {
+          common.studentName=await checkLogin(api,input,studentId)
+          if (!sameIds(ids,selectLessons(await catalog(),lectureId,null))) throw new Halt('lesson')
+          await recheck()
+          await move('writing')
+          const enrollment=await api.enroll(lectureId,studentId)
+          if (enrollment.studentId!==studentId || enrollment.lectureId!==lectureId ||
+              !sameIds(ids,[...enrollment.enrolledWeeklyLectureIds,...enrollment.alreadyEnrolledWeeklyLectureIds]))
+            throw new Halt('enroll')
+          await move('enrolled')
+        }
+        result=await access.ensureContentAccess({...common,weeklyLectureIds:[...ids],beforeWrite})
+      }
+    } catch (error) {
+      const cause=blocked ?? error
+      if (cause instanceof Stale) throw cause
+      const noUncertainWrite=stage==='pending' || (!firstLessonId && stage==='enrolled')
+      if (cause instanceof Halt) throw new Halt(cause.issue,noUncertainWrite && cause.retry)
+      if (noUncertainWrite && error instanceof Error && error.message==='CONTENT_SESSION_BUSY')
+        throw new Halt('busy',true)
+      throw new Halt(!firstLessonId && stage==='writing' ? 'enroll' : 'access')
+    }
+    if (stage!==(firstLessonId?'enrolled':'applying') || result?.verified!==true ||
+        result.lectureId!==lectureId || result.studentId!==studentId || !sameIds(ids,result.weeklyLectureIds))
+      throw new Halt('access')
+    await move('done')
+  }
+  await recheck()
+  const {rows:[count]}=await db.query(`SELECT count(*)::int AS n FROM regular27.lms_grants
+    WHERE registration_id=$1 AND state='done'`,[args[0]])
+  if (count.n!==plans.length) throw new Halt('unconfirmed')
+}
+
+// The caller owns one dedicated database connection for this entire invocation.
+export async function runNextLms(db:LedgerClient,ports:Ports,scope:Scope):Promise<Outcome> {
+  const work=await claim(db,scopeSchema.parse(scope))
+  if (!work) return 'empty'
+  let issue:Issue|null=null
+  let status:'done'|'pending'|'review'='done'
+  try {
+    await runJob(db,ports,work)
+  } catch (error) {
+    if (error instanceof UnlockFailure) throw error
+    if (error instanceof Stale) return 'stale'
+    issue=error instanceof Halt ? error.issue : 'unconfirmed'
+    status=error instanceof Halt && error.retry && Number(work.job.attempts)<5 ? 'pending' : 'review'
+  }
+  try {
+    await work.update(`state=$3,issue=$4,lease=NULL,lease_until=NULL,
+      next_try=now()+interval '1 minute',finished_at=CASE WHEN $3='done' THEN now() END`,status,issue)
+    return status
+  } catch (error) {
+    if (error instanceof Stale) return 'stale'
+    throw error
+  }
+}

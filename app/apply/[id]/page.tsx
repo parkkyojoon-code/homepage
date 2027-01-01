@@ -200,19 +200,19 @@ export default function ApplyPage() {
         })
       })
 
-      if (response.ok) {
+      const result = await response.json()
+      if (response.ok && result?.success === true) {
         setIsComplete(true)
       } else {
-        // API 없어도 일단 성공 처리 (개발 환경)
-        setIsComplete(true)
+        setErrors({ submit: result?.code === 'CLASS_UNAVAILABLE'
+          ? '현재 신청할 수 없는 수업입니다. 수업 목록에서 다시 확인해 주세요.'
+          : '신청이 완료되지 않았습니다. 담당자에게 문의해 주세요.' })
       }
-    } catch (error) {
-      // API 없어도 일단 성공 처리 (개발 환경)
-      console.log('API 연동 필요:', error)
-      setIsComplete(true)
+    } catch {
+      setErrors({ submit: '신청 결과를 확인할 수 없습니다. 다시 신청하기 전에 담당자에게 확인해 주세요.' })
+    } finally {
+      setIsSubmitting(false)
     }
-
-    setIsSubmitting(false)
   }
 
   // 완료 화면
@@ -756,6 +756,11 @@ export default function ApplyPage() {
             )}
           </div>
 
+          {errors.submit && (
+            <p role="alert" style={{ color: '#FF9999', marginBottom: '1rem' }}>
+              {errors.submit}{' '}<Link href="/classes" style={{ textDecoration: 'underline' }}>수업 목록으로 돌아가기</Link>
+            </p>
+          )}
           {/* 제출 버튼 */}
           <motion.button
             type="submit"

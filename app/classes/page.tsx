@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useMemo, useCallback } from "react"
 import { motion, AnimatePresence } from "framer-motion"
 import ClassCard from "@/components/classes/ClassCard"
+import { operon, operonId, type PublicOffer } from '@/lib/regular/public'
 import CartEntry from '@/components/daechion/CartEntry'
 import {CLASS_CATEGORIES,matchesClassCategory} from '@/lib/class-categories'
 import {
@@ -551,6 +552,7 @@ const getResponsiveConfig = (breakpoint: 'mobile' | 'tablet' | 'desktop') => {
 // 클래스 데이터 타입
 interface Class {
   id: string
+  firstMonthPrices?: {online:number;offline:number}
   type: 'free' | 'premium'
   category: string
   title: string
@@ -560,7 +562,7 @@ interface Class {
   price: number
   originalPrice: number
   duration: string
-  level: '고1' | '고2' | '고3' | '고1-2'
+  level: '고1' | '고2' | '고3' | '고1-2' | '고3, N수생' | '정규반'
   students: number
   rating: number
   features: string[]
@@ -606,6 +608,7 @@ export default function ClassesPage() {
   // Error handling state
   const [error, setError] = useState<string | null>(null)
   const [isInitialLoading, setIsInitialLoading] = useState(true)
+  const [regularUnavailable, setRegularUnavailable] = useState(false)
 
   // Initialize state from URL parameters on mount
   useEffect(() => {
@@ -639,12 +642,13 @@ export default function ClassesPage() {
 
   // API에서 수업 데이터 로드
   useEffect(() => {
+    const controller = new AbortController()
     const loadInitialData = async () => {
       try {
         setIsInitialLoading(true)
         setError(null)
 
-        const res = await fetch('/api/classes',{cache:'no-store'})
+        const res = await fetch('/api/classes',{cache:'no-store',signal:controller.signal})
         if (!res.ok) throw new Error('수업 데이터를 불러오는데 실패했습니다.')
         const data = await res.json()
 
@@ -669,8 +673,37 @@ export default function ClassesPage() {
         }))
 
         setClassesData(mapped)
-        setIsInitialLoading(false)
+        const withRegular = res.headers.get('X-Regular27-Public') === 'true'
+        if (mapped.length || !withRegular) setIsInitialLoading(false)
+        if (withRegular) {
+          // Do not block other products while the separate regular catalog loads.
+          const regularRequest = new AbortController()
+          controller.signal.addEventListener('abort',()=>regularRequest.abort(),{once:true})
+          const timeout = setTimeout(()=>regularRequest.abort(),12000)
+          void fetch('/api/regular/operon', {cache:'no-store',signal:regularRequest.signal})
+            .then(async response => {
+              if (response.status===404) return
+              if (!response.ok) throw new Error()
+              const {offer}:{offer:PublicOffer} = await response.json()
+              if (controller.signal.aborted || !offer || offer.preview) return
+              const firstMonthPrices = {online:offer.onlineTuition+offer.textbookFee,offline:offer.offlineTuition+offer.textbookFee}
+              const price = Math.min(firstMonthPrices.online,firstMonthPrices.offline)
+              const item:Class = {
+                id:operonId,type:'premium',category:operon.category,title:operon.name,instructor:'박교준',
+                description:operon.description,thumbnail:operon.image,price,originalPrice:price,firstMonthPrices,
+                duration:operon.duration,level:'정규반',students:0,rating:0,features:operon.keywords,
+                badge:operon.badge,popular:true,
+              }
+              setClassesData(current=>[item,...current.filter(c=>c.id!==operonId)])
+            }).catch(()=>{
+              if (!controller.signal.aborted) setRegularUnavailable(true)
+            }).finally(()=>{
+              clearTimeout(timeout)
+              if (!controller.signal.aborted) setIsInitialLoading(false)
+            })
+        }
       } catch (err) {
+        if (controller.signal.aborted) return
         setError(err instanceof Error ? err.message : '알 수 없는 오류가 발생했습니다.')
         setIsInitialLoading(false)
       }
@@ -678,6 +711,7 @@ export default function ClassesPage() {
 
 
     loadInitialData()
+    return () => controller.abort()
   }, [])
 
   // 메모이제이션된 필터링 및 검색
@@ -1404,8 +1438,11 @@ export default function ClassesPage() {
             </motion.div>
           )}
 
+          {regularUnavailable && <p role="status" style={{color:'#ffdb96',textAlign:'center',marginTop:16}}>
+            오페론 정규반을 불러오지 못했습니다. <button type="button" style={{textDecoration:'underline'}} onClick={()=>window.location.reload()}>다시 불러오기</button>
+          </p>}
           {/* Empty State with Glass Effect */}
-          {sortedClasses.length === 0 && (
+          {sortedClasses.length === 0 && !regularUnavailable && (
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}

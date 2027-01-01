@@ -33,6 +33,9 @@ test('legacy and lecture authentication remain isolated over HTTP',{timeout:1200
   const origin=`http://127.0.0.1:${port}`;
   const env={...process.env,NODE_ENV:'production',DATA_DIR:temp,ADMIN_PASSWORD:adminPassword,ADMIN_SECRET:randomBytes(32).toString('hex'),
    DAECHION_INTAKE_ENABLED:'false',DAECHION_ADMIN_ENABLED:'false',DAECHION_DATABASE_URL:'',
+   REGULAR27_ADMIN_ENABLED:'false',REGULAR27_SHEETS_ENABLED:'false',REGULAR27_ORIGIN:'',
+   REGULAR27_PUBLIC_ENABLED:'false',REGULAR27_INTAKE_ENABLED:'false',
+   REGULAR27_DISCORD_ENABLED:'false',REGULAR27_DISCORD_CLIENT_ID:'',REGULAR27_DISCORD_CLIENT_SECRET:'',
    LECTURES_DATABASE_URL:'',LECTURES_APP_ORIGIN:origin,LECTURES_ADDITIONAL_ORIGINS:'',LECTURES_WORKER_ENABLED:'false',LECTURES_WORKER_TOKEN:'',
    GOOGLE_SERVICE_ACCOUNT_JSON:'',GOOGLE_SHEET_ID:'',PAYSSAM_API_KEY:'',PAYSSAM_MEMBER:'',PAYSSAM_MERCHANT:'',SOLAPI_API_KEY:'',SOLAPI_API_SECRET:'',
    LECTURES_BOOTSTRAP_USERNAME:'',LECTURES_BOOTSTRAP_NAME:'',LECTURES_BOOTSTRAP_PASSWORD:''};
@@ -68,6 +71,37 @@ test('legacy and lecture authentication remain isolated over HTTP',{timeout:1200
    const r=await request('/api/admin/login',{method:'POST',body:{password:adminPassword}});assert.equal(r.status,200);adminCookie=cookieOf(r,'admin_session');
    const list=await request('/api/admin/students',{cookie:adminCookie});assert.equal(list.status,200);assert.deepEqual((await list.json()).map(s=>s.id),[student.id]);
   });
+  await t.test('new regular intake is unavailable by default even to existing administrators',async()=>{
+   for(const method of ['GET','POST','HEAD']){
+    const r=await request('/api/admin/regular',{method,cookie:adminCookie})
+    assert.equal(r.status,404)
+    assert.match(r.headers.get('cache-control'),/no-store/)
+   }
+  });
+  await t.test('Discord links stay disabled without touching the bot, the roster or OAuth',async()=>{
+   for(const path of ['/api/admin/regular/discord','/api/regular/discord']){
+    const r=await request(path,{method:'POST',cookie:adminCookie,body:{action:'login'}})
+    assert.equal(r.status,404)
+    assert.match(r.headers.get('cache-control'),/no-store/)
+    assert.equal(r.headers.get('set-cookie'),null)
+   }
+   const callback=await request('/api/regular/discord/callback?code=fixture&state=fixture')
+   assert.equal(callback.status,303)
+   assert.equal(new URL(callback.headers.get('location'),origin).href,origin+'/regular/discord?auth=failed')
+   const page=await (await request('/regular/discord')).text()
+   assert.match(page,/디스코드 개인관리방/)
+   assert.match(page,/noindex/)
+  })
+  await t.test('Operon settings and intake are closed by default and cannot use either archived form',async()=>{
+   for (const route of ['/api/admin/regular/operon','/api/admin/regular/operon/lectures','/api/regular/operon','/api/regular/operon?preview=1']) {
+    const res=await request(route,{cookie:adminCookie})
+    assert.equal(res.status,404)
+    assert.match(res.headers.get('cache-control'),/no-store/)
+   }
+   const body={courseId:'operon-2027',courseType:'surinonseul'}
+   for (const route of ['/apply','/api/apply']) assert.equal((await request(route,{method:'POST',body})).status,410)
+   assert.equal((await request('/api/admin/classes',{method:'POST',cookie:adminCookie,body:{...baseClass,id:'operon-2027'}})).status,409)
+  })
   await t.test('admin can select either process for new classes and updates preserve omitted process',async()=>{
    for(const [id,purchaseProcess] of [['test-process-one','PROCESS_1'],['test-process-two','PROCESS_2']]) {
     const r=await request('/api/admin/classes',{method:'POST',cookie:adminCookie,body:{...baseClass,id,purchaseProcess}});
@@ -110,6 +144,32 @@ test('legacy and lecture authentication remain isolated over HTTP',{timeout:1200
    assert.equal((await request('/api/apply',{method:'POST',body:{courseId:'test-process-one'}})).status,400);
    const stored=JSON.parse(await readFile(path.join(temp,'classes.json'),'utf8'));
    assert.ok(stored.filter(c=>['12course','chuweol'].includes(c.id)).every(c=>c.purchaseProcess!=='PROCESS_2'));
+  });
+  await t.test('an already open application cannot submit after a class is hidden or removed',async()=>{
+   const id='test-retired-class';
+   const submit=body=>request('/api/apply',{method:'POST',body});
+   const application={studentName:student.name,parentPhone:student.parent_phone,studentPhone:student.student_phone,
+    courseId:id,courseType:'surinonseul-online',totalAmount:1200,timestamp:new Date().toISOString()};
+   const expectClosed=async body=>{
+    const response=await submit(body);
+    assert.equal(response.status,410);
+    const result=await response.json();
+    assert.equal(result.success,false);
+    assert.equal(result.code,'CLASS_UNAVAILABLE');
+   };
+   const catalog='/api/admin/classes';
+   const post=await request(catalog,{method:'POST',cookie:adminCookie,body:{...baseClass,id,purchaseProcess:'PROCESS_1'}});
+   assert.equal(post.status,201);
+   assert.equal((await request('/api/classes/'+id)).status,200);
+   const hide=await request(catalog+'/'+id,{method:'PUT',cookie:adminCookie,body:{visible:false}});
+   assert.equal(hide.status,200);
+   await expectClosed(application);
+   assert.equal((await request(catalog+'/'+id,{method:'DELETE',cookie:adminCookie})).status,200);
+   assert.equal((await request('/api/classes/'+id)).status,404);
+   await expectClosed(application);
+   await expectClosed({...application,courseType:'surinonseul-offline'});
+   await expectClosed({...application,courseId:undefined});
+   await expectClosed({...application,courseType:'surinonseul-week10-online-mibbun'});
   });
   await t.test('new process-2 API is closed by default and does not fall through to legacy billing',async()=>{
    const availability=await request('/api/daechion/applications?productId=test-process-two');assert.equal(availability.status,200);assert.deepEqual(await availability.json(),{available:false});

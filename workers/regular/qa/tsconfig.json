@@ -1,0 +1,14 @@
+{
+  "extends": "../../../tsconfig.regular-worker.json",
+  "files": [
+    "../../../lib/daechion/database.ts",
+    "../../../lib/regular/admin-http.ts",
+    "../../../lib/regular/billing.ts",
+    "../../../lib/regular/operon.ts",
+    "../../../lib/regular/card-api.ts",
+    "../../../lib/regular/cards.ts",
+    "../../../lib/regular/worker.ts",
+    "../../../tests/regular-fixture.ts",
+    "../../../tests/regular-card-reader.test.ts"
+  ]
+}

@@ -12,6 +12,7 @@ interface StatusData {
 export default function AdminDashboard() {
   const [status, setStatus] = useState<StatusData | null>(null)
   const [statusLoading, setStatusLoading] = useState(true)
+  const [regularEnabled, setRegularEnabled] = useState(false)
   const router = useRouter()
 
   useEffect(() => {
@@ -20,7 +21,13 @@ export default function AdminDashboard() {
         if (res.status === 401) { router.push('/admin'); return null }
         return res.json()
       })
-      .then(data => { if (data) setStatus(data) })
+      .then(data => {
+        if (data) {
+          setStatus(data)
+          void fetch('/api/admin/regular', { method: 'HEAD', cache: 'no-store' })
+            .then(r => setRegularEnabled(r.status === 204)).catch(() => {})
+        }
+      })
       .catch(() => {})
       .finally(() => setStatusLoading(false))
   }, [])
@@ -38,6 +45,13 @@ export default function AdminDashboard() {
   }
 
   const sections = [
+    ...(regularEnabled ? [{
+      key: 'regular', icon: '📘', label: '정규반 최초 등록',
+      desc: '현장 명단과 별도 수납 확인 · 월별 명단 반영',
+      href: '/admin/regular', accent: '#67b3f5', accentDim: 'rgba(103,179,245,0.12)',
+      accentBorder: 'rgba(103,179,245,0.25)', badge: null, badgeLabel: null,
+      sub: '프로세스1 · 온라인·현강 최초 등록 내역',
+    }] : []),
     {key:'daechion',icon:'🧾',label:'신규 강의 신청 관리',desc:'결제·중복 수강생 확인 및 수동 처리 이력',href:'/admin/daechion',accent:'#6a9df5',accentDim:'rgba(106,157,245,0.12)',accentBorder:'rgba(106,157,245,0.25)',badge:null,badgeLabel:null,sub:'프로세스2 신청 · 보류·재개·수동 확인'},
     {
       key: 'homework',

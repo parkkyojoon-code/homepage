@@ -1,0 +1,101 @@
+/* eslint-disable @typescript-eslint/no-require-imports -- Dedicated Node entrypoint. */
+const {setTimeout:sleep}=require('node:timers/promises')
+const {z}=require('zod')
+const {withAutomationClient}=require('../.regular-build/lib/daechion/database.js')
+const {requireRoster}=require('../.regular-build/lib/regular/discord-store.js')
+
+function plan(args,env) {
+  const [task,command,dbName,studentKey,registrationId]=args
+  const welcome=task==='welcome'
+  if (task==='cards' && command==='verify' && args.length===2) {
+    if (!env.REGULAR27_SHEET_ID?.trim()) throw Error('INVALID_COMMAND')
+    if (env.REGULAR27_CARD_ENABLED!=='true') throw Error('FOLLOWUP_DISABLED')
+    return {task,command,welcome:false}
+  }
+  if ((!welcome && task!=='cards')||!['check',welcome?'one':'once','worker'].includes(command)||
+      args.length!==(command==='one'?5:3)||!dbName||dbName!==env.REGULAR27_DATABASE_NAME||
+      !env.REGULAR27_SHEET_ID?.trim()) throw Error('INVALID_COMMAND')
+  const prefix=welcome?'REGULAR27_WELCOME':'REGULAR27_CARD'
+  if (command!=='check' && env[prefix+'_ENABLED']!=='true') throw Error('FOLLOWUP_DISABLED')
+  if (command==='worker' && env[prefix+'_LOOP_ENABLED']!=='true') throw Error('LOOP_DISABLED')
+  if (command==='one' && (!/^R27-\d{3,10}$/.test(studentKey)||!z.uuidv4().safeParse(registrationId).success))
+    throw Error('INVALID_COMMAND')
+  const from=env.REGULAR27_WELCOME_FROM
+  if (welcome && command==='worker' && !z.iso.datetime({offset:true}).safeParse(from).success)
+    throw Error('INVALID_CUTOFF')
+  return {task,welcome,command,dbName,scope:command==='one'?{studentKey,registrationId}:{from}}
+}
+
+// Two independent jobs share only the CLI. Neither service needs the other's
+// credentials, and a failed Sheets request never gates account creation or SMS.
+function prepare(p,env,deps) {
+  const sheetId=env.REGULAR27_SHEET_ID
+  if (p.welcome) {
+    const {welcomeSettings,runNextWelcome}=require('../.regular-build/lib/regular/welcome.js')
+    const {solapiReadyProvider}=require('../.regular-build/lib/daechion/ready-message.js')
+    const settings=welcomeSettings({sheetId,origin:env.REGULAR27_ORIGIN,notionUrl:env.REGULAR27_WELCOME_NOTION_URL})
+    if (p.command!=='check' && env.REGULAR27_WELCOME_GUIDE_REVIEWED!=='true') throw Error('GUIDE_NOT_VERIFIED')
+    const provider=deps.provider??solapiReadyProvider({
+      apiKey:env.SOLAPI_API_KEY,apiSecret:env.SOLAPI_API_SECRET,sender:env.SOLAPI_SENDER,
+    })
+    return db=>runNextWelcome(db,provider,settings,p.scope)
+  }
+  const {cardConfig,readCards,verifyCardSource}=require('../.regular-build/lib/regular/card-reader.js')
+  const {cardApi}=require('../.regular-build/lib/regular/card-api.js')
+  const {syncCards}=require('../.regular-build/lib/regular/cards.js')
+  const cfg=cardConfig(JSON.parse(env.REGULAR27_CARD_CONFIG||'{}'))
+  if (cfg.spreadsheetId===sheetId) throw Error('INVALID_CARD_TARGET')
+  const api=deps.api??cardApi(env.REGULAR27_CARD_GOOGLE_CREDENTIALS,cfg.spreadsheetId)
+  if (p.command==='verify') return ()=>verifyCardSource(api,cfg)
+  return db=>syncCards(db,sheetId,(students,sections)=>readCards(api,cfg,students,sections))
+}
+
+async function run(args,env,deps={}) {
+  const p=plan(args,env)
+  const step=prepare(p,env,deps)
+  if (p.command==='verify') return {cards:await step()}
+  const once=()=>(deps.withClient??withAutomationClient)(async db=>{
+    if ((await db.query('SELECT current_database() AS name')).rows[0]?.name!==p.dbName)
+      throw Error('DATABASE_MISMATCH')
+    if (p.command==='check') {
+      await requireRoster(db,env.REGULAR27_SHEET_ID)
+      await db.query(p.welcome?'SELECT receipt_id,state FROM regular27.welcome_messages LIMIT 0':
+        'SELECT registration_id,status,shipping FROM regular27.card_board LIMIT 0')
+      return 'config_checked'
+    }
+    return deps.signal?.aborted?'empty':step(db)
+  })
+  if (p.command!=='worker') return {[p.task]:await once()}
+  let backoff=10000
+  while (!deps.signal?.aborted) {
+    let delay
+    try {
+      const status=await once()
+      if (status!=='empty') console.log(JSON.stringify({[p.task]:status}))
+      delay=p.welcome?(status==='empty'?5000:1000):120000
+      backoff=10000
+    } catch {
+      console.error('REGULAR_FOLLOWUP_STEP_FAILED')
+      delay=backoff
+      backoff=Math.min(120000,backoff*2)
+    }
+    if (deps.signal?.aborted) break
+    try {await (deps.pause??sleep)(delay,undefined,{signal:deps.signal})}
+    catch(e) {if (!deps.signal?.aborted) throw e}
+  }
+  return {stopped:true}
+}
+module.exports={run}
+if (require.main===module) {
+  const controller=new AbortController()
+  for (const signal of ['SIGINT','SIGTERM']) process.once(signal,()=>controller.abort())
+  run(process.argv.slice(2),process.env,{signal:controller.signal})
+    .then(result=>console.log(JSON.stringify(result)))
+    .catch(error=>{
+      const safe=['INVALID_COMMAND','FOLLOWUP_DISABLED','LOOP_DISABLED','INVALID_CUTOFF','GUIDE_NOT_VERIFIED',
+        'DATABASE_MISMATCH','INVALID_CARD_TARGET','INVALID_CARD_CONFIG','INVALID_CARD_CREDENTIALS',
+        'CARD_READ_UNCONFIRMED','CARD_SYNC_UNCONFIRMED','INVALID_WELCOME_CONFIG','READY_MESSAGE_CONFIGURATION_REQUIRED']
+      console.error(safe.includes(error?.message)?error.message:'REGULAR_FOLLOWUP_FAILED')
+      process.exitCode=1
+    })
+}

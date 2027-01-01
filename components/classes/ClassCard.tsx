@@ -14,6 +14,7 @@ interface ClassCardProps {
     description: string
     thumbnail: string
     price: number
+    firstMonthPrices?: {online:number;offline:number}
     originalPrice: number
     duration: string
     level: string
@@ -37,6 +38,13 @@ export default function ClassCard({ class: cls, viewMode = 'grid' }: ClassCardPr
   const formatPrice = (price: number) => {
     return new Intl.NumberFormat('ko-KR').format(price)
   }
+  const shownPrice = cls.firstMonthPrices ? (
+    <div style={{fontSize:'0.94rem',lineHeight:1.65}}>
+      <div>온라인 {formatPrice(cls.firstMonthPrices.online)}원</div>
+      <div>현강 {formatPrice(cls.firstMonthPrices.offline)}원</div>
+      <div style={{fontSize:'0.8rem',fontWeight:500,color:'#a7b4c9'}}>첫 달 교재비 포함</div>
+    </div>
+  ) : '₩'+formatPrice(cls.price)
 
   const handleBuyNow = () => {
     // 클래스 상세 페이지로 이동
@@ -91,7 +99,9 @@ export default function ClassCard({ class: cls, viewMode = 'grid' }: ClassCardPr
               {cls.badge}
             </div>
           )}
-          📚
+          {cls.firstMonthPrices
+            ? <Image src={cls.thumbnail} alt={cls.title} fill sizes="180px" style={{objectFit:'contain'}} />
+            : '📚'}
         </div>
 
         {/* List View Content */}
@@ -173,7 +183,7 @@ export default function ClassCard({ class: cls, viewMode = 'grid' }: ClassCardPr
                 fontWeight: '800',
                 color: '#FFFFFF'
               }}>
-                ₩{formatPrice(cls.price)}
+                {shownPrice}
               </div>
             </div>
           </div>
@@ -210,6 +220,7 @@ export default function ClassCard({ class: cls, viewMode = 'grid' }: ClassCardPr
                   {cls.duration}
                 </span>
               </div>
+              {!cls.firstMonthPrices && <>
               <div style={{
                 display: 'flex',
                 alignItems: 'center',
@@ -230,6 +241,7 @@ export default function ClassCard({ class: cls, viewMode = 'grid' }: ClassCardPr
                   {cls.rating}
                 </span>
               </div>
+              </>}
             </div>
 
             <motion.div
@@ -624,7 +636,7 @@ export default function ClassCard({ class: cls, viewMode = 'grid' }: ClassCardPr
             color: '#FFFFFF',
             letterSpacing: '-0.02em'
           }}>
-            ₩{formatPrice(cls.price)}
+            {shownPrice}
           </div>
         </div>
 

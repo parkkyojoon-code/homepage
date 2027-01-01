@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { isAdminAuthed } from '@/lib/admin-auth'
+import { operonId } from '@/lib/regular/public'
 import { loadClasses, saveClasses, generateId, classesRevision, CatalogStoreError, ClassData } from '@/lib/classes'
 import {catalogFailure} from '@/lib/catalog-http'
 import { isOriginalProduct, parsePurchaseProcess } from '@/lib/purchase-process'
@@ -13,7 +14,7 @@ export async function GET() {
   if (!await isAdminAuthed()) return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
   try{
   const classes=loadClasses()
-  return NextResponse.json(classes.map(item=>({...item,bundleCompositionIssue:bundleCompositionIssue(item,classes)})),{headers:{'Cache-Control':'no-store','X-Catalog-Revision':classesRevision(classes)??'','X-Bundle-Publishing-Ready':String(bundlePublishingReady(process.env))}})
+  return NextResponse.json(classes.map(item=>({...item,bundleCompositionIssue:bundleCompositionIssue(item,classes)})),{headers:{'Cache-Control':'no-store','X-Catalog-Revision':classesRevision(classes)??'','X-Bundle-Publishing-Ready':String(bundlePublishingReady(process.env)),'X-Regular27-Admin':String(process.env.REGULAR27_ADMIN_ENABLED==='true')}})
   }catch(error){return catalogFailure(error)}
 }
 
@@ -25,12 +26,16 @@ export async function POST(req: NextRequest) {
   const now = new Date().toISOString()
 
   const newId = body.id?.trim() || generateId(body.name || 'class')
+  if (newId === operonId) return NextResponse.json({ error: '정규반 전용 수업 번호입니다.' }, { status: 409 })
   let purchaseProcess
   try { purchaseProcess = parsePurchaseProcess(body.purchaseProcess) } catch {
     return NextResponse.json({ error: '프로세스를 선택해주세요.' }, { status: 400 })
   }
   if (isOriginalProduct(newId) && purchaseProcess === 'PROCESS_2') {
     return NextResponse.json({ error: '기존 수업은 프로세스1을 유지합니다.' }, { status: 400 })
+  }
+  if (purchaseProcess === 'PROCESS_1' && process.env.REGULAR27_ADMIN_ENABLED === 'true') {
+    return NextResponse.json({ error: '프로세스1 수업은 오페론 정규반 설정에서 등록해 주세요.' }, { status: 409 })
   }
 
   let saleKind

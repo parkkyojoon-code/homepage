@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { google } from 'googleapis'
+import { blockedLegacyCourse } from '@/lib/regular/legacy'
 
 // 환경변수에서 설정 로드
 const GOOGLE_SHEET_ID = process.env.GOOGLE_SHEET_ID || '1jzwafX-L-QatwQUxlv5VnLqYZIZB3GQjRKmTEUp2L3g'
@@ -22,6 +23,10 @@ async function getGoogleSheetsClient() {
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json()
+    if (blockedLegacyCourse(body.courseId) || blockedLegacyCourse(body.productId) ||
+        (body.courseType === 'surinonseul' && process.env.REGULAR27_PUBLIC_ENABLED === 'true')) {
+      return NextResponse.json({ success:false, error:'정규반은 수업 목록에서 다시 신청해 주세요.' }, { status:410 })
+    }
     
     const {
       userType,        // 신청자 유형: '학생' 또는 '학부모'

@@ -2,6 +2,7 @@
 **/node_modules
 .next
 .test-build
+.regular-build
 .daechion-test-build
 .daechion-worker-build
 **/.auth

@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "target": "ES2022", "module": "CommonJS", "moduleResolution": "node",
+    "strict": true, "esModuleInterop": true, "skipLibCheck": true,
+    "outDir": ".regular-build", "rootDir": ".", "noEmitOnError": true,
+    "jsx": "react-jsx", "types": ["node", "next"], "paths": { "@/*": ["./*"] }
+  },
+  "include": [
+    "lib/regular/**/*.ts", "lib/daechion/database.ts", "lib/daechion/google-sheets.ts", "lib/daechion/payssam-callback.ts",
+    "app/admin/regular/**/*.tsx", "app/admin/dashboard/page.tsx", "app/api/admin/regular/**/route.ts",
+    "components/regular/**/*.tsx", "app/classes/operon-2027/page.tsx", "app/apply/operon-2027/page.tsx",
+    "app/regular/discord/**/*.tsx",
+    "app/api/regular/**/route.ts",
+    "app/classes/page.tsx", "app/admin/classes/page.tsx", "app/privacy/page.tsx",
+    "tests/regular-*.ts"
+  ]
+}

@@ -1,0 +1,216 @@
+import {createHash, randomUUID} from 'node:crypto'
+import type {LedgerClient} from '../daechion/ledger'
+import type {PaymentProvider} from '../daechion/payssam'
+import {billingBoard, confirmRegistration, decidePayment} from './payment'
+export {readReceiptStatus} from './payment'
+import {automationTransaction as transaction} from '../daechion/automation-store'
+import {operonId} from './public'
+import {enqueueLms, lmsIssues} from './lms-store'
+import {
+  confirmWeb, parseOnsite, parseOffer, parseWeb, quoteWeb, RegularPolicyError,
+  type RegularStudent, type RegularSection, type RegularOffer,
+} from './policy'
+
+type Client = LedgerClient
+export class IntakeError extends Error {
+  constructor(readonly code: 'NOT_READY'|'REPLAY_CONFLICT'|'IDENTITY_REVIEW'|'ALREADY_REGISTERED'|
+    'BILL_REVIEW'|'INVALID_KEY'|'CHECK_DATE'|'PAYMENT_REVIEW'|'CLASS_CHANGED'|'PAYER_BUSY') {
+    super(code)
+  }
+}
+
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+const dayKST = (time: number) => new Date(time + 9 * 3600000).toISOString().slice(0,10)
+function label(s: RegularSection) {
+  return s.mode === 'online' ? '온라인' : s.campus + ' · ' + s.schedule
+}
+// The class option is valid only for this exact offer, including changed schedules.
+function choiceKey(offer:RegularOffer, section:RegularSection) {
+  return digest([offer.productId,offer.year,offer.revision,offer.offlineTuition,section])
+}
+async function config(c: Client, lock=false) {
+  const {rows:[row]} = await c.query('SELECT * FROM regular27.intake WHERE singleton' + (lock ? ' FOR UPDATE' : ''))
+  if (!row?.roster_imported_at) throw new IntakeError('NOT_READY')
+  return row
+}
+
+function activeOffer(raw:unknown) {
+  const offer = parseOffer(raw)
+  if (offer.year!==2027) throw new RegularPolicyError('OFFER_UNAVAILABLE')
+  return offer
+}
+const summary = `SELECT r.id, r.student_key AS "studentKey", s.name AS "studentName", r.month,
+  r.class_label AS "classLabel", r.source, (r.paid_amount IS NOT NULL) AS paid, j.state AS "rosterState",
+  CASE WHEN l.registration_id IS NOT NULL THEN (SELECT jsonb_build_object(
+    'status',l.state,'issue',l.issue,'studentId',l.student_id::text,
+    'completed',count(*) FILTER (WHERE g.state='done'),'total',count(*))
+    FROM regular27.lms_grants g WHERE g.registration_id=r.id) END AS lms
+  FROM regular27.registrations r JOIN regular27.students s USING(student_key)
+  JOIN regular27.roster_jobs j ON j.registration_id=r.id
+  LEFT JOIN regular27.lms_jobs l ON l.registration_id=r.id WHERE r.state='confirmed'`
+
+function displayRegistration({lms,...row}:Record<string,unknown>) {
+  if (!lms) return row
+  const info=lms as {issue:keyof typeof lmsIssues|null}
+  return {...row,lms:{...info,issue:info.issue ? lmsIssues[info.issue] : null}}
+}
+
+export async function adminBoard(c:Client) {
+  const settings=await config(c)
+  const offer = settings.offer ? activeOffer(settings.offer) : null
+  const classes=offer && offer.webPublished !== false ? offer.sections.filter(s=>s.mode==='offline'&&s.enabled).map(s=>({
+    classId:choiceKey(offer,s), label:label(s),
+  })) : []
+  const registrations=(await c.query(summary+' ORDER BY r.confirmed_at DESC, r.id')).rows.map(displayRegistration)
+  return {classes,registrations,billing:await billingBoard(c)}
+}
+
+async function saveRequest(c:Client, key:string, fingerprint:string, id:string, source:string) {
+  await c.query('INSERT INTO regular27.requests(request_key,fingerprint,registration_id,source) VALUES($1,$2,$3,$4)',
+    [key,fingerprint,id,source])
+}
+
+async function replay(c:Client, key:string, hash:string) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(key))
+    throw new IntakeError('INVALID_KEY')
+  const {rows:[row]}=await c.query('SELECT * FROM regular27.requests WHERE request_key=$1',[key])
+  if (row && row.fingerprint!==hash) throw new IntakeError('REPLAY_CONFLICT')
+  return row ? String(row.registration_id) : undefined
+}
+
+// All first-registration writers take the singleton row lock before identity lookup.
+// This serializes even cross-role phone collisions when neither record exists yet.
+// No LMS, payment or Sheets calls run inside this transaction.
+async function studentSlot(c:Client, student:RegularStudent) {
+  const {studentPhone,guardianPhone,name}=student
+  const {rows}=await c.query(`SELECT s.*,r.id,r.class_id,r.mode,r.state,r.section
+    FROM regular27.students s LEFT JOIN regular27.registrations r USING(student_key)
+    WHERE student_phone IN ($1,$2) OR guardian_phone IN ($1,$2)
+      OR (student_phone IS NULL AND replace(name,' ','')=replace($3,' ',''))`,
+    [studentPhone,guardianPhone,name])
+  const old=rows[0]
+  if (old) {
+    if (rows.length!==1 || old.student_phone!==studentPhone || old.name!==name ||
+        (guardianPhone && old.guardian_phone!==guardianPhone)) throw new IntakeError('IDENTITY_REVIEW')
+    if (old.preexisting || old.state==='confirmed') throw new IntakeError('ALREADY_REGISTERED')
+    if (old.state!=='waiting') throw new IntakeError('BILL_REVIEW')
+    return {key:String(old.student_key), waiting:old}
+  }
+  const {rows:[seq]}=await c.query('UPDATE regular27.intake SET next_number=next_number+1 WHERE singleton RETURNING next_number-1 AS n')
+  const key='R27-'+String(seq.n).padStart(3,'0')
+  await c.query('INSERT INTO regular27.students(student_key,name,student_phone,guardian_phone) VALUES($1,$2,$3,$4)',
+    [key,name,studentPhone,guardianPhone])
+  return {key,waiting:null}
+}
+
+async function rosterJob(c:Client,id:string) {
+  await c.query('INSERT INTO regular27.roster_jobs(registration_id) VALUES($1)',[id])
+}
+export async function confirmOnsite(c:Client,key:string,raw:unknown,now=Date.now()) {
+  const intake=parseOnsite(raw)
+  const fingerprint=digest(['onsite',intake])
+  return transaction(c,async()=>{
+    const cfg=await config(c,true)
+    const prior=await replay(c,key,fingerprint)
+    if(prior) return {registration:displayRegistration((await c.query(summary+' AND r.id=$1',[prior])).rows[0]),duplicate:true}
+    const offer=activeOffer(cfg.offer)
+    const section=offer.sections.find(s=>s.enabled && s.mode==='offline' && choiceKey(offer,s)===intake.classId)
+    if(offer.webPublished===false || !section || section.mode!=='offline')throw new IntakeError('CLASS_CHANGED')
+    const receipt=intake.evidence.kind==='receipt' ? intake.evidence : null
+    const confirmedAt = new Date(now).toISOString()
+    const confirmedDay = dayKST(now)
+    const rosterMonth = confirmedDay.slice(0,7)
+    if(receipt && receipt.paidOn>confirmedDay)throw new IntakeError('CHECK_DATE')
+    const slot=await studentSlot(c,intake.student)
+    const id=slot.waiting ? String(slot.waiting.id) : randomUUID()
+    const evidence=[JSON.stringify(intake.evidence),intake.checkedBy,receipt?.amount??null,receipt?.paidOn??null]
+    if(slot.waiting) {
+      // Keep the original web quote and request for audit. Only a genuinely unclaimed
+      // web request can convert to on-site. A reserved bill never expires into a retry.
+      if(slot.waiting.class_id!==section.classId ||
+         slot.waiting.mode!=='offline') throw new IntakeError('IDENTITY_REVIEW')
+      const result=await c.query(`UPDATE regular27.registrations SET source='onsite',state='confirmed',
+        textbook_fee=0,confirmed_at=$9,month=$10,evidence=$2,checked_by=$3,paid_amount=$4,paid_on=$5
+        WHERE id=$1 AND source='web' AND state='waiting' AND section=$6::jsonb AND tuition=$7 AND web_quote->>'productId'=$8
+          AND NOT EXISTS(SELECT 1 FROM regular27.bills WHERE registration_id=$1) RETURNING id`,
+        [id,...evidence,JSON.stringify(section),offer.offlineTuition,offer.productId,confirmedAt,rosterMonth])
+      if(!result.rows.length)throw new IntakeError('BILL_REVIEW')
+    } else {
+      await c.query(`INSERT INTO regular27.registrations(id,student_key,class_id,class_label,month,mode,
+        source,state,tuition,textbook_fee,section,confirmed_at,evidence,checked_by,paid_amount,paid_on)
+        VALUES($1,$2,$3,$4,$5,'offline','onsite','confirmed',$6,0,$7,$12,$8,$9,$10,$11)`,
+        [id,slot.key,section.classId,label(section),rosterMonth,offer.offlineTuition,JSON.stringify(section),...evidence,confirmedAt])
+    }
+    await saveRequest(c,key,fingerprint,id,'onsite')
+    await rosterJob(c,id)
+    if(offer.productId===operonId) await enqueueLms(c,id,section)
+    return {registration:displayRegistration((await c.query(summary+' AND r.id=$1',[id])).rows[0]),duplicate:false}
+  })
+}
+
+export async function previewWeb(c:Client,raw:unknown) {
+  return quoteWeb(activeOffer((await config(c)).offer),raw)
+}
+
+export async function registerWeb(c:Client,key:string,raw:unknown,expectedSnapshot:string,
+  web?: {productId:string; version:string; agreed:true}) {
+  // The web route must pass the validated, confirmed contact input, not a client quote.
+  const fingerprint=digest(['web',expectedSnapshot,parseWeb(raw)])
+  return transaction(c,async()=>{
+    const cfg=await config(c,true)
+    const prior=await replay(c,key,fingerprint)
+    if(prior) return {id:prior,duplicate:true}
+    const offer=activeOffer(cfg.offer)
+    if ((offer.productId===operonId && !web?.agreed) || offer.webPublished===false || (web && (offer.webPublished!==true ||
+      offer.productId!==web.productId || offer.revision!==web.version))) throw new RegularPolicyError('OFFER_CHANGED')
+    const q=confirmWeb(offer,raw,expectedSnapshot)
+    const slot=await studentSlot(c,q.student)
+    if(slot.waiting) throw new IntakeError('ALREADY_REGISTERED')
+    // Limit bursts from different, unverified applicants to the same payer. Reject
+    // before commit so the student can retry later and replay stays idempotent.
+    if (q.productId===operonId && (await c.query(`SELECT 1 FROM regular27.registrations
+      WHERE source='web' AND web_quote->>'payerPhone'=$1 AND created_at>now()-interval '10 minutes'
+      LIMIT 1 OFFSET 2`,[q.payerPhone])).rows.length) throw new IntakeError('PAYER_BUSY')
+    const id=randomUUID()
+    await c.query(`INSERT INTO regular27.registrations(id,student_key,class_id,class_label,mode,source,
+       state,tuition,textbook_fee,section,web_quote) VALUES($1,$2,$3,$4,$5,'web','waiting',$6,$7,$8,$9)`,
+       [id,slot.key,q.classId,label(q.section),q.mode,q.tuition,q.textbookFee,JSON.stringify(q.section),
+        JSON.stringify(web ? {...q, consentAt:new Date().toISOString()} : q)])
+    await saveRequest(c,key,fingerprint,id,'web')
+    return {id,duplicate:false}
+  })
+}
+
+// Worker-only boundary. A successful reservation is the only authorization to try
+// the provider once. Lost acknowledgements require inquiry by this same bill ID.
+export async function reserveFirstBill(c:Client,id:string,account:string,billId:string) {
+  return transaction(c,async()=>{
+    await config(c,true)
+    const {rows:[r]}=await c.query(`UPDATE regular27.registrations SET state='reserved'
+      WHERE id=$1 AND source='web' AND state='waiting' RETURNING web_quote`,[id])
+    if(!r)throw new IntakeError('BILL_REVIEW')
+    await c.query('INSERT INTO regular27.bills(registration_id,account,bill_id) VALUES($1,$2,$3)',[id,account,billId])
+    return r.web_quote
+  })
+}
+
+export async function verifyFirstPayment(c:Client,id:string,provider:PaymentProvider,now=Date.now()) {
+  const {rows:[bill]}=await c.query(`SELECT b.*,r.state,r.tuition+r.textbook_fee AS total
+    FROM regular27.bills b JOIN regular27.registrations r ON r.id=b.registration_id WHERE r.id=$1 AND r.source='web'`,[id])
+  if(!bill || bill.account!==provider.accountId)throw new IntakeError('PAYMENT_REVIEW')
+  if(bill.state==='confirmed' && bill.paid_at)return 'confirmed'
+  // Managed bills must go through the polling lease, including review and cancellation checks.
+  if(bill.phase!=='unmanaged'||bill.state!=='reserved')throw new IntakeError('PAYMENT_REVIEW')
+  const decision=decidePayment(await provider.read(String(bill.bill_id)),
+    {bill_id:bill.bill_id,total:bill.total,reserved_at:bill.reserved_at},now)
+  if(decision.state==='waiting')return 'waiting'
+  if(decision.state!=='paid')throw new IntakeError('PAYMENT_REVIEW')
+  return transaction(c,async()=>{
+    const recorded=await c.query(`UPDATE regular27.bills SET paid_at=$4 WHERE registration_id=$1 AND account=$2
+      AND bill_id=$3 AND phase='unmanaged' AND paid_at IS NULL RETURNING registration_id`,
+      [id,bill.account,bill.bill_id,decision.approvedAt])
+    if(!recorded.rows.length)throw new IntakeError('PAYMENT_REVIEW')
+    await confirmRegistration(c,id,decision,now)
+    return 'confirmed'
+  })
+}

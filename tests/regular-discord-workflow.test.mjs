@@ -1,0 +1,295 @@
+import {after,before,beforeEach,describe,it} from 'node:test'
+import assert from 'node:assert/strict'
+import {randomUUID} from 'node:crypto'
+import {readFileSync} from 'node:fs'
+import {PGlite} from '@electric-sql/pglite'
+import {adminBoard,confirmOnsite,previewWeb,registerWeb} from '../.regular-build/lib/regular/ledger.js'
+import {regularAdmin,regularDiscordAdmin} from '../.regular-build/lib/regular/admin-http.js'
+import {makeOperon} from '../.regular-build/lib/regular/operon.js'
+import {sendNextBill,pollNextPayment} from '../.regular-build/lib/regular/billing.js'
+import {DiscordProviderError} from '../.regular-build/lib/regular/discord-contract.js'
+import {issueDiscord,openDiscord,readDiscord,beginDiscord,consumeDiscordState,finishDiscord,
+  confirmDiscord,checkDiscord} from '../.regular-build/lib/regular/discord-store.js'
+import {runNextDiscord} from '../.regular-build/lib/regular/discord-worker.js'
+import cli from '../scripts/regular-discord.cjs'
+
+const offer=makeOperon({
+  onlineTuition:10000,offlineTuition:20000,textbookFee:1000,lectureId:'10',lessonId:'20',
+  offlineLectureIds:['10'],classes:[{classId:'sat',campus:'검수관',schedule:'토요일 오전'}],
+},{tenantId:'fixture',lectures:[{id:'10',name:'검수',opened:true,lessons:[{id:'20',name:'1~4주'}]}]},true)
+const id=n=>'12345678901234567'+n
+const config={guildId:id(1),botId:id(2),entryChannelId:id(3),categoryId:id(4),coachRoleId:id(5),
+  ascenderRoleId:id(6),protectedUserIds:[id(7)],classes:{
+    online:{roleId:id(8),label:'온라인'},sat:{roleId:id(9),label:'검수관 · 토요일 오전',categoryId:id(10)}}}
+const student={name:'가상 학생',studentPhone:'01000001111'}
+const origin='https://regular.example.test'
+const user={id:id(11),username:'fixture'}
+const scope={from:'2026-01-01T00:00:00Z'}
+const sheet='fixture-roster'
+function fakeBot() {
+  return {
+    status:'absent',invites:0,roles:0,rooms:0,existing:null,grant:null,
+    async member(){return this.status},
+    async invite(who){
+      this.invites++
+      assert.equal(who,user.id)
+      return {code:'example',expiresAt:new Date(Date.now()+890000).toISOString()}
+    },
+    async addRole(who,role){
+      this.roles++
+      this.status='assigned'
+      this.grant={who,role}
+    },
+    async findRoom(){return this.existing},
+    async createRoom(room){
+      this.rooms++
+      this.target=room
+      this.existing=id(12)
+      return this.existing
+    },
+    async verifyRoom(room,roomId){return roomId===this.existing && room.userId===user.id},
+  }
+}
+
+describe('정규반 디스코드 입장과 개인관리방',()=>{
+  const db=new PGlite()
+  const admin={enabled:true,origin,discordSheet:sheet,authed:async()=>true,run:fn=>fn(db)}
+  const run=(target=scope,cfg=config)=>runNextDiscord(db,cfg,()=>bot,target)
+  const due=()=>db.query("UPDATE regular27.discord_links SET next_try=now() WHERE next_try IS NOT NULL")
+  const board=async()=> (await regularAdmin(new Request(origin),admin)).json()
+  const getLink=async(reg,reissue=false,ports=admin)=>regularDiscordAdmin(new Request(origin,{
+    method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},
+    body:JSON.stringify({registrationId:reg.id,studentKey:reg.studentKey,reissue}),
+  }),ports)
+  let bot
+  before(async()=>{
+    for(const file of ['001_initial.sql','002_billing.sql','003_lms.sql','004_discord.sql'])
+      await db.exec(readFileSync(new URL('../db/regular/'+file,import.meta.url),'utf8'))
+  })
+  after(()=>db.close())
+  beforeEach(async()=>{
+    await db.exec('TRUNCATE regular27.students CASCADE')
+    await db.query('UPDATE regular27.intake SET offer=$1,roster_imported_at=now(),roster_file=$2,next_number=8',
+      [JSON.stringify(offer),sheet])
+    bot=fakeBot()
+  })
+  async function onsite(info=student){
+    const {classes}=await adminBoard(db)
+    return (await confirmOnsite(db,randomUUID(),{student:info,classId:classes[0].classId,
+      evidence:{kind:'roster',reference:'검수 명단'},checkedBy:'실장'})).registration
+  }
+  async function login(token,account=user){
+    const {session}=await openDiscord(db,token)
+    const state=await beginDiscord(db,session)
+    const attempt=await consumeDiscordState(db,session,state)
+    await finishDiscord(db,session,attempt,account)
+    const {confirmation}=await readDiscord(db,session)
+    return {session,confirmation}
+  }
+  async function connect(reg,account=user,reissue=false){
+    const {token}=await issueDiscord(db,reg.id,reg.studentKey,reissue)
+    const {session,confirmation}=await login(token,account)
+    await confirmDiscord(db,session,account.id,confirmation)
+    return session
+  }
+
+  it('온라인은 첫 결제 확인 뒤만 발급된다. 대치온·명단 반영을 기다리지 않고 온라인 역할만 준다',async()=>{
+    const input={classId:'online',student,payerPhone:'01000002222'}
+    const q=await previewWeb(db,input)
+    const reg=await registerWeb(db,randomUUID(),input,q.snapshot,
+      {productId:offer.productId,version:offer.revision,agreed:true})
+    const studentKey='R27-008'
+    assert.equal((await getLink({...reg,studentKey})).status,409)
+    let sent
+    const payment={accountId:'fixture',send:async bill=>{sent=bill;return 'SENT'},
+      read:async()=>({state:'F',billId:sent.billId,amountWon:sent.amountWon,paidAt:new Date().toISOString()})}
+    await sendNextBill(db,payment,{studentKey})
+    assert.equal((await getLink({...reg,studentKey})).status,409)
+    await db.query('UPDATE regular27.bills SET next_check=now()')
+    assert.equal(await pollNextPayment(db,payment,{studentKey}),'paid')
+    const session=await connect({...reg,studentKey})
+    bot.status='member'
+    assert.equal(await run(),'ready')
+    assert.deepEqual(bot.grant,{who:user.id,role:config.classes.online.roleId})
+    assert.equal(bot.invites,0)
+    assert.equal((await readDiscord(db,session)).lms,'pending')
+    assert.equal((await db.query('SELECT count(*)::int n FROM regular27.bills')).rows[0].n,1)
+  })
+
+  it('현장 확정 후 학생의 계정 지정 초대·입장·규칙 동의·반 역할·비공개방 생성 순서를 지킨다',async()=>{
+    const reg=await onsite()
+    assert.equal((await board()).registrations[0].discord.status,'waiting')
+    const response=await getLink(reg)
+    assert.equal(response.status,201)
+    assert.match(response.headers.get('Cache-Control'),/no-store/)
+    const {url}=await response.json()
+    const token=new URL(url).hash.slice(6)
+    const {session,confirmation}=await login(token)
+    assert.equal(await run(),'empty')
+    assert.equal((await confirmDiscord(db,session,user.id,confirmation)).status,'checking')
+    assert.equal(await run(),'invite')
+    assert.equal((await readDiscord(db,session)).inviteUrl,'https://discord.gg/example')
+    assert.equal((await checkDiscord(db,session)).status,'invite')
+    await assert.rejects(checkDiscord(db,session),{code:'wait'})
+    assert.equal(await run(),'invite')
+    assert.equal(bot.invites,1)
+    assert.equal(bot.roles,0)
+    bot.status='rules'
+    await due()
+    assert.equal(await run(),'rules')
+    assert.equal(bot.rooms,0)
+    assert.equal((await readDiscord(db,session)).inviteUrl,undefined)
+    bot.status='member'
+    await due()
+    assert.equal(await run(),'ready')
+    assert.equal((await readDiscord(db,session)).roomUrl,'https://discord.com/channels/'+id(1)+'/'+id(12))
+    assert.equal((await board()).registrations[0].discord.roomId,id(12))
+    assert.deepEqual(bot.grant,{who:user.id,role:config.classes.sat.roleId})
+    assert.equal(bot.target.marker,'regular27:'+reg.id)
+    assert.equal(bot.target.name,'r27-008-개인관리방')
+    assert.equal(await run(),'empty')
+    assert.equal(bot.rooms,1)
+    await assert.rejects(openDiscord(db,token))
+    const data=JSON.stringify(await board())
+    assert.ok(!data.includes(token) && !data.includes('discord.gg') && !data.includes(session))
+    assert.equal((await db.query('SELECT count(*)::int n FROM regular27.bills')).rows[0].n,0)
+  })
+
+  it('다른 관리자 출처, 명단, 학생키, 로그아웃은 발급을 막고 새 링크가 이전 세션을 폐기한다',async()=>{
+    const r=await onsite()
+    assert.equal((await getLink(r,false,{...admin,authed:async()=>false})).status,401)
+    assert.equal((await getLink(r,false,{...admin,origin:'https://other.example.test'})).status,403)
+    assert.equal((await getLink(r,false,{...admin,discordSheet:'other'})).status,503)
+    assert.equal((await getLink({...r,studentKey:'R27-009'})).status,409)
+    const link=await issueDiscord(db,r.id,r.studentKey,false)
+    const first=await login(link.token)
+    assert.equal((await getLink(r)).status,409)
+    const next=await connect(r,user,true)
+    await assert.rejects(confirmDiscord(db,first.session,user.id,first.confirmation))
+    await assert.rejects(openDiscord(db,link.token))
+    bot.status='assigned'
+    assert.equal(await run(),'ready')
+    const replacement=await issueDiscord(db,r.id,r.studentKey,true)
+    await assert.rejects(readDiscord(db,next))
+    await assert.rejects(login(replacement.token,{...user,id:id(13)}))
+    const current=await login(replacement.token)
+    assert.equal((await confirmDiscord(db,current.session,user.id,current.confirmation)).status,'checking')
+    assert.equal(await run(),'ready')
+    assert.equal(await run(),'empty')
+    assert.equal(bot.roles,0)
+    assert.equal(bot.rooms,1)
+  })
+
+  it('같은 디스코드 계정을 두 학생이 연결할 수 없다',async()=>{
+    await connect(await onsite())
+    const other=await onsite({name:'다른 학생',studentPhone:'01000002222'})
+    await assert.rejects(connect(other),{code:'conflict'})
+    assert.equal((await db.query('SELECT count(*)::int n FROM regular27.discord_links WHERE bound_at IS NOT NULL')).rows[0].n,1)
+  })
+
+  it('초대 만료 후 자동 재발급하지 않고 학생의 확인 요청에서만 한 번 더 발급한다',async()=>{
+    const session=await connect(await onsite())
+    assert.equal(await run(),'invite')
+    await db.query("UPDATE regular27.discord_links SET invite_until=now()-interval '1 second',next_try=now()")
+    assert.equal((await readDiscord(db,session)).inviteUrl,undefined)
+    assert.equal(await run(),'invite')
+    assert.equal(await run(),'empty')
+    assert.equal(bot.invites,1)
+    await checkDiscord(db,session)
+    assert.equal(await run(),'invite')
+    assert.equal(bot.invites,2)
+  })
+
+  it('저장된 개인방이 사라지면 재발급 후 조회만 하며 다시 열지 않는다',async()=>{
+    const reg=await onsite()
+    await connect(reg)
+    bot.status='member'
+    assert.equal(await run(),'ready')
+    bot.existing=null
+    const session=await connect(reg,user,true)
+    assert.equal(await run(),'review')
+    assert.equal((await readDiscord(db,session)).roomUrl,undefined)
+    assert.equal(bot.rooms,1)
+    assert.equal(bot.roles,1)
+  })
+
+  it('다른 반 설정, 운영진 계정이나 불분명한 회원 조회를 미가입으로 간주하지 않는다',async()=>{
+    const reg=await onsite()
+    await connect(reg)
+    const changed=structuredClone(config)
+    changed.classes.sat.label='검수관 · 일요일'
+    assert.equal(await run(scope,changed),'review')
+    await connect(await onsite({name:'담당자',studentPhone:'01000003333'}),{...user,id:id(7)})
+    assert.equal(await run(),'review')
+    await connect(await onsite({name:'신규',studentPhone:'01000004444'}),{...user,id:id(14)})
+    bot.member=async()=>{throw new DiscordProviderError('network',true)}
+    assert.equal(await run(),'pending')
+    assert.equal(bot.invites+bot.roles+bot.rooms,0)
+  })
+
+  for(const exists of [true,false]) {
+    it('방 생성 응답 유실 시 '+(exists?'기존 방만 찾아 연결한다':'방을 재생성하지 않는다'),async()=>{
+      await connect(await onsite())
+      bot.status='member'
+      bot.createRoom=async()=>{
+        bot.rooms++
+        if (exists) bot.existing=id(12)
+        throw new DiscordProviderError('network')
+      }
+      assert.equal(await run(),exists?'ready':'review')
+      assert.equal(await run(),'empty')
+      assert.equal(bot.rooms,1)
+    })
+  }
+
+  it('중복 실행은 진행 중인 작업을 가져가지 않으며 중단된 방 쓰기를 반복하지 않는다',async()=>{
+    await connect(await onsite())
+    bot.status='assigned'
+    let nested
+    bot.createRoom=async()=>{
+      bot.rooms++
+      nested=await run()
+      await db.query("UPDATE regular27.discord_links SET lease_until=now()-interval '1 second'")
+      return id(12)
+    }
+    assert.equal(await run(),'stale')
+    assert.equal(nested,'empty')
+    assert.equal(await run(),'review')
+    assert.equal(bot.rooms,1)
+  })
+
+  it('초대 작성 전 제한 응답은 대기하며 회원 확인 버튼으로 대기 시간을 줄일 수 없다',async()=>{
+    const session=await connect(await onsite())
+    const invite=bot.invite
+    bot.invite=async()=>{throw new DiscordProviderError('network',true,60,true)}
+    assert.equal(await run(),'pending')
+    assert.equal((await checkDiscord(db,session)).status,'invite')
+    assert.equal(await run(),'empty')
+    await due()
+    bot.invite=invite
+    assert.equal(await run(),'invite')
+    assert.equal(bot.invites,1)
+  })
+
+  it('안전 점검은 외부 호출을 하지 않고 단일 실행은 정확한 DB·명단·등록·관리·계정 번호를 요구한다',async()=>{
+    const reg=await onsite()
+    await connect(reg)
+    const name=(await db.query('SELECT current_database() AS name')).rows[0].name
+    const env={REGULAR27_DATABASE_NAME:name,REGULAR27_SHEET_ID:sheet,
+      REGULAR27_DISCORD_CONFIG:JSON.stringify(config),REGULAR27_DISCORD_BOT_TOKEN:'dummy'}
+    const deps={withClient:fn=>fn(db),makeProvider:()=>bot}
+    const one=['one',name,reg.studentKey,reg.id,user.id]
+    assert.equal((await cli.run(['check',name],env,deps)).configured,true)
+    await assert.rejects(cli.run(one,env,deps),/BOT_DISABLED/)
+    env.REGULAR27_DISCORD_BOT_ENABLED='true'
+    await assert.rejects(cli.run(['worker',name],env,deps),/LOOP_DISABLED/)
+    await assert.rejects(cli.run(one,{...env,REGULAR27_SHEET_ID:'different'},deps))
+    for(const n of [2,3,4]){
+      const wrong=one.slice()
+      wrong[n]=n===2?'R27-010':n===3?randomUUID():id(15)
+      assert.equal((await cli.run(wrong,env,deps)).discord,'empty')
+    }
+    assert.equal(bot.invites,0)
+    assert.equal((await cli.run(one,env,deps)).discord,'invite')
+  })
+})

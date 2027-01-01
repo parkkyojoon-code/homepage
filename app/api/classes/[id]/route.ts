@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getClassById } from '@/lib/classes'
+import { blockedLegacyCourse } from '@/lib/regular/legacy'
 import {catalogFailure} from '@/lib/catalog-http'
 import { purchaseProcessOf, usesOrderCheckout } from '@/lib/purchase-process'
 
@@ -7,7 +8,7 @@ export async function GET(_: NextRequest, { params }: { params: Promise<{ id: st
   try{
   const { id } = await params
   const cls = getClassById(id)
-  if (!cls || !cls.visible) {
+  if (!cls || !cls.visible || blockedLegacyCourse(id)) {
     return NextResponse.json({ error: 'not_found' }, { status: 404 })
   }
   const {discountPrices: _privateDiscounts,...product}=cls

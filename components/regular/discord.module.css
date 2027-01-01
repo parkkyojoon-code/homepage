@@ -1,0 +1,41 @@
+.page[data-regular-discord] {
+  min-height: 100vh;
+  min-height: 100svh;
+  padding-block: clamp(36px, 9vh, 96px) 48px;
+}
+.wrap { max-width: 510px; margin: auto; }
+.brand { color: var(--blue); font-size: .94rem; font-weight: 650; }
+.wrap h1 { font-size: clamp(1.65rem, 6vw, 2.15rem); letter-spacing: -.04em; margin: 3px 0 22px; }
+.steps, .steps li, .steps span, .privacy { display: flex; align-items: center; }
+.steps { margin: 0 0 24px; font-size: .95rem; color: var(--muted); list-style: none; }
+.steps li { gap: 8px; }
+.steps li + li { flex-grow: 1; }
+.steps li + li::before { content: ''; flex: 1; height: 1px; margin: 0 5px 0 12px; background: var(--line); }
+.steps span { justify-content: center; width: 23px; height: 23px; border: 1px solid var(--line); border-radius: 50%; font-size: .82rem; }
+.steps [aria-current] { font-weight: 700; color: white; }
+.steps [aria-current] span { background: #06f; border-color: #06f; }
+.steps [data-done=true] { color: #72e9ac; }
+.steps [data-done=true] span { background: #163529; border-color: transparent; }
+.wrap h2 + p { color: #dbdfe7; }
+.wrap .details { margin: 22px 0 0; }
+.wrap .details div:last-child { margin-bottom: 0; }
+.wrap .details bdi { color: var(--blue); }
+.wrap button + button { margin-top: 10px; }
+.guide { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--line); }
+.guide .cardHeading { display: flex; align-items: baseline; flex-wrap: wrap; justify-content: space-between; gap: 6px 12px; margin-bottom: 8px; }
+.cardHeading h2 { font-size: 1.08rem; margin: 0; }
+.cardHeading strong { font-size: .94rem; color: var(--muted); }
+.cardHeading [data-card=missing], .cardHeading [data-card=review] { color: #f5d190; }
+.cardHeading [data-card=submitted] { color: #72e9ac; }
+.guide a { min-height: 44px; }
+.guide a:not(:first-child) { margin-top: 12px; }
+.guide svg { flex: none; }
+.privacy { align-items: flex-start; gap: 8px; color: var(--muted); font-size: .88rem; margin: 19px 4px; }
+.privacy svg { flex: none; margin-top: 3px; }
+
+@media (max-width: 440px) {
+  .steps { font-size: .83rem; }
+  .steps li { gap: 4px; }
+  .steps li + li::before { margin: 0 0 0 4px; }
+  .steps span { width: 19px; height: 19px; font-size: .75rem; }
+}

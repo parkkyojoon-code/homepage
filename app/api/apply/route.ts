@@ -3,11 +3,19 @@ import { google } from 'googleapis'
 import { getClassById } from '@/lib/classes'
 import { calcSubjectSelectionPrice, subjectSelectionLabel } from '@/lib/subjectPricing'
 import { purchaseProcessOf } from '@/lib/purchase-process'
+import { blockedLegacyCourse } from '@/lib/regular/legacy'
 
 // 환경변수에서 설정 로드
 const GOOGLE_SHEET_ID = process.env.GOOGLE_SHEET_ID || '1jzwafX-L-QatwQUxlv5VnLqYZIZB3GQjRKmTEUp2L3g'
 const SHEET_NAME = '수업 신청'
 const SHEET_NAME_TEXTBOOK = 'textbook'
+// The two standalone textbook forms submit without a catalog course ID.
+const textbookTypes = new Set([
+  'surinonseul-week10-online-mibbun',
+  'surinonseul-week10-online-mibbun-hwakto',
+  'surinonseul-week10-offline-mibbun',
+  'surinonseul-week10-offline-mibbun-hwakto',
+])
 
 // Google Sheets API 인증
 async function getGoogleSheetsClient() {
@@ -49,6 +57,9 @@ export async function POST(request: NextRequest) {
       selectedSubjects,
     } = body
 
+    if (blockedLegacyCourse(courseId) || blockedLegacyCourse(body.productId)) {
+      return NextResponse.json({ success:false, code:'CLASS_UNAVAILABLE', error:'정규반은 수업 목록에서 다시 신청해 주세요.' }, { status:410 })
+    }
     // Process 2 must not fall back to the old Sheets/long-course onboarding.
     // Replace this gate with the dedicated DB intake once it is connected.
     const selectedProduct = typeof courseId === 'string' ? getClassById(courseId) : null
@@ -57,16 +68,24 @@ export async function POST(request: NextRequest) {
     }
 
     // 유효성 검사
-    if (!studentName || !parentPhone || !studentPhone || !courseType) {
+    if (!studentName || !parentPhone || !studentPhone || typeof courseType !== 'string' || !courseType) {
       return NextResponse.json(
         { success: false, error: '필수 항목을 모두 입력해주세요' },
         { status: 400 }
       )
     }
 
-    // 과목 선택형 수업인데 과목을 하나도 선택하지 않은 경우
-    const classDataForValidation = courseId ? getClassById(courseId) : null
-    if (classDataForValidation?.subjectSelection && (!Array.isArray(selectedSubjects) || selectedSubjects.length === 0)) {
+    // A form can stay open after the admin retires a class. Never fall back
+    // to the old labels or client-supplied tuition for an unavailable class.
+    const isTextbook = textbookTypes.has(courseType)
+    if (isTextbook ? courseId != null : !selectedProduct?.visible) {
+      return NextResponse.json({
+        success: false, code: 'CLASS_UNAVAILABLE',
+        error: '현재 신청할 수 없는 수업입니다. 수업 목록에서 다시 확인해 주세요.',
+      }, { status: 410 })
+    }
+
+    if (selectedProduct?.subjectSelection && (!Array.isArray(selectedSubjects) || selectedSubjects.length === 0)) {
       return NextResponse.json(
         { success: false, error: '신청할 과목을 1개 이상 선택해주세요' },
         { status: 400 }
@@ -95,30 +114,19 @@ export async function POST(request: NextRequest) {
     // 과목 개수 선택형 신청인 경우, 청구서/시트에 남길 "신청 과목명" (예: "수1·수2·미적")
     let subjectsLabel = ''
     let resolvedClassName = ''
-    try {
-      if (courseId) {
-        const classData = getClassById(courseId)
-        if (classData) {
-          resolvedClassName = classData.name
-          const isOnline = !courseType.includes('offline')
-          customLabel = isOnline
-            ? (classData.apply_label_online || null)
-            : (classData.apply_label_offline || null)
-
-          if (classData.subjectSelection && Array.isArray(selectedSubjects)) {
-            // 과목 개수 선택형: 관리자가 설정한 개수별 가격표로 계산
-            subjectsLabel = subjectSelectionLabel(classData.subjectSelection, selectedSubjects)
-            resolvedModePrice = calcSubjectSelectionPrice(classData.subjectSelection, selectedSubjects.length)
-          } else {
-            resolvedModePrice = isOnline
-              ? (classData.modes?.online?.price ?? 0)
-              : (classData.modes?.offline?.price ?? 0)
-          }
-          resolvedTextbookAmount = classData.textbook?.included ? (classData.textbook?.price ?? 0) : 0
-          resolvedTotalAmount = resolvedModePrice + resolvedTextbookAmount
-        }
+    if (selectedProduct) {
+      resolvedClassName = selectedProduct.name
+      const isOnline = !courseType.includes('offline')
+      customLabel = (isOnline ? selectedProduct.apply_label_online : selectedProduct.apply_label_offline) || null
+      if (selectedProduct.subjectSelection && Array.isArray(selectedSubjects)) {
+        subjectsLabel = subjectSelectionLabel(selectedProduct.subjectSelection, selectedSubjects)
+        resolvedModePrice = calcSubjectSelectionPrice(selectedProduct.subjectSelection, selectedSubjects.length)
+      } else {
+        resolvedModePrice = selectedProduct.modes[isOnline ? 'online' : 'offline'].price
       }
-    } catch { /* 조회 실패 시 기존 switch 사용 */ }
+      resolvedTextbookAmount = selectedProduct.textbook?.included ? (selectedProduct.textbook.price ?? 0) : 0
+      resolvedTotalAmount = resolvedModePrice + resolvedTextbookAmount
+    }
 
     let surinonseulRegular = ''
     let surinonseulTrial = ''
@@ -195,7 +203,6 @@ export async function POST(request: NextRequest) {
 
     let sheetSuccess = false
 
-    const isTextbook = courseType?.includes('week10')
     const targetSheet = isTextbook ? SHEET_NAME_TEXTBOOK : SHEET_NAME
 
     // 최종 청구 금액 — 일반 수업은 관리자 설정 기준 서버 계산값을 우선 사용,

@@ -1,0 +1,111 @@
+name: Regular first registration
+on:
+  push:
+    branches: ['codex/regular-*']
+  pull_request:
+    paths:
+      - 'app/admin/regular/**'
+      - 'app/api/admin/regular/**'
+      - 'app/api/regular/**'
+      - 'app/regular/**'
+      - 'app/classes/**'
+      - 'app/privacy/page.tsx'
+      - 'tests/legacy-auth-http.integration.mjs'
+      - 'app/apply/**'
+      - 'app/admin/classes/**'
+      - 'app/api/admin/classes/**'
+      - 'app/api/classes/**'
+      - 'app/api/apply/**'
+      - 'components/regular/**'
+      - 'components/classes/**'
+      - 'public/images/suri.jpg'
+      - 'app/admin/dashboard/**'
+      - 'lib/regular/**'
+      - 'lib/admin-auth.ts'
+      - 'lib/daechion/database.ts'
+      - 'lib/daechion/google-sheets.ts'
+      - 'lib/daechion/payssam.ts'
+      - 'lib/daechion/payssam-callback.ts'
+      - 'app/api/daechion/payssam/notification/**'
+      - 'lib/daechion/first-lesson.ts'
+      - 'db/regular/**'
+      - 'scripts/regular.cjs'
+      - 'scripts/regular-billing.cjs'
+      - 'scripts/regular-lms.cjs'
+      - 'scripts/regular-discord.cjs'
+      - 'scripts/regular-followup.cjs'
+      - 'lib/daechion/ready-message.ts'
+      - 'workers/regular/**'
+      - '.dockerignore'
+      - 'workers/daechion/browser/**'
+      - 'lib/daechion/client.ts'
+      - 'lib/daechion/identity.ts'
+      - 'tsconfig.regular-worker.json'
+      - 'tests/regular-*'
+      - 'tsconfig.regular-tests.json'
+      - 'package*.json'
+      - '.github/workflows/regular.yml'
+permissions:
+  contents: read
+jobs:
+  cards-qa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f workers/regular/qa/Dockerfile -t regular-cards-qa:ci .
+      - name: Exercise the isolated PostgreSQL job without external connections
+        run: |
+          docker run --rm --network none -e RAILWAY_SERVICE_NAME=regular27-cards-check regular-cards-qa:ci | tee qa.log
+          grep -F '"source":"synthetic"' qa.log
+  worker-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build --file workers/regular/Dockerfile --tag regular-worker:ci .
+      - name: Verify isolated worker dependencies and safe startup
+        run: |
+          docker run --rm --network none regular-worker:ci node -e "
+            require('./.regular-build/lib/regular/lms.js')
+            require('./scripts/regular.cjs')
+            require('./scripts/regular-billing.cjs')
+            require('./scripts/regular-lms.cjs')
+            require('./scripts/regular-discord.cjs')
+            require('./scripts/regular-followup.cjs')
+            const {chromium}=require('./workers/daechion/browser/node_modules/playwright')
+            chromium.launch({headless:true}).then(browser=>browser.close()).catch(()=>process.exit(1))"
+          if docker run --rm --network none regular-worker:ci > startup.log 2>&1; then exit 1; fi
+          test "$(cat startup.log)" = "INVALID_COMMAND"
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run build:regular-worker
+      - run: npm run test:regular
+      - run: node --test tests/classes-store.test.mjs
+      - run: npm run test:legacy-auth
+        env:
+          REGULAR27_ADMIN_ENABLED: 'false'
+          REGULAR27_PUBLIC_ENABLED: 'false'
+          REGULAR27_INTAKE_ENABLED: 'false'
+          REGULAR27_SHEETS_ENABLED: 'false'
+          REGULAR27_BILLING_ENABLED: 'false'
+          REGULAR27_PAYMENT_ENABLED: 'false'
+          REGULAR27_BILLING_LOOP_ENABLED: 'false'
+          REGULAR27_LMS_ENABLED: 'false'
+          REGULAR27_LMS_LOOP_ENABLED: 'false'
+          REGULAR27_DISCORD_ENABLED: 'false'
+          REGULAR27_DISCORD_BOT_ENABLED: 'false'
+          REGULAR27_DISCORD_LOOP_ENABLED: 'false'
+          REGULAR27_FOLLOWUP_ENABLED: 'false'
+          REGULAR27_WELCOME_ENABLED: 'false'
+          REGULAR27_WELCOME_LOOP_ENABLED: 'false'
+          REGULAR27_CARD_ENABLED: 'false'
+          REGULAR27_CARD_LOOP_ENABLED: 'false'

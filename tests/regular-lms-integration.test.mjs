@@ -1,0 +1,446 @@
+import { after, before, beforeEach, describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { PGlite } from '@electric-sql/pglite'
+import { operonStudent } from '../.regular-build/lib/regular/operon-http.js'
+import { makeOperon } from '../.regular-build/lib/regular/operon.js'
+import { adminBoard, confirmOnsite } from '../.regular-build/lib/regular/ledger.js'
+import { sendNextBill, pollNextPayment } from '../.regular-build/lib/regular/billing.js'
+import { runNextLms } from '../.regular-build/lib/regular/lms.js'
+
+const origin = 'https://operon.example.test'
+const tenantId = 'qa-academy'
+const student = { name: '정규 검수', studentPhone: '01000001111', guardianPhone: '01000002222' }
+const payerPhone = '01000003333'
+const first = 'R27-008'
+const batch = { from: '2001-01-01T00:00:00Z' }
+const settings = {
+  onlineTuition: 400000, offlineTuition: 800000, textbookFee: 39000,
+  lectureId: '101', lessonId: '211', offlineLectureIds: ['101', '102'],
+  classes: [{ classId: 'sat', campus: '검수관', schedule: '토요일 오전' }],
+}
+const catalog = { tenantId, lectures: [
+  { id: '101', name: '정규반', opened: true, lessons: [{ id: '211', name: '1~4주' }, { id: '212', name: '5~8주' }] },
+  { id: '102', name: '정규반', opened: true, lessons: [{ id: '221', name: '보충 1' }, { id: '222', name: '보충 2' }] },
+  { id: '103', name: '별도 특강', opened: true, lessons: [{ id: '231', name: '별도 특강' }] },
+] }
+const profile = { id: 5301, name: student.name, active: true,
+  studentPhoneNumber: student.studentPhone, parentPhoneNumber: null, parentPhoneNumber2: student.guardianPhone }
+
+// No network, browser session or credentials. The doubles report every external
+// write, including writes for which the final access check could not be verified.
+function providers() {
+  const effects = { sent: [], reads: [], phones: [], created: [], enrolled: [], first: [], all: [] }
+  const profiles = []
+  const lectures = catalog.lectures.map(l => ({ id: Number(l.id), name: l.name, opened: l.opened,
+    weeklyLectures: l.lessons.map(w => ({ ...w, id: Number(w.id) })) }))
+  const approval = { state: 'W' }
+  const payment = {
+    accountId: 'fixture-billing',
+    async send(job) {
+      effects.sent.push(job)
+      return 'SENT'
+    },
+    async read(billId) {
+      effects.reads.push(billId)
+      return { ...approval }
+    },
+  }
+  const api = {
+    me: async () => ({ tenantId, scopes: ['students:read', 'students:write', 'lectures:read', 'enrollments:write'] }),
+    lectures: async () => structuredClone(lectures),
+    async students(phone) {
+      effects.phones.push(phone)
+      return profiles.filter(p => [p.studentPhoneNumber, p.parentPhoneNumber, p.parentPhoneNumber2].includes(phone))
+    },
+    student: async id => profiles.find(p => p.id === id),
+    async createStudent(input) {
+      effects.created.push(input)
+      const user = { id: profile.id, name: input.name, active: true,
+        studentPhoneNumber: input.studentPhone, parentPhoneNumber: input.guardianPhone, parentPhoneNumber2: null }
+      profiles.push(user)
+      return user
+    },
+    async enroll(lectureId, studentId) {
+      effects.enrolled.push({ lectureId, studentId })
+      const ids = lectures.find(l => l.id === lectureId).weeklyLectures.map(w => w.id)
+      return { lectureId, studentId, enrolledWeeklyLectureIds: ids.slice(0, 1), alreadyEnrolledWeeklyLectureIds: ids.slice(1) }
+    },
+  }
+  const access = {
+    isAvailable: () => true,
+    refreshSession: async () => ({ refreshed: true }),
+    async ensureFirstLessonAccess(job) {
+      await job.beforeWrite()
+      const { lectureId, studentId, weeklyLectureId, studentPhone } = job
+      effects.first.push({ lectureId, studentId, weeklyLectureId, studentPhone })
+      await job.beforeWrite()
+      if (!job.enrollmentRecorded) await job.recordEnrollment()
+      return { verified: true, lectureId, studentId, weeklyLectureIds: [weeklyLectureId] }
+    },
+    async ensureContentAccess(job) {
+      await job.beforeWrite()
+      const { lectureId, studentId, weeklyLectureIds } = job
+      effects.all.push({ lectureId, studentId, weeklyLectureIds })
+      await job.beforeWrite()
+      return { verified: true, lectureId, studentId, weeklyLectureIds }
+    },
+  }
+  return { ports: { tenantId, api, access, payment }, effects, approval, profiles, lectures }
+}
+
+describe('오페론 최초 수강 확정과 대치온 연결', () => {
+  const db = new PGlite()
+  let offer, fixture
+  before(async () => {
+    for (const file of ['001_initial.sql', '002_billing.sql', '003_lms.sql'])
+      await db.exec(readFileSync(new URL('../db/regular/' + file, import.meta.url), 'utf8'))
+  })
+  after(async () => db.close())
+  beforeEach(async () => {
+    await db.exec('TRUNCATE regular27.students CASCADE')
+    fixture = providers()
+    offer = makeOperon(settings, catalog, true)
+    await db.query('UPDATE regular27.intake SET offer=$1, roster_imported_at=now(), next_number=8', [JSON.stringify(offer)])
+  })
+  const run = (scope = batch) => runNextLms(db, fixture.ports, scope)
+  const retryDue = () => db.query("UPDATE regular27.lms_jobs SET next_try=now() WHERE state='pending'")
+  const registration = async () => (await adminBoard(db)).registrations[0]
+  const noGrants = () => {
+    const { created, enrolled, first, all } = fixture.effects
+    assert.deepEqual([created, enrolled, first, all], [[], [], [], []])
+  }
+  async function post(input, code) {
+    const request = new Request(origin + '/api/regular/operon', {
+      method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() },
+      body: JSON.stringify(input),
+    })
+    const response = await operonStudent(request, { origin, publicEnabled: true, intakeEnabled: true, run: fn => fn(db) })
+    assert.equal(response.status, code)
+    return response.json()
+  }
+  async function web(classId = 'online', paid = true) {
+    const sale = { student, payerPhone, version: offer.revision, classId }
+    const { quote } = await post({ ...sale, action: 'quote' }, 200)
+    await post({ ...sale, action: 'register', snapshot: quote.snapshot, agreed: true }, 201)
+    const { rows: [record] } = await db.query('SELECT id, student_key FROM regular27.registrations')
+    const scope = { studentKey: record.student_key, registrationId: record.id }
+    const { payment } = fixture.ports
+    assert.equal(await sendNextBill(db, payment, scope), 'sent')
+    assert.equal(fixture.effects.sent[0].recipientPhone, payerPhone)
+    if (paid) Object.assign(fixture.approval, { state: 'F', billId: fixture.effects.sent[0].billId,
+      amountWon: quote.total, paidAt: new Date().toISOString() })
+    else Object.assign(fixture.approval, { billId: fixture.effects.sent[0].billId, amountWon: null, paidAt: null })
+    await db.query('UPDATE regular27.bills SET next_check=now()')
+    assert.equal(await pollNextPayment(db, payment, scope), paid ? 'paid' : 'waiting')
+    return scope
+  }
+  async function onsite() {
+    const { classes } = await adminBoard(db)
+    const { registration } = await confirmOnsite(db, randomUUID(), { student, classId: classes[0].classId,
+      evidence: { kind: 'roster', reference: '검수 명단 1행' }, checkedBy: '검수 담당자' })
+    assert.equal(registration.paid, false)
+    return { studentKey: registration.studentKey, registrationId: registration.id }
+  }
+
+  it('온라인 신규 등록은 고정된 첫 차시만 열고, 다른 청구 번호로 학생을 찾거나 다시 등록하지 않는다', async () => {
+    const scope = await web()
+    const { effects } = fixture
+    assert.equal((await registration()).lms.status, 'pending')
+    assert.equal(await run({ ...scope, registrationId: randomUUID() }), 'empty')
+    noGrants()
+    assert.equal(await run(scope), 'done')
+    assert.equal(await run(), 'empty')
+    assert.deepEqual(effects.created, [student])
+    assert.ok(!effects.phones.includes(payerPhone))
+    assert.deepEqual(effects.enrolled, [])
+    assert.deepEqual(effects.all, [])
+    assert.deepEqual(effects.first, [{ lectureId: 101, studentId: profile.id, weeklyLectureId: 211, studentPhone: student.studentPhone }])
+    assert.ok(effects.reads.length > 1 && effects.reads.every(id => id === fixture.approval.billId))
+    assert.deepEqual((await registration()).lms, { status: 'done', issue: null, completed: 1, total: 1, studentId: String(profile.id) })
+  })
+
+  for (const viaWeb of [true, false]) {
+    it((viaWeb ? '홈페이지 현강 결제' : '현장 명단 확정') + ' 후 지정한 정규 강의의 전 차시만 열고 같은 학생의 기존 계정을 사용한다', async () => {
+      fixture.profiles.push(profile)
+      const scope = viaWeb ? await web('sat') : await onsite()
+      const { effects } = fixture
+      assert.equal(scope.studentKey, first)
+      assert.equal(await run(), 'done')
+      assert.equal(await run(scope), 'empty')
+      assert.deepEqual(effects.created, [])
+      assert.deepEqual(effects.first, [])
+      assert.deepEqual(effects.enrolled, [{ lectureId: 101, studentId: profile.id }, { lectureId: 102, studentId: profile.id }])
+      assert.deepEqual(effects.all, [
+        { lectureId: 101, studentId: profile.id, weeklyLectureIds: [211, 212] },
+        { lectureId: 102, studentId: profile.id, weeklyLectureIds: [221, 222] },
+      ])
+      if (!viaWeb) assert.deepEqual([effects.sent, effects.reads], [[], []])
+      const row = await registration()
+      assert.equal(row.paid, viaWeb)
+      assert.deepEqual(row.lms, { status: 'done', issue: null, completed: 2, total: 2, studentId: String(profile.id) })
+    })
+  }
+
+  it('청구서가 발송되어도 미납이면 학생 생성과 강의 등록을 시작하지 않는다', async () => {
+    const scope = await web('online', false)
+    assert.equal(await run(scope), 'empty')
+    assert.equal(await run(), 'empty')
+    noGrants()
+  })
+
+  it('결제 후 첫 차시가 바뀌면 다른 차시로 대체하지 않는다', async () => {
+    const scope = await web()
+    fixture.profiles.push(profile)
+    fixture.lectures[0].weeklyLectures.reverse()
+    assert.equal(await run(scope), 'review')
+    noGrants()
+    assert.equal((await registration()).lms.status, 'review')
+  })
+
+  for (const classId of ['online', 'sat']) {
+    it((classId === 'online' ? '온라인' : '현강') + ' 수납 확정 후 상품의 연결 강의가 바뀌어도 기존 신청에 고정된 강의만 연다', async () => {
+      const scope = await web(classId)
+      const replacement = makeOperon({ ...settings, lectureId: '103', lessonId: '231', offlineLectureIds: ['103'] }, catalog, true)
+      await db.query('UPDATE regular27.intake SET offer=$1', [JSON.stringify(replacement)])
+      assert.equal(await run(scope), 'done')
+      const { first, all, enrolled } = fixture.effects
+      assert.deepEqual(first.map(g => [g.lectureId, g.weeklyLectureId]), classId === 'online' ? [[101, 211]] : [])
+      const original = classId === 'online' ? [] : [101, 102]
+      assert.deepEqual(enrolled.map(g => g.lectureId), original)
+      assert.deepEqual(all.map(g => g.lectureId), original)
+    })
+  }
+
+  for (const persisted of [true, false]) {
+    it('계정 생성 응답 유실 후 ' + (persisted ? '학생 조회로 복구하고 한 번만 등록한다' : '계정이 보이지 않아도 생성을 반복하지 않는다'), async () => {
+      const scope = await web()
+      const { ports, effects, profiles } = fixture
+      const create = ports.api.createStudent
+      ports.api.createStudent = async input => {
+        await create(input)
+        if (!persisted) profiles.length = 0
+        throw Error('response lost after submit')
+      }
+      assert.equal(await run(scope), 'pending')
+      assert.equal(effects.first.length, 0)
+      const lookups = effects.phones.length
+      await retryDue()
+      assert.equal(await run(scope), persisted ? 'done' : 'review')
+      assert.equal(await run(), 'empty')
+      assert.ok(effects.phones.length > lookups)
+      assert.deepEqual(effects.created, [student])
+      assert.equal(effects.first.length, persisted ? 1 : 0)
+      assert.equal((await registration()).lms.studentId, persisted ? String(profile.id) : null)
+    })
+  }
+
+  for (const expire of [false, true]) {
+    it('같은 신청 처리 중 다른 작업자가 ' + (expire ? '만료된 작업을 인계해도 쓰기 중이던 권한은 재등록하지 않는다' : '실행되어도 한 번만 등록한다'), async () => {
+      const scope = await web()
+      const { access } = fixture.ports
+      const firstAccess = access.ensureFirstLessonAccess
+      const attempts = []
+      let concurrent
+      access.ensureFirstLessonAccess = job => firstAccess({ ...job, beforeWrite: async () => {
+        await job.beforeWrite()
+        if (attempts.length) return
+        // Pause at the first possible external write and run another full
+        // worker invocation before the original receives an acknowledgement.
+        attempts.push((await db.query('SELECT state FROM regular27.lms_grants')).rows[0].state)
+        if (expire) await db.query("UPDATE regular27.lms_jobs SET lease_until=now()-interval '1 second'")
+        concurrent = await run(scope)
+      } })
+      assert.equal(await run(scope), expire ? 'stale' : 'done')
+      assert.deepEqual(attempts, ['writing'])
+      assert.equal(concurrent, expire ? 'review' : 'empty')
+      assert.equal(await run(), 'empty')
+      assert.equal(fixture.effects.first.length, 1)
+      assert.equal(fixture.effects.created.length, 1)
+      assert.equal((await registration()).lms.status, expire ? 'review' : 'done')
+    })
+  }
+
+  for (const transportError of [true, false]) {
+    it('결제선생 ' + (transportError ? '통신 실패' : '승인 상태 불명') + ' 시 쓰기를 보류하고 같은 청구 번호로 재조회한 뒤 진행한다', async () => {
+      const scope = await web()
+      const { payment } = fixture.ports
+      const read = payment.read
+      payment.read = async billId => {
+        fixture.effects.reads.push(billId)
+        if (transportError) throw Error('temporary outage')
+        return { state: 'UNKNOWN' }
+      }
+      assert.equal(await run(scope), 'pending')
+      assert.equal(await run(), 'empty')
+      noGrants()
+      payment.read = read
+      await retryDue()
+      assert.equal(await run(), 'done')
+      const { sent, reads, created, first } = fixture.effects
+      assert.equal(sent.length, 1)
+      assert.ok(reads.length >= 3 && reads.every(id => id === sent[0].billId))
+      assert.deepEqual(created, [student])
+      assert.equal(first.length, 1)
+    })
+  }
+
+  it('프로세스2가 학생 또는 보호자 번호를 처리 중이면 대기하며 청구서 수신 번호는 신원 대조에서 제외한다', async t => {
+    const scope = await web()
+    // This database holds only the two fields needed to model an existing claim.
+    await db.exec('CREATE SCHEMA daechion_orders; CREATE TABLE daechion_orders.phone_claims(phone text PRIMARY KEY, order_id uuid)')
+    t.after(() => db.exec('DROP SCHEMA daechion_orders CASCADE'))
+    for (const phone of [student.studentPhone, student.guardianPhone, payerPhone]) {
+      await db.query('INSERT INTO daechion_orders.phone_claims VALUES($1,$2)', [phone, randomUUID()])
+    }
+    for (const phone of [student.studentPhone, student.guardianPhone]) {
+      assert.equal(await run(scope), 'pending')
+      noGrants()
+      await db.query('DELETE FROM daechion_orders.phone_claims WHERE phone=$1', [phone])
+      await retryDue()
+    }
+    assert.equal(await run(scope), 'done')
+    assert.deepEqual(fixture.effects.created, [student])
+    assert.equal(fixture.effects.first.length, 1)
+    assert.deepEqual((await db.query('SELECT phone FROM daechion_orders.phone_claims')).rows, [{ phone: payerPhone }])
+  })
+
+  for (const [name, patch] of [
+    ['동명이인의 보호자 번호만 일치하면', { studentPhoneNumber: '01000009999' }],
+    ['학생 번호가 같고 이름이 다르면', { name: '다른 학생' }],
+    ['학생과 보호자 전화번호가 서로 바뀌면', { studentPhoneNumber: student.guardianPhone, parentPhoneNumber2: student.studentPhone }],
+  ]) {
+    it(name + ' 계정 생성과 권한 부여를 보류한다', async () => {
+      await web()
+      fixture.profiles.push({ ...profile, ...patch })
+      assert.equal(await run(), 'review')
+      noGrants()
+      const { lms } = await registration()
+      assert.equal(lms.status, 'review')
+      assert.ok(lms.issue)
+    })
+  }
+
+  for (const [name, patch] of [
+    ['결제 취소', { state: 'C' }],
+    ['승인 금액 변경', { amountWon: 438999 }],
+    ['승인 시각 변경', { paidAt: '2001-01-01T00:00:00.000Z' }],
+    ['청구 번호 변경', { billId: '01111111111111111111' }],
+  ]) {
+    it('결제 확정 이후 ' + name + ' 시 저장된 수납만 믿고 권한을 부여하지 않는다', async () => {
+      await web()
+      Object.assign(fixture.approval, patch)
+      assert.equal(await run(), 'review')
+      noGrants()
+      assert.equal((await registration()).lms.status, 'review')
+    })
+  }
+
+  it('온라인 등록 응답 후 권한 검증에 실패해도 성공 처리하거나 재등록하지 않는다', async () => {
+    await web()
+    const access = fixture.ports.access
+    const firstAccess = access.ensureFirstLessonAccess
+    access.ensureFirstLessonAccess = async job => ({ ...await firstAccess(job), verified: false })
+    assert.equal(await run(), 'review')
+    assert.equal(await run(), 'empty')
+    assert.equal(fixture.effects.first.length, 1)
+    const row = await registration()
+    assert.equal(row.lms.status, 'review')
+    assert.equal(row.lms.completed, 0)
+  })
+
+  it('온라인 권한을 적용하기 직전에 결제가 취소되면 첫 쓰기 전에 멈춘다', async () => {
+    await web()
+    fixture.profiles.push(profile)
+    const access = fixture.ports.access
+    const firstAccess = access.ensureFirstLessonAccess
+    let opened = false
+    access.ensureFirstLessonAccess = async job => {
+      opened = true
+      fixture.approval.state = 'C'
+      return firstAccess(job)
+    }
+    assert.equal(await run(), 'review')
+    assert.ok(opened)
+    noGrants()
+  })
+
+  it('현강 등록 응답에 다른 차시가 섞이면 해당 강의의 자료를 열거나 등록을 반복하지 않는다', async () => {
+    await onsite()
+    const api = fixture.ports.api
+    const enroll = api.enroll
+    api.enroll = async (...args) => {
+      const result = await enroll(...args)
+      return { ...result, alreadyEnrolledWeeklyLectureIds: [231] }
+    }
+    assert.equal(await run(), 'review')
+    assert.equal(await run(), 'empty')
+    assert.equal(fixture.effects.enrolled.length, 1)
+    assert.deepEqual(fixture.effects.all, [])
+    assert.equal((await registration()).lms.completed, 0)
+  })
+
+  it('계정 생성 직전 결제 조회만 실패하면 다음 시도에서 한 번만 생성한다', async () => {
+    await web()
+    const payment = fixture.ports.payment
+    const read = payment.read
+    let calls = 0
+    payment.read = async id => ++calls === 2 ? {state:'UNKNOWN'} : read(id)
+    assert.equal(await run(), 'pending')
+    noGrants()
+    await retryDue()
+    assert.equal(await run(), 'done')
+    assert.equal(fixture.effects.created.length, 1)
+  })
+
+  it('현강 등록 후 관리자 연결이 사용 중이면 권한만 이어서 처리한다', async () => {
+    await onsite()
+    const access = fixture.ports.access
+    const grant = access.ensureContentAccess
+    access.ensureContentAccess = async () => { throw Error('CONTENT_SESSION_BUSY') }
+    assert.equal(await run(), 'pending')
+    assert.equal(fixture.effects.enrolled.length, 1)
+    assert.equal(fixture.effects.all.length, 0)
+    access.ensureContentAccess = grant
+    fixture.lectures[0].weeklyLectures.reverse()
+    await retryDue()
+    assert.equal(await run(), 'done')
+    assert.deepEqual(fixture.effects.enrolled.map(e => e.lectureId), [101,102])
+    assert.deepEqual(fixture.effects.all.map(e => e.lectureId), [101,102])
+  })
+
+  for (const change of ['보호자 변경', '차시 추가']) {
+    it('첫 강의 처리 후 '+change+' 시 다음 강의를 등록하기 전에 멈춘다', async () => {
+      await onsite()
+      const access = fixture.ports.access
+      const grant = access.ensureContentAccess
+      access.ensureContentAccess = async job => {
+        const result = await grant(job)
+        if (change === '보호자 변경') fixture.profiles[0].parentPhoneNumber = '01000009999'
+        else fixture.lectures[1].weeklyLectures.push({id:223,name:'보충 3'})
+        return result
+      }
+      assert.equal(await run(), 'review')
+      assert.equal(fixture.effects.enrolled.length, 1)
+      assert.equal((await registration()).lms.completed, 1)
+    })
+  }
+
+  it('현강 두 번째 강의의 일부 차시만 확인된 경우 전체 완료로 간주하지 않는다', async () => {
+    await onsite()
+    const access = fixture.ports.access
+    const fullAccess = access.ensureContentAccess
+    access.ensureContentAccess = async job => {
+      const result = await fullAccess(job)
+      return job.lectureId === 102 ? { ...result, weeklyLectureIds: [221] } : result
+    }
+    assert.equal(await run(), 'review')
+    assert.equal(await run(), 'empty')
+    assert.equal(fixture.effects.enrolled.length, 2)
+    const row = await registration()
+    assert.equal(row.lms.status, 'review')
+    assert.equal(row.lms.completed, 1)
+    assert.equal(row.lms.total, 2)
+  })
+})

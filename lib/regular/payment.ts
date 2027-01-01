@@ -1,0 +1,97 @@
+import type { LedgerClient } from '../daechion/ledger'
+import { approvalTimestamp, type PaymentObservation } from '../daechion/payssam'
+import { operonId } from './public'
+
+const reviewText = {
+  quote: '신청 정보 또는 금액이 일치하지 않아 발송을 보류했습니다.',
+  account: '발송 당시의 결제선생 사업장 설정을 확인해 주세요.',
+  reference: '조회한 청구번호가 다릅니다. 결제선생 내역을 대조해 주세요.',
+  cancelled: '결제 취소 내역을 확인해 주세요.',
+  destroyed: '청구서가 파기되었습니다. 수납 내역을 확인해 주세요.',
+  amount: '승인 금액과 신청 금액이 다릅니다.',
+  time: '결제 승인 시각을 확인해 주세요.',
+  read_failed: '결제선생 조회가 지연되고 있습니다. 같은 번호로 다시 조회합니다.',
+  send_unknown: '발송 응답을 확인하지 못했습니다. 재발송 없이 같은 번호로 조회합니다.',
+}
+type Reason = keyof typeof reviewText
+type Decision = { state: 'retry' | 'waiting' } | { state: 'review'; reason: Reason }
+  | { state: 'paid'; approvedAt: string; amount: number }
+
+export function decidePayment(obs: PaymentObservation, bill: {bill_id: unknown; reserved_at: unknown; total: unknown},
+  now: number): Decision {
+  if (obs.state === 'UNKNOWN') return {state:'retry'}
+  if (obs.billId !== bill.bill_id) return {state:'review', reason:'reference'}
+  if (obs.state === 'W') return {state:'waiting'}
+  if (obs.state === 'C' || obs.state === 'D')
+    return {state:'review', reason:obs.state === 'C' ? 'cancelled' : 'destroyed'}
+  if (obs.state !== 'F') return {state:'retry'}
+  if (!obs.amountWon || obs.amountWon !== bill.total) return {state:'review', reason:'amount'}
+  const approvedAt = approvalTimestamp(obs.paidAt)
+  const paid = Date.parse(approvedAt ?? '')
+  const start = new Date(bill.reserved_at as string).getTime()
+  // The V1 approval time may have second precision, while reservation has milliseconds.
+  if (!approvedAt || !Number.isFinite(start) || !Number.isFinite(paid) ||
+      paid > now + 60000 || paid < Math.floor(start / 1000) * 1000)
+    return {state:'review', reason:'time'}
+  return {state:'paid', approvedAt, amount:obs.amountWon}
+}
+
+// Called inside the transaction that also checks the bill identity and records its paid_at.
+// The first month's roster entry must be committed together with the approval.
+export async function confirmRegistration(db: LedgerClient, id: string, decision: Extract<Decision,{state:'paid'}>, now: number) {
+  const paidOn = new Date(Date.parse(decision.approvedAt) + 9 * 3600000).toISOString().slice(0,10)
+  const {rows} = await db.query(`UPDATE regular27.registrations SET state='confirmed',paid_amount=$2,
+    paid_on=$3,month=$4,confirmed_at=$5 WHERE id=$1 AND source='web' AND state='reserved'
+      AND tuition+textbook_fee=$2 RETURNING id`,
+    [id,decision.amount,paidOn,paidOn.slice(0,7),new Date(now).toISOString()])
+  if (rows.length !== 1) throw Error('REGULAR_PAYMENT_CONFLICT')
+  await db.query('INSERT INTO regular27.roster_jobs(registration_id) VALUES($1)',[id])
+}
+
+type Status = 'queued'|'sending'|'uncertain'|'waiting'|'review'|'paid'
+function status(row: Record<string, unknown>): Status {
+  if (row.state === 'confirmed' && row.paid_at) return 'paid'
+  if (row.state === 'waiting' && !row.bill_id) return 'queued'
+  if (row.reason === 'account' || Number(row.read_failures) >= 3) return 'review'
+  if (row.state === 'reserved' && ['sending','waiting','uncertain'].includes(String(row.phase))) {
+    if (row.phase === 'sending' && row.overdue) return 'uncertain'
+    return row.phase as Status
+  }
+  return 'review'
+}
+
+const statusColumns = `r.state, b.bill_id, b.paid_at, b.phase, b.reason, b.read_failures,
+  b.reserved_at < now()-interval '1 minute' AS overdue`
+
+export async function billingBoard(db: LedgerClient) {
+  const {rows} = await db.query(`SELECT ${statusColumns}, r.id, r.student_key, s.name, r.class_label,
+      r.tuition+r.textbook_fee AS total, right(r.web_quote->>'payerPhone',4) AS suffix, r.paid_on::text AS paid_on
+    FROM regular27.registrations r JOIN regular27.students s USING(student_key)
+    LEFT JOIN regular27.bills b ON b.registration_id=r.id
+    WHERE r.source='web' AND r.web_quote->>'productId'=$1 ORDER BY r.created_at DESC,r.id`, [operonId])
+  return rows.map(row => {
+    const current = status(row)
+    const issue = reviewText[row.reason as Reason] ??
+      (current === 'review' ? '기존 청구 이력을 대조해 주세요.' : current === 'uncertain' ? reviewText.send_unknown : null)
+    return {studentKey:row.student_key, studentName:row.name, classLabel:row.class_label, total:row.total,
+      registrationId:row.id, payerLast4:/^\d{4}$/.test(String(row.suffix)) ? row.suffix : '미확인',
+      billId:row.reason==='quote' ? null : row.bill_id,
+      status:current, issue, paidOn:row.paid_on}
+  })
+}
+
+// Only disclose a coarse result to the browser that submitted this exact quote.
+export async function readReceiptStatus(db: LedgerClient, key: string, snapshot: string) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(key) ||
+      !/^[a-f0-9]{64}$/.test(snapshot)) return null
+  const {rows:[row]} = await db.query(`SELECT ${statusColumns}, r.source
+    FROM regular27.requests a JOIN regular27.registrations r ON r.id=a.registration_id
+    LEFT JOIN regular27.bills b ON b.registration_id=r.id
+    WHERE a.request_key=$1 AND a.source='web' AND r.web_quote->>'snapshot'=$2
+      AND r.web_quote->>'productId'=$3`,[key,snapshot,operonId])
+  if (!row) return null
+  if (row.source === 'onsite') return 'onsite' as const
+  const state = status(row)
+  if (state === 'queued' || state === 'sending' || state === 'uncertain') return 'processing' as const
+  return state
+}

@@ -1,0 +1,309 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { DiscordProviderError, type DiscordConfig } from '../lib/regular/discord-contract'
+import { discordBot } from '../lib/regular/discord-rest'
+
+const id=(n:number)=>'1234567890123456'+String(n).padStart(2,'0')
+const cfg:DiscordConfig={guildId:id(1),botId:id(2),categoryId:id(3),entryChannelId:id(4),
+  coachRoleId:id(5),ascenderRoleId:id(6),classRoles:{online:id(7),daegu:id(8)},protectedUserIds:[id(9)]}
+const target={userId:id(10),roleId:id(7),name:'r27-008-개인관리방',marker:'regular27:00000000-0000-4000-8000-000000000008'}
+const guild='/guilds/'+cfg.guildId,student=guild+'/members/'+target.userId,rooms=guild+'/channels'
+const entry='/channels/'+cfg.entryChannelId,postInvite='POST '+entry+'/invites',targets='/invites/abc_27/target-users'
+const member={user:{id:target.userId},pending:false,roles:[] as string[]}
+const assigned={...member,roles:[target.roleId]}
+const unknown=()=>Response.json({code:10007},{status:404})
+const lobby={id:cfg.entryChannelId,guild_id:cfg.guildId,type:0,name:'안내',
+  permission_overwrites:[{id:cfg.guildId,type:0,deny:'2049',allow:'66560'}]}
+const category={id:cfg.categoryId,type:4,guild_id:cfg.guildId,name:'정규'}
+const room={id:id(15),guild_id:cfg.guildId,type:0,name:target.name,topic:target.marker,parent_id:cfg.categoryId,
+  permission_overwrites:[
+    {type:0,id:cfg.guildId,deny:'1024',allow:'0'},
+    ...[cfg.coachRoleId,cfg.ascenderRoleId].map(id=>({type:0,id,deny:'0',allow:'68608'})),
+    {type:1,id:target.userId,deny:'0',allow:'68608'},
+  ]}
+
+function fixture(config=cfg) {
+  const role=(n:number,position:number,permissions='0')=>({id:id(n),position,permissions,managed:false})
+  const botRole={...role(12,5,'8'),managed:true,tags:{bot_id:cfg.botId}}
+  const classRole=role(7,1)
+  const info={id:cfg.guildId,owner_id:id(11),features:['MEMBER_VERIFICATION_GATE_ENABLED'],
+    roles:[role(1,0,'68609'),role(5,7),role(6,6),classRole,role(8,2),botRole,role(13,3,'8')]}
+  const invite={code:'abc_27',guild:{id:cfg.guildId},channel:{id:cfg.entryChannelId},temporary:false,
+    uses:0,max_age:900,max_uses:1,created_at:new Date(Date.now()-1000).toISOString(),
+    expires_at:new Date(Date.now()+890000).toISOString()}
+  const bot={id:cfg.botId,bot:true}
+  const replies:Record<string,unknown>={
+    '/users/@me':bot,[guild]:info,[guild+'/members/'+cfg.botId]:{user:bot,roles:[botRole.id]},
+    [student]:member,['/users/'+target.userId]:member.user,[entry]:lobby,[postInvite]:invite,
+    [targets]:()=>new Response('user_id\r\n'+target.userId+'\r\n'),[rooms]:[category],
+    ['POST '+rooms]:room,['/channels/'+room.id]:room,
+    ['PUT '+student+'/roles/'+target.roleId]:()=>new Response(null,{status:204}),
+  }
+  const calls:{key:string;body:unknown}[]=[]
+  const api=discordBot(config,'test-only',async (input,options)=>{
+    const path=String(input).replace(/^https:\/\/discord\.com\/api\/v10\//,'/')
+    const key=options?.method==='GET'?path:options?.method+' '+path
+    if (options?.redirect!=='error' || new Headers(options.headers).get('Authorization')!=='Bot test-only')
+      throw new Error('untrusted transport')
+    calls.push({key,body:options.body?JSON.parse(String(options.body)):undefined})
+    const reply=replies[key]
+    if (reply===undefined) throw new Error('unexpected route')
+    return typeof reply==='function'?reply():Response.json(reply)
+  })
+  return {api,replies,calls,info,invite,botRole,classRole,
+    writes:()=>calls.filter(c=>c.key.startsWith('POST ') || c.key.startsWith('PUT ')),
+    member:()=>api.member(target.userId,target.roleId),issue:()=>api.invite(target.userId)}
+}
+
+test('미가입은 대상 회원의 Discord 404 / 10007 응답만 인정한다',async()=>{
+  const f=fixture()
+  f.replies[student]=unknown
+  assert.equal(await f.member(),'absent')
+  for (const reply of [null,{},()=>Response.json({code:10004},{status:404}),
+    ()=>Response.json({code:10007},{status:403}),()=>new Response(null,{status:503})]) {
+    f.replies[student]=reply
+    await assert.rejects(f.member(),DiscordProviderError)
+  }
+  f.replies[student]=()=>new Response(null,{status:429,headers:{'Retry-After':'2.1'}})
+  await assert.rejects(f.member(),{code:'network',retryable:true,retrySeconds:3})
+  assert.deepEqual(f.writes(),[])
+})
+
+test('규칙 동의를 재조회하고 해당 반 역할만 한 번 추가한다',async()=>{
+  const f=fixture()
+  for (const pending of [true,undefined]) {
+    f.replies[student]={...member,pending}
+    assert.equal(await f.member(),'rules')
+    await assert.rejects(f.api.addRole(target.userId,target.roleId),DiscordProviderError)
+  }
+  f.replies[student]=member
+  assert.equal(await f.member(),'member')
+  await f.api.addRole(target.userId,target.roleId)
+  f.replies[student]=assigned
+  assert.equal(await f.member(),'assigned')
+  await f.api.addRole(target.userId,target.roleId)
+  assert.deepEqual(f.writes(),[{key:'PUT '+student+'/roles/'+target.roleId,body:undefined}])
+})
+
+test('운영진·봇·관리자·다른 계정·미확인 역할 또는 다른 반은 학생 권한을 받지 못한다',async()=>{
+  const f=fixture()
+  for (const userId of [cfg.botId,cfg.protectedUserIds[0],f.info.owner_id,'../wrong']) {
+    await assert.rejects(f.api.addRole(userId,target.roleId),{code:'identity'})
+  }
+  for (const value of [{user:{id:id(19)}},{user:{...member.user,bot:true}},{user:{...member.user,system:true}},
+    {communication_disabled_until:new Date(Date.now()+60000).toISOString()},
+    ...[cfg.coachRoleId,cfg.ascenderRoleId,id(13),id(18),id(8)].map(role=>({roles:[role]}))]) {
+    f.replies[student]={...member,...value}
+    await assert.rejects(f.api.addRole(target.userId,target.roleId),DiscordProviderError)
+  }
+  assert.deepEqual(f.writes(),[])
+})
+
+test('반 역할 중복·누락, 봇 직급, 관리 권한, 관리자 역할과 다른 봇 토큰을 검사한다',async()=>{
+  const invalid:DiscordConfig['classRoles'][]=[{online:id(7),other:id(7)},{online:id(5)},{online:id(13)},
+    {online:id(7),other:cfg.coachRoleId}]
+  for (const classRoles of invalid) {
+    await assert.rejects(fixture({...cfg,classRoles}).member(),{code:'role'})
+  }
+  for (const change of [{position:5},{managed:true},{permissions:'8'},{permissions:'268435456'},
+    {permissions:'1099511627776'}]) {
+    const f=fixture()
+    Object.assign(f.classRole,change)
+    await assert.rejects(f.api.addRole(target.userId,target.roleId),{code:'role'})
+    assert.deepEqual(f.writes(),[])
+  }
+  const f=fixture()
+  f.replies['/users/@me']={bot:true,id:id(18)}
+  await assert.rejects(f.member(),{code:'auth'})
+  const weak=fixture()
+  weak.botRole.permissions='68608'
+  await assert.rejects(weak.member(),{code:'auth'})
+})
+
+test('기본 역할의 일반 권한으로 학생을 직원으로 단정하지 않고 공지 역할의 추가 권한은 차단한다',async()=>{
+  for (const bit of [17,51,52]) {
+    const permissions=String(BigInt(1)<<BigInt(bit))
+    const ordinary=fixture()
+    ordinary.info.roles[0].permissions=permissions
+    assert.equal(await ordinary.member(),'member')
+    const elevated=fixture()
+    elevated.classRole.permissions=permissions
+    await assert.rejects(elevated.member(),{code:'role'})
+  }
+  const unsafe=fixture()
+  unsafe.info.roles[0].permissions='8'
+  await assert.rejects(unsafe.member(),{code:'role'})
+})
+
+test('지정 계정 한 명의 15분·1회 초대만 요청하고 별도 CSV 검증 후 반환한다',async()=>{
+  const f=fixture()
+  f.replies[student]=unknown
+  f.replies[postInvite]={...f.invite,roles:null}
+  assert.deepEqual(await f.issue(),{code:f.invite.code,expiresAt:f.invite.expires_at})
+  assert.deepEqual(f.writes(),[{key:postInvite,body:{target_user_ids:[target.userId],max_age:900,
+    max_uses:1,unique:true,temporary:false}}])
+  assert.equal(f.calls.at(-1)?.key,targets)
+  assert.ok(!f.calls.some(c=>c.key===entry+'/invites'))
+})
+
+test('초대 생성 응답에 사용 조건이 없으면 같은 채널·코드의 메타데이터와 대상까지 확인한다',async()=>{
+  const f=fixture()
+  f.replies[student]=unknown
+  const {code,guild,channel,expires_at}=f.invite
+  f.replies[postInvite]={type:0,code,guild,guild_id:cfg.guildId,channel,expires_at,roles:null}
+  f.replies[entry+'/invites']=[{code:'another',max_uses:0},{...f.invite,roles:null}]
+  assert.deepEqual(await f.issue(),{code,expiresAt:expires_at})
+  assert.deepEqual(f.calls.slice(-3).map(c=>c.key),[postInvite,entry+'/invites',targets])
+  for (const entries of [[],[f.invite,f.invite],[{...f.invite,code:'another'}],
+    [{...f.invite,max_uses:0}],[{...f.invite,guild_id:id(18)}],[{...f.invite,inviter:{id:id(18)}}],
+    [{...f.invite,expires_at:null}],[{...f.invite,expires_at:new Date(Date.parse(expires_at)-1000).toISOString()}]]) {
+    f.replies[entry+'/invites']=entries
+    await assert.rejects(f.issue(),{code:'invite',beforeWrite:false})
+  }
+})
+
+test('요청 전 조회 실패와 요청 제한은 처리 결과가 불확실한 쓰기 오류와 구분한다',async()=>{
+  const limit=()=>Response.json({retry_after:9.1},{status:429})
+  const unavailable=()=>new Response(null,{status:503})
+  const f=fixture()
+  f.replies[student]=unknown
+  f.replies[entry]=unavailable
+  await assert.rejects(f.issue(),{retryable:true,beforeWrite:true})
+  f.replies[entry]=lobby
+  f.replies[postInvite]=limit
+  await assert.rejects(f.issue(),{retryable:true,retrySeconds:10,beforeWrite:true})
+  f.replies[postInvite]=unavailable
+  await assert.rejects(f.issue(),{retryable:false,beforeWrite:false})
+  f.replies[postInvite]=f.invite
+  f.replies[targets]=limit
+  await assert.rejects(f.issue(),{retryable:true,retrySeconds:10,beforeWrite:false})
+  f.replies[postInvite]={...f.invite,max_uses:undefined}
+  f.replies[entry+'/invites']=unavailable
+  await assert.rejects(f.issue(),{retryable:true,beforeWrite:false})
+})
+
+test('역할·방의 사전 조회 및 쓰기 요청이 429로 거절된 경우만 변경 전으로 분류한다',async()=>{
+  const limit=()=>new Response(null,{status:429,headers:{'Retry-After':'3'}})
+  const f=fixture()
+  f.replies[student]=limit
+  const add=()=>f.api.addRole(target.userId,target.roleId)
+  await assert.rejects(add(),{retryable:true,beforeWrite:true})
+  f.replies[student]=member
+  f.replies['PUT '+student+'/roles/'+target.roleId]=limit
+  await assert.rejects(add(),{retryable:true,beforeWrite:true})
+  f.replies[student]=assigned
+  f.replies[rooms]=limit
+  await assert.rejects(f.api.createRoom(target),{retryable:true,beforeWrite:true})
+  f.replies[rooms]=[category]
+  f.replies['POST '+rooms]=limit
+  await assert.rejects(f.api.createRoom(target),{retryable:true,beforeWrite:true})
+  f.replies['POST '+rooms]=()=>{throw new Error('timeout')}
+  await assert.rejects(f.api.createRoom(target),{retryable:false,beforeWrite:false})
+})
+
+test('이미 가입한 계정·읽기 전용이 아닌 입장 채널·다른 서버에는 초대를 만들지 않는다',async()=>{
+  const f=fixture()
+  await assert.rejects(f.issue(),{code:'identity'})
+  f.replies[student]=unknown
+  for (const change of [{guild_id:id(17)},{permission_overwrites:[]},{type:2}]) {
+    f.replies[entry]={...lobby,...change}
+    await assert.rejects(f.issue(),{code:'settings'})
+  }
+  assert.deepEqual(f.writes(),[])
+})
+
+test('초대 대상 또는 만료 검증 실패에는 공개 링크를 대체 발급하지 않는다',async()=>{
+  for (const csv of ['', 'user_id\n'+id(19), 'user_id\n'+target.userId+'\n'+id(9), JSON.stringify([target.userId])]) {
+    const f=fixture()
+    f.replies[student]=unknown
+    f.replies[targets]=()=>new Response(csv)
+    await assert.rejects(f.issue(),{code:'invite'})
+    assert.equal(f.writes().length,1)
+  }
+  for (const change of [{guild:{id:id(17)}},{channel:{id:id(19)}},{max_uses:0},{max_age:0},{roles:[{}]},
+    {expires_at:new Date(0).toISOString()},{expires_at:new Date(Date.now()+950000).toISOString()},{code:'../bad'}]) {
+    const f=fixture()
+    f.replies[student]=unknown
+    f.replies[postInvite]={...f.invite,...change}
+    await assert.rejects(f.issue(),{code:'invite'})
+    assert.equal(f.writes().length,1)
+  }
+})
+
+test('CSV 부분 응답은 첫 줄의 대상 계정이 맞아도 완전한 초대 명단으로 인정하지 않는다',async()=>{
+  const f=fixture()
+  f.replies[student]=unknown
+  f.replies[targets]=()=>new Response('user_id\n'+target.userId+'\n',{status:206})
+  await assert.rejects(f.issue(),{code:'invite'})
+  assert.equal(f.writes().length,1)
+})
+
+test('개인방은 최초 생성 시부터 학생 한 명과 코치·어센더 역할에만 읽고 쓰기를 허용한다',async()=>{
+  const f=fixture()
+  f.replies[student]=assigned
+  assert.equal(await f.api.findRoom(target),null)
+  assert.equal(await f.api.createRoom(target),room.id)
+  assert.deepEqual(f.writes(),[{key:'POST '+rooms,body:{type:0,parent_id:cfg.categoryId,
+    topic:target.marker,name:target.name,permission_overwrites:room.permission_overwrites}}])
+  f.replies[rooms]=[category,{...room,name:'변경된 이름'}]
+  assert.equal(await f.api.findRoom(target),room.id)
+  assert.equal(await f.api.createRoom(target),room.id)
+  assert.equal(await f.api.verifyRoom(target,room.id),true)
+  assert.equal(f.writes().length,1)
+})
+
+test('직전의 반 역할 확인은 읽기 전용 방 검사에만 재사용하고 방 생성 전에 다시 조회한다',async()=>{
+  const f=fixture()
+  f.replies[student]=assigned
+  assert.equal(await f.member(),'assigned')
+  assert.equal(await f.api.findRoom(target),null)
+  assert.equal(f.calls.filter(c=>c.key===student).length,1)
+  f.replies[student]=member
+  await assert.rejects(f.api.createRoom(target),{code:'room'})
+  assert.equal(f.calls.filter(c=>c.key===student).length,2)
+  assert.deepEqual(f.writes(),[])
+})
+
+test('관리자가 아닌 봇은 해당 봇의 Discord 관리 역할로만 추가된다',async()=>{
+  const f=fixture()
+  f.botRole.permissions='268504081'
+  f.replies[student]=assigned
+  const acl=[...room.permission_overwrites,{id:f.botRole.id,type:0,allow:'68608',deny:'0'}]
+  f.replies['POST '+rooms]={...room,permission_overwrites:acl}
+  assert.equal(await f.api.createRoom(target),room.id)
+  const body=f.writes()[0].body as {permission_overwrites:typeof acl}
+  assert.deepEqual(body.permission_overwrites.filter(o=>o.type===1).map(o=>o.id),[target.userId])
+  assert.deepEqual(body.permission_overwrites.filter(o=>o.id===f.botRole.id),acl.slice(-1))
+})
+
+test('다른 방·추가 접근자·모호한 방·원래 권한 누락은 재생성 없이 보류한다',async()=>{
+  const f=fixture()
+  f.replies[student]=assigned
+  const acl=room.permission_overwrites
+  for (const change of [{parent_id:id(17)},{topic:'다른 등록'},{guild_id:id(16)},{type:2},
+    {permission_overwrites:acl.slice(1)},{permission_overwrites:acl.slice(0,-1)},
+    {permission_overwrites:[...acl,{...acl[1],id:target.roleId}]},
+    {permission_overwrites:[...acl,{...acl[3],id:cfg.protectedUserIds[0]}]}]) {
+    f.replies[rooms]=[category,{...room,...change}]
+    f.replies['/channels/'+room.id]={...room,...change}
+    await assert.rejects(f.api.createRoom(target),{code:'room'})
+    assert.equal(await f.api.verifyRoom(target,room.id),false)
+  }
+  f.replies[rooms]=[category,room,{...room,id:id(18)}]
+  await assert.rejects(f.api.findRoom(target),{code:'room'})
+  f.replies['/channels/'+room.id]=()=>Response.json({code:10003},{status:404})
+  await assert.rejects(f.api.verifyRoom(target,room.id),{code:'room'})
+  assert.deepEqual(f.writes(),[])
+})
+
+test('통신 오류와 Discord 응답의 인증·초대 정보는 외부로 전달하지 않는다',async()=>{
+  const f=fixture()
+  f.replies[student]=unknown
+  f.replies[targets]=()=>{throw new Error('test-only abc_27')}
+  await assert.rejects(f.issue(),(error:Error)=>error instanceof DiscordProviderError &&
+    error.code==='network' && !/test-only|abc_27/.test(String(error.stack)+JSON.stringify(error)))
+  f.replies[student]=assigned
+  f.replies['POST '+rooms]=()=>new Response('test-only abc_27',{status:502})
+  await assert.rejects(f.api.createRoom(target),{message:'network',retryable:false})
+  assert.equal(f.writes().length,2)
+})

@@ -54,6 +54,7 @@ const card: React.CSSProperties = { background: 'rgba(255,255,255,0.04)', border
 
 export default function AdminClassesPage() {
   const [classes, setClasses] = useState<ClassData[]>([])
+  const [regularAdmin, setRegularAdmin] = useState(false)
   const [loading, setLoading] = useState(true)
   const [catalogReady,setCatalogReady]=useState(false)
   const [catalogError,setCatalogError]=useState<string|null>(null)
@@ -87,6 +88,7 @@ export default function AdminClassesPage() {
         return
       }
       setBundlePublishingReady(res.headers.get('X-Bundle-Publishing-Ready')==='true')
+      setRegularAdmin(res.headers.get('X-Regular27-Admin')==='true')
       setClasses(data);setCatalogRevision(res.headers.get('X-Catalog-Revision')??'');setCatalogReady(true);setCatalogError(null)
     }catch{
       if(sequence===loadSequence.current){setCatalogReady(false);setBundlePublishingReady(false);setCatalogError('상품 목록을 불러오지 못했습니다. 다시 불러와주세요.')}
@@ -153,7 +155,9 @@ export default function AdminClassesPage() {
     if(catalogBlocked)return
     newDraftId.current=`class-${crypto.randomUUID()}`
     setMsg(null)
-    setEditTarget(JSON.parse(JSON.stringify(EMPTY_CLASS)))
+    const draft = JSON.parse(JSON.stringify(EMPTY_CLASS))
+    if (regularAdmin) draft.purchaseProcess = 'PROCESS_2'
+    setEditTarget(draft)
     setIsNew(true)
   }
 
@@ -341,7 +345,9 @@ export default function AdminClassesPage() {
             <a href="/admin/dashboard" style={{ fontSize: 12, color: 'rgba(255,255,255,0.3)', textDecoration: 'none' }}>← 대시보드</a>
             <h1 style={{ fontSize: 24, fontWeight: 800, color: '#fff', marginTop: 6 }}>수업 관리</h1>
           </div>
-          <div style={{display:'flex',gap:8,flexWrap:'wrap'}}><button onClick={openNew} disabled={catalogBlocked} style={{
+          <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
+          {regularAdmin && <a href="/admin/regular/operon" style={{padding:'10px 16px',border:'1px solid #4d8bf5',color:'#9cc5ff',borderRadius:10,fontSize:13,fontWeight:700,textDecoration:'none'}}>오페론 정규반 설정</a>}
+          <button onClick={openNew} disabled={catalogBlocked} style={{
             padding: '10px 18px', background: 'linear-gradient(135deg,#0066FF,#4d8bf5)',
             border: 'none', borderRadius: 10, color: '#fff', fontSize: 13, fontWeight: 700, cursor: 'pointer',
           }}>+ 수업 추가</button>
@@ -355,7 +361,7 @@ export default function AdminClassesPage() {
           <div style={{ textAlign: 'center', padding: 60, color: 'rgba(255,255,255,0.3)' }}>불러오는 중…</div>
         ) : catalogError&&!classes.length ? null : classes.length === 0 ? (
           <div style={{ ...card, padding: 40, textAlign: 'center', color: 'rgba(255,255,255,0.3)' }}>
-            등록된 수업이 없습니다.
+            {regularAdmin ? '오페론 외에 등록된 수업이 없습니다.' : '등록된 수업이 없습니다.'}
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -557,7 +563,9 @@ export default function AdminClassesPage() {
 
           {/* 기본 정보 */}
           <div style={{ ...card, padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
-            {e.saleKind==='BUNDLE'?<div style={{color:'#fff',fontSize:13}}>프로세스2</div>:<div role="group" aria-label="프로세스" style={{ display: 'flex', gap: 24 }}>
+            {regularAdmin && isNew && e.saleKind!=='BUNDLE'
+              ? <div style={{color:'#fff',fontSize:13}}>프로세스2　·　<a href="/admin/regular/operon" style={{color:'#9cc5ff'}}>프로세스1 오페론 정규반 설정</a></div>
+              : e.saleKind==='BUNDLE'?<div style={{color:'#fff',fontSize:13}}>프로세스2</div>:<div role="group" aria-label="프로세스" style={{ display: 'flex', gap: 24 }}>
               {(['PROCESS_1', 'PROCESS_2'] as const).map((value, index) => (
                 <label key={value} style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#fff', fontSize: 13 }}>
                   <input type="checkbox" checked={(e.purchaseProcess ?? 'PROCESS_1') === value}

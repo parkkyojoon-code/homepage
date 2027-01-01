@@ -81,7 +81,10 @@ export default function PrivacyPage() {
           </p>
           <p style={{ fontWeight: '600', color: '#FFFFFF', marginBottom: '0.5rem' }}>수업 신청 및 상담</p>
           <ul style={{ paddingLeft: '1.5rem', marginBottom: '1.5rem', color: '#B0B0B0' }}>
-            <li style={{ marginBottom: '0.25rem' }}>필수항목: 학생 이름, 학생 생년월일, 거주 지역, 학생 연락처, 학부모 연락처, 최근 모의고사 수학 성적, 목표 대학</li>
+            <li style={{ marginBottom: '0.5rem' }}>2027학년도 오페론 정규반 최초 신청 시 학생 이름과 학생 연락처, 수강 방식과 선택한 반을 수집합니다. 보호자 연락처는 선택 사항입니다. 청구서를 다른 번호로 받는 경우에만 해당 연락처를 추가로 수집합니다.</li>
+            <li style={{ marginBottom: '0.5rem' }}>정규반 학생이 디스코드 계정을 연결할 때 사용자 이름과 계정 ID를 확인합니다. 본인 전용 초대, 반 역할과 개인관리방 운영을 위해 계정 ID, 등록 번호, 역할·채널 ID와 연결 상태를 관리합니다.</li>
+            <li style={{ marginBottom: '0.5rem' }}>정규반 등록이 확정되면 학생 본인에게 등록 안내 문자를 보내고 발송 요청 결과를 기록합니다. 학생카드 제출 여부를 확인하기 위해 제출 시각, 이름, 학생·보호자 연락처와 수업 지역을 대조합니다. 온라인 수강생은 교재 배송 정보 입력 여부도 확인합니다. 홈페이지에는 대조 결과와 확인 시각을 기록하며 학생카드의 주소와 답변 원문은 복사하지 않습니다.</li>
+            <li style={{ marginBottom: '0.25rem' }}>기존 수업 신청 및 상담의 필수 항목은 학생 이름, 학생 생년월일, 거주 지역, 학생 연락처, 학부모 연락처, 최근 모의고사 수학 성적, 목표 대학입니다.</li>
           </ul>
 
           <h2 style={{ fontSize: '1.25rem', fontWeight: '600', color: '#FFFFFF', marginBottom: '1rem', marginTop: '2rem' }}>
