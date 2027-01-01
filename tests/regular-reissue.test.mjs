@@ -29,7 +29,7 @@ describe('오페론 디스코드 연결 전 학생 본인 문자 재발급',()=>
   const send=(reply=()=>({accepted:true,messageId:randomUUID()}))=>runNextReissue(db,{
     async send(job){messages.push(job); return reply(job)},
   },settings)
-  const token=()=>messages.at(-1).text.match(/#link=([A-Za-z0-9_-]{43})/)[1]
+  const token=()=>messages.at(-1).token
   const previous=()=>db.query("UPDATE regular27.discord_reissues SET requested_at=requested_at-interval '6 minutes'")
   const pause=()=>db.query('INSERT INTO regular27.discord_pauses(registration_id) SELECT registration_id FROM regular27.discord_links')
   const replace=async()=> (await issueDiscord(db,reg.id,reg.studentKey,true)).token
@@ -152,11 +152,13 @@ describe('오페론 디스코드 연결 전 학생 본인 문자 재발급',()=>
     assert.equal(await send(),'empty')
     assert.equal(messages.length,1)
     assert.equal(messages[0].phone,input.studentPhone)
-    assert.ok(messages[0].text.includes(settings.origin+'/regular/discord#link='+token()))
+    assert.equal(messages[0].kind,'reissue')
+    assert.equal(messages[0].origin,settings.origin)
+    assert.match(token(),/^[A-Za-z0-9_-]{43}$/)
     const data=await rows()
     assert.equal(data.length,1)
     assert.equal(data[0].token_hash.length,43)
-    for(const value of [input.name,input.studentPhone,guardianPhone,original,token(),messages[0].text])
+    for(const value of [input.name,input.studentPhone,guardianPhone,original,token()])
       assert.equal(JSON.stringify(data).includes(value),false)
   })
 
@@ -239,7 +241,7 @@ describe('오페론 디스코드 연결 전 학생 본인 문자 재발급',()=>
 
   it('응답 유실 또는 발송 중단은 확인 대상으로 남기며 자동 재시도하지 않는다',async()=>{
     await request()
-    assert.equal(await send(job=>{throw Error(job.phone+job.text)}),'review')
+    assert.equal(await send(job=>{throw Error(job.phone+job.token)}),'review')
     assert.equal(await send(),'empty')
     assert.equal((await rows())[0].token_hash,null)
     await assert.rejects(openDiscord(db,token()),{code:'invalid'})

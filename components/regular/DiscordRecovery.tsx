@@ -17,10 +17,10 @@ const guidance: Record<RecoveryReason, string> = {
 const results = {
   name: '수강 신청 때 등록한 학생 이름을 입력해 주세요.',
   phone: '010으로 시작하는 학생 본인 휴대폰 번호 11자리를 입력해 주세요.',
-  submitted: '요청을 접수했습니다. 정보가 일치하고 재발급이 가능한 경우 학생 본인 번호로 문자를 보내드립니다. 가장 최근 문자로 연결해 주세요.',
-  limited: '재발급 요청이 많습니다. 이미 도착한 문자를 확인해 주세요.',
-  disabled: '현재 문자 재발급을 이용할 수 없습니다. 학원 실장님께 문의해 주세요.',
-  uncertain: '요청 결과를 확인하지 못했습니다. 다시 요청하기 전에 도착한 문자를 확인해 주세요.',
+  submitted: '요청을 접수했습니다. 정보가 일치하고 재발급이 가능한 경우 등록된 알림톡 수신 번호로 보내드립니다. 가장 최근 알림톡으로 연결해 주세요.',
+  limited: '재발급 요청이 많습니다. 이미 도착한 알림톡을 확인해 주세요.',
+  disabled: '현재 전용 링크 재발급을 이용할 수 없습니다. 학원 실장님께 문의해 주세요.',
+  uncertain: '요청 결과를 확인하지 못했습니다. 다시 요청하기 전에 도착한 알림톡을 확인해 주세요.',
 }
 
 type Result = keyof typeof results
@@ -96,7 +96,7 @@ export default function DiscordRecovery({ reason, busy, resume, reissue, checkBr
     </div>}
     {reissue && <details className={d.reissue}>
       <summary><MessageSquareText size={19} aria-hidden /><span>학생 전용 링크 다시 받기</span><ChevronDown size={19} aria-hidden /></summary>
-      <p>학원에서 전용 링크를 받았지만 아직 계정을 연결하지 않은 학생만 요청해 주세요. 이미 연결한 계정은 바뀌지 않습니다.</p>
+      <p>수강이 확정된 뒤 아직 계정을 연결하지 않은 학생만 요청해 주세요. 이미 연결한 계정은 바뀌지 않습니다.</p>
       <form autoComplete="off" method="post" onSubmit={submit}>
         <label className={s.field}>학생 이름
           <input type="text" ref={student} required maxLength={80} autoComplete="off" placeholder="수강 신청 시 등록한 이름"
@@ -106,15 +106,16 @@ export default function DiscordRecovery({ reason, busy, resume, reissue, checkBr
           <input type="tel" ref={phone} required maxLength={40} autoComplete="off" placeholder="010-0000-0000"
             readOnly={disabled || waiting} aria-invalid={result === 'phone'} />
         </label>
-        <p className={s.note}>보호자 번호는 입력하지 마세요. 재발급은 5분 간격으로 하루 최대 3회까지 가능합니다.</p>
+        <p className={s.note}>보호자나 다른 번호로 알림톡을 받더라도 학생 확인에는 학생 본인 번호를 입력해 주세요. 링크는 등록된 알림톡 수신 번호로만 발송됩니다.</p>
+        <p className={s.note}>재발급은 5분 간격으로 하루 최대 3회까지 가능합니다.</p>
         <button type="submit" className={s.secondary} disabled={disabled || waiting}>
-          {sending ? '요청 중…' : waiting ? '재요청 대기 중' : '문자로 링크 받기'}
+          {sending ? '요청 중…' : waiting ? '재요청 대기 중' : '알림톡으로 링크 받기'}
         </button>
         {result && <p role={result === 'submitted' ? 'status' : 'alert'} className={result === 'submitted' ? d.received : s.warning}>
           {results[result]}
         </p>}
       </form>
     </details>}
-    <p className={s.note}>학생 번호가 바뀌었거나 수강 반이 다를 때, 다른 계정으로 잘못 연결했을 때는 학원 실장님께 문의해 주세요.</p>
+    <p className={s.note}>학생 번호나 알림톡 수신 번호가 바뀌었거나, 수강 반이나 연결한 계정이 다르면 학원 실장님께 문의해 주세요.</p>
   </div>
 }

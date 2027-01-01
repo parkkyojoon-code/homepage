@@ -34,16 +34,23 @@ function prepare(p,env,deps) {
   const sheetId=env.REGULAR27_SHEET_ID
   if (p.welcome || p.task==='reissue') {
     const {welcomeSettings,runNextWelcome}=require('../.regular-build/lib/regular/welcome.js')
-    const {solapiReadyProvider}=require('../.regular-build/lib/daechion/ready-message.js')
+    const {checkAlimtalkLinks,solapiAlimtalkProvider}=require('../.regular-build/lib/regular/alimtalk.js')
     const settings=welcomeSettings({sheetId,origin:env.REGULAR27_ORIGIN,notionUrl:env.REGULAR27_WELCOME_NOTION_URL})
     if (p.command!=='check' && env.REGULAR27_WELCOME_GUIDE_REVIEWED!=='true') throw Error('GUIDE_NOT_VERIFIED')
     if (p.command==='preflight') return async db=>{
+      if (!deps.provider) checkAlimtalkLinks(settings)
       const {verifyWelcomeWeb}=require('../.regular-build/lib/regular/welcome-readiness.js')
       await verifyWelcomeWeb(db,settings,deps.fetch??fetch,p.task==='reissue')
       return 'web_checked'
     }
-    const provider=deps.provider??solapiReadyProvider({
-      apiKey:env.SOLAPI_API_KEY,apiSecret:env.SOLAPI_API_SECRET,sender:env.SOLAPI_SENDER,
+    const provider=deps.provider??solapiAlimtalkProvider({
+      origin:settings.origin,notionUrl:settings.notionUrl,apiKey:env.SOLAPI_API_KEY,apiSecret:env.SOLAPI_API_SECRET,
+      pfId:env.REGULAR27_ALIMTALK_PF_ID,
+      templates:{
+        online:env.REGULAR27_ALIMTALK_ONLINE_TEMPLATE_ID,
+        offline:env.REGULAR27_ALIMTALK_OFFLINE_TEMPLATE_ID,
+        reissue:env.REGULAR27_ALIMTALK_REISSUE_TEMPLATE_ID,
+      },
     })
     if (p.task==='reissue') {
       const {runNextReissue}=require('../.regular-build/lib/regular/discord-reissue.js')
@@ -115,7 +122,7 @@ if (require.main===module) {
     .catch(error=>{
       const safe=['INVALID_COMMAND','FOLLOWUP_DISABLED','LOOP_DISABLED','INVALID_CUTOFF','GUIDE_NOT_VERIFIED',
         'DATABASE_MISMATCH','WELCOME_WEB_NOT_READY','INVALID_CARD_TARGET','INVALID_CARD_CONFIG','INVALID_CARD_CREDENTIALS',
-        'CARD_READ_UNCONFIRMED','CARD_SYNC_UNCONFIRMED','INVALID_WELCOME_CONFIG','READY_MESSAGE_CONFIGURATION_REQUIRED']
+        'CARD_READ_UNCONFIRMED','CARD_SYNC_UNCONFIRMED','INVALID_WELCOME_CONFIG','ALIMTALK_CONFIGURATION_REQUIRED']
       console.error(safe.includes(error?.message)?error.message:'REGULAR_FOLLOWUP_FAILED')
       process.exitCode=1
     })

@@ -4,7 +4,7 @@ import { z } from 'zod'
 const messages = {
   INVALID_STUDENT: '학생 이름과 학생·보호자 연락처를 다시 확인해 주세요.',
   INVALID_ONSITE: '학생 정보와 반, 확인자와 현장 확인 근거를 다시 확인해 주세요.',
-  INVALID_WEB: '학생 정보와 청구 연락처, 신청한 반을 다시 확인해 주세요.',
+  INVALID_WEB: '학생 정보와 청구서·알림톡 수신 번호, 신청한 반을 다시 확인해 주세요.',
   OFFER_UNAVAILABLE: '현재 신청할 수 없는 수업입니다. 수업 목록에서 다시 확인해 주세요.',
   OFFER_CHANGED: '신청 내용이 달라졌습니다. 수강 방식과 반, 결제 금액을 다시 확인해 주세요.',
 }
@@ -98,18 +98,19 @@ const webSchema = z.strictObject({
   student: studentSchema,
   classId: id,
   payerPhone: phone.nullish(),
+  noticePhone: phone.optional(),
 })
 
 // offer is read from the server's current catalog. No client prices or LMS IDs.
 export function quoteWeb(offer: RegularOffer, raw: unknown) {
-  const { student, classId, payerPhone } = parseWeb(raw)
+  const { student, classId, payerPhone, noticePhone } = parseWeb(raw)
   const product = parseOffer(offer)
   const section = product.sections.find(s => s.classId === classId)
   if (!section?.enabled) throw new RegularPolicyError('OFFER_UNAVAILABLE')
   const tuition = section.mode === 'online' ? product.onlineTuition : product.offlineTuition
   const total = checked(won, tuition + product.textbookFee, 'OFFER_UNAVAILABLE')
   const quote = {
-    student, payerPhone,
+    student, payerPhone, ...(noticePhone !== undefined && { noticePhone }),
     productId: product.productId, year: product.year,
     classId, mode: section.mode, section, revision: product.revision,
     tuition, textbookFee: product.textbookFee, total,
@@ -122,8 +123,10 @@ export function quoteWeb(offer: RegularOffer, raw: unknown) {
 export type WebQuote = ReturnType<typeof quoteWeb>
 
 export function parseWeb(raw:unknown) {
-  const {student,classId,payerPhone}=checked(webSchema, raw, 'INVALID_WEB')
-  return {student,classId,payerPhone:payerPhone ?? student.guardianPhone ?? student.studentPhone}
+  const {student,classId,payerPhone,noticePhone}=checked(webSchema, raw, 'INVALID_WEB')
+  // Keep legacy quote hashes and request fingerprints stable when no recipient was selected.
+  return {student,classId,payerPhone:payerPhone ?? student.guardianPhone ?? student.studentPhone,
+    ...(noticePhone !== undefined && {noticePhone})}
 }
 
 export function confirmWeb(offer: RegularOffer, raw: unknown, expectedSnapshot: string): WebQuote {

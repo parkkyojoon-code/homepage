@@ -7,7 +7,9 @@ const digest=(parts:string[])=>createHash('sha256').update(JSON.stringify(parts)
 // Compare deployments without sending IDs, links, student data or credentials.
 // These checksums are not credentials and confer no authority to write anything.
 export function guideVersion({origin,sheetId,notionUrl}:Target) {
-  return digest(['regular27-welcome-v1',origin,sheetId,notionUrl])
+  // A legacy worker would send to the student even if another recipient was
+  // selected. Require both sides of a rolling deployment to know about it.
+  return digest(['regular27-welcome-v2-alimtalk',origin,sheetId,notionUrl])
 }
 
 export async function rosterVersion(db:LedgerClient,sheetId:string) {

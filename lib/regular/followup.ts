@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto'
 import type {LedgerClient} from '../daechion/ledger'
 import type {DiscordView} from './discord-contract'
 import {safeCardUrl,safeNotionUrl} from './welcome-links'
+import {noticePhoneSql} from './notice-recipient'
 
 type Row=Record<string,unknown>
 const reasons:Record<string,string>={
@@ -14,10 +15,13 @@ const date=(value:unknown)=>value?new Date(value as string).toISOString():null
 
 export async function withFollowupBoard(db:LedgerClient,registrations:Row[]) {
   const {rows}=await db.query(`SELECT c.*,d.generation,w.finished_at,w.reserved_at,
+    right(${noticePhoneSql},4) AS notice_suffix,
     CASE WHEN w.state='sending' AND w.reserved_at<=now()-interval '2 minutes' THEN 'review'
          WHEN w.state IS NOT NULL THEN w.state
          WHEN d.registration_id IS NOT NULL THEN 'manual' ELSE 'waiting' END AS delivery
     FROM regular27.card_board c
+    JOIN regular27.registrations r ON r.id=c.registration_id
+    JOIN regular27.students s ON s.student_key=r.student_key
     LEFT JOIN regular27.discord_links d USING(registration_id)
     LEFT JOIN regular27.welcome_messages w USING(registration_id)`)
   const index=new Map(rows.map(r=>[r.registration_id,r]))
@@ -29,8 +33,8 @@ export async function withFollowupBoard(db:LedgerClient,registrations:Row[]) {
       card:{status:info.status,shipping:info.shipping,checkedAt:date(info.checked_at),
         issue:info.delayed?'응답 조회가 지연되고 있습니다. 재작성을 요청하기 전에 원본을 확인해 주세요.':
           reasons[String(info.reason)]??null},
-      welcome:{status:info.delivery,at:date(info.finished_at??info.reserved_at),
-        issue:info.delivery==='review'?'솔라피 접수 여부와 학생 수신 여부를 확인해 주세요. 자동 재발송하지 않습니다.':
+      welcome:{status:info.delivery,recipientLast4:info.notice_suffix,at:date(info.finished_at??info.reserved_at),
+        issue:info.delivery==='review'?'솔라피 접수 내역과 지정한 번호의 수신 여부를 확인해 주세요. 자동 재발송하지 않습니다.':
           Number(info.generation)>1?'첫 안내 링크가 만료되거나 재발급되었습니다. 현재 연결 상태를 확인해 주세요.':null}}
   })
 }

@@ -71,7 +71,7 @@ const error=(message:string,status:number)=>json({error:message},status)
 const disabled=()=>error('현재 디스코드 연결을 준비 중입니다.',404)
 const invalid=(recovery?:boolean)=>error(recovery
   ?'연결 시간이 지났거나 이미 사용한 링크입니다. 연결한 디스코드 계정으로 이어가거나 새 링크를 요청해 주세요.'
-  :'연결 시간이 지났거나 이미 사용한 링크입니다. 가장 최근 문자로도 열리지 않으면 학원에 재발급을 요청해 주세요.',401)
+  :'연결 시간이 지났거나 이미 사용한 링크입니다. 가장 최근 알림톡으로도 열리지 않으면 학원에 재발급을 요청해 주세요.',401)
 
 export function configured(ports:DiscordWebPorts) {
   return ports.enabled && !!ports.sheetId.trim() && snowflake.safeParse(ports.clientId).success &&
@@ -114,7 +114,7 @@ export async function discordStudent(request:Request,ports:DiscordWebPorts) {
     const site=request.headers.get('sec-fetch-site')
     if (!sameSite(request,ports.origin) || (site!==null && site!=='same-origin'))
       return error('요청 출처를 확인해 주세요.',403)
-    if (new URL(request.url).search) return error('문자에서 연결 링크를 다시 열어 주세요.',400)
+    if (new URL(request.url).search) return error('알림톡에서 연결 링크를 다시 열어 주세요.',400)
     const body=await readRegularBody(request,1024)
     if ('failure' in body) return error('연결 요청 형식과 크기를 확인해 주세요.',body.failure.status)
     const parsed=input.safeParse(body.data)

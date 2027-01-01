@@ -140,7 +140,7 @@ export async function regularDiscordAdmin(request:Request,ports:AdminPorts) {
   } catch (e) {
     if (request.method==='PATCH') {
       if (e instanceof DiscordFlowError && e.code==='conflict')
-        return error('문자 발송이나 디스코드 처리가 진행 중입니다. 잠시 후 다시 확인해 주세요.',409)
+        return error('알림톡 발송이나 디스코드 처리가 진행 중입니다. 잠시 후 다시 확인해 주세요.',409)
       return error('연결 상태를 변경하지 못했습니다. 명단을 새로고침해 주세요.',e instanceof DiscordFlowError?409:503)
     }
     if (e instanceof DiscordFlowError && e.code==='conflict')

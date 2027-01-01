@@ -1,16 +1,23 @@
 import {createHash, randomBytes, randomUUID} from 'node:crypto'
 import {automationTransaction as transaction} from '../daechion/automation-store'
 import type {LedgerClient} from '../daechion/ledger'
-import type {ReadyMessageProvider} from '../daechion/ready-message'
+import type {AlimtalkProvider} from './alimtalk'
+import {operon} from './public'
 import {parseStudent} from './policy'
 import {rosterVersion} from './welcome-readiness'
+import {noticePhoneSql} from './notice-recipient'
 
 type Recipient = {name:string;studentPhone:string}
+type Delivery = Recipient & {noticePhone:string}
 type Settings = {sheetId:string}
 type Outcome = 'empty'|'accepted'|'review'|'cancelled'
 const digest=(value:string)=>createHash('sha256').update(value).digest('base64url')
-const recipientHash=(receipt:string,student:Recipient)=>
-  digest(JSON.stringify([receipt,student.name,student.studentPhone]))
+function recipientHash(receipt:string,student:Delivery) {
+  // Retain the existing digest for pending links sent to the student.
+  const parts=[receipt,student.name,student.studentPhone]
+  if (student.noticePhone!==student.studentPhone) parts.push(student.noticePhone)
+  return digest(JSON.stringify(parts))
+}
 
 // Only first registrations with a link already issued, still eligible, and
 // never bound. A manual suspension, admin replacement or phone correction
@@ -18,7 +25,9 @@ const recipientHash=(receipt:string,student:Recipient)=>
 const eligible=`FROM regular27.discord_links d
   JOIN regular27.discord_eligible e USING(registration_id)
   JOIN regular27.students s USING(student_key)
-  WHERE d.state='issued' AND d.discord_id IS NULL AND d.token_hash IS NOT NULL`
+  JOIN regular27.registrations r ON r.id=e.registration_id
+  WHERE d.state='issued' AND d.discord_id IS NULL AND d.token_hash IS NOT NULL
+    AND ${noticePhoneSql} ~ '^010[0-9]{8}$'`
 
 // No provider credentials, outbound network call or per-student result on the
 // web path. The student_phone and registration.student_key constraints are unique.
@@ -26,7 +35,7 @@ export async function requestDiscordReissue(db:LedgerClient,settings:Settings,in
   const student=parseStudent(input)
   await rosterVersion(db,settings.sheetId)
   await transaction(db,async()=>{
-    const {rows:[link]}=await db.query(`SELECT d.registration_id,d.generation ${eligible}
+    const {rows:[link]}=await db.query(`SELECT d.registration_id,d.generation,${noticePhoneSql} AS notice_phone ${eligible}
       AND s.name=$1 AND s.student_phone=$2
       FOR UPDATE OF d SKIP LOCKED`,[student.name,student.studentPhone])
     if (!link) return
@@ -43,19 +52,22 @@ export async function requestDiscordReissue(db:LedgerClient,settings:Settings,in
           OR (state='sending' AND reserved_at>now()-interval '2 minutes')))
       AND (SELECT count(*) FROM regular27.discord_reissues WHERE registration_id=$2
         AND requested_at >= date_trunc('day',now() AT TIME ZONE 'Asia/Seoul') AT TIME ZONE 'Asia/Seoul') < 3`,
-    [receipt,link.registration_id,link.generation,recipientHash(receipt,student)])
+    [receipt,link.registration_id,link.generation,
+      recipientHash(receipt,{...student,noticePhone:String(link.notice_phone)})])
   })
 }
 
 // Lock the same parent link as confirmation and admin reissue before updating
 // any candidate. Never deliver a queued message to a newly edited number.
 async function recipient(db:LedgerClient,receipt:string) {
-  const {rows:[row]}=await db.query<Recipient & {registration_id:string;recipient_hash:string}>(`
-    SELECT d.registration_id,s.name,s.student_phone AS "studentPhone",q.recipient_hash
+  const {rows:[row]}=await db.query<Delivery & {registration_id:string;recipient_hash:string}>(`
+    SELECT d.registration_id,s.name,s.student_phone AS "studentPhone",${noticePhoneSql} AS "noticePhone",q.recipient_hash
     FROM regular27.discord_reissues q JOIN regular27.discord_links d USING(registration_id,generation)
     JOIN regular27.discord_eligible e USING(registration_id)
     JOIN regular27.students s USING(student_key)
+    JOIN regular27.registrations r ON r.id=e.registration_id
     WHERE q.receipt_id=$1 AND d.state='issued' AND d.discord_id IS NULL AND d.token_hash IS NOT NULL
+      AND ${noticePhoneSql} ~ '^010[0-9]{8}$'
     FOR UPDATE OF d`,[receipt])
   return row && row.recipient_hash===recipientHash(receipt,row) ? row : null
 }
@@ -76,12 +88,12 @@ async function claim(db:LedgerClient) {
       WHERE receipt_id=$1 AND state='queued'`,[receiptId])
     return 'cancelled'
   }
-  return {receiptId,phone:target.studentPhone}
+  return {receiptId,phone:target.noticePhone}
 }
 
 // The worker commits a one-shot reservation before calling SOLAPI. A crash or
 // uncertain response cannot trigger an automatic retry or burn the current link.
-export async function runNextReissue(db:LedgerClient,provider:ReadyMessageProvider,
+export async function runNextReissue(db:LedgerClient,provider:AlimtalkProvider,
   settings:Settings & {origin:string}):Promise<Outcome> {
   const {sheetId,origin}=settings
   if (!origin?.startsWith('https://') || origin.length>255 || !URL.canParse(origin) ||
@@ -94,16 +106,9 @@ export async function runNextReissue(db:LedgerClient,provider:ReadyMessageProvid
   if (job==='cancelled') return job
 
   const token=randomBytes(32).toString('base64url')
-  const text=[
-    '[박교준 수리논술] 요청하신 오페론 정규반 학생 전용 링크입니다.',
-    '디스코드 연결과 대치온 등록 상태 확인',
-    origin+'/regular/discord#link='+token,
-    '학생 본인만 48시간 안에 연결을 확정해 주세요. 다른 사람에게 전달하지 마세요.',
-    '직접 요청하지 않았다면 이 문자를 무시해 주세요.',
-  ].join('\n')
   let messageId:string|null=null
   try {
-    const result=await provider.send({...job,text})
+    const result=await provider.send({...job,kind:'reissue',origin,token,courseName:operon.name})
     if (result.accepted===true && typeof result.messageId==='string' &&
         /^[A-Za-z0-9_-]{1,120}$/.test(result.messageId)) messageId=result.messageId
   } catch { /* Provider diagnostics can include the private link and phone. */ }

@@ -79,7 +79,7 @@ interface Registration {
   discord?: DiscordProgress
   recovery?: { paused: boolean; status: keyof typeof reissueStatus | null; at: string | null }
   card?: StudentCard & { issue: string | null; checkedAt: string | null }
-  welcome?: { status: keyof typeof welcomeStatus; issue: string | null; at: string | null }
+  welcome?: { status: keyof typeof welcomeStatus; recipientLast4?: string; issue: string | null; at: string | null }
 }
 
 const registrationFilters: Record<string, (row: Registration) => boolean> = {
@@ -91,8 +91,8 @@ const registrationFilters: Record<string, (row: Registration) => boolean> = {
   '학생카드 미제출': row => row.card?.status === 'missing',
   '카드 조회 대기': row => row.card?.status === 'waiting',
   '배송지 보완': row => row.card?.shipping === 'incomplete',
-  '문자 발송 대기': row => row.welcome?.status === 'waiting',
-  '문자 수동 전달': row => row.welcome?.status === 'manual',
+  '알림톡 발송 대기': row => row.welcome?.status === 'waiting',
+  '전용 링크 수동 전달': row => row.welcome?.status === 'manual',
   '입장 대기': row => ['issued', 'invite', 'rules'].includes(row.discord?.status ?? ''),
 }
 
@@ -210,7 +210,7 @@ function DiscordLinkDialog({ row, dismiss }: { row: Registration; dismiss: () =>
     <strong>{row.studentName} · {row.studentKey}</strong>
     <p>{row.classLabel}</p>
     {issued ? <>
-      <p>이 창을 닫으면 링크를 다시 볼 수 없습니다. 이 링크는 자동 발송되지 않습니다. 학생 본인 번호로만 전달해 주세요.</p>
+      <p>이 창을 닫으면 링크를 다시 볼 수 없습니다. 자동 발송되지 않으니 학생 본인 또는 신청 때 지정한 알림톡 수신자에게만 전달해 주세요.</p>
       <code tabIndex={0}>{issued.url}</code>
       <p>유효 기한 · {new Date(issued.expiresAt).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' })} (한국 시간)</p>
       {copyMessage && <p role="status">{copyMessage}</p>}
@@ -223,9 +223,9 @@ function DiscordLinkDialog({ row, dismiss }: { row: Registration; dismiss: () =>
       <div><button type="button" onClick={() => dialog.current?.close()}>닫고 목록 새로고침</button></div>
     </> : <form onSubmit={issue} autoComplete="off">
       {reissue && <p className="warning">기존 링크와 진행 중인 로그인은 무효화됩니다. 기존에 연결된 디스코드 계정은 바뀌지 않습니다.</p>}
-      {row.welcome && <p className="warning">수동 발급하면 첫 안내 문자의 자동 발송이 중단됩니다. 이미 접수된 문자는 취소되지 않으니 발송 내역을 먼저 확인해 주세요.</p>}
-      <p>학생 본인에게 보낼 링크입니다. 청구서 수신 번호나 보호자 번호를 대신 사용하지 마세요.</p>
-      <label><input type="checkbox" required disabled={sending} />명단의 이름과 관리번호를 확인하고 학생 본인 번호를 대조했습니다.</label>
+      {row.welcome && <p className="warning">수동 발급하면 첫 안내 알림톡의 자동 발송이 중단됩니다. 이미 접수된 알림톡은 취소되지 않으니 발송 내역을 먼저 확인해 주세요.</p>}
+      <p>학생 전용 링크입니다. 수동으로 전달할 때는 학생 본인 또는 신청 시 지정한 알림톡 수신자를 확인해 주세요. 청구서 수신 번호와 다를 수 있습니다.</p>
+      <label><input type="checkbox" required disabled={sending} />명단의 이름과 관리번호를 확인하고 링크를 받을 사람의 번호를 대조했습니다.</label>
       <div>
         <button type="button" disabled={sending} onClick={() => dialog.current?.close()}>취소</button>
         <button type="submit" className="primary" disabled={sending}>{sending ? '발급 중…' : reissue ? '새 링크 재발급' : '전용 링크 발급'}</button>
@@ -288,7 +288,7 @@ export default function RegularAdminPage() {
     const stop = !row.recovery.paused
     const notice = stop
       ? '홈페이지의 디스코드 연결과 재발급을 중지할까요? 기존 전용 링크와 접속 세션이 만료됩니다. 디스코드 역할 회수와 방 정리는 별도로 진행해 주세요.'
-      : '수강 및 계정 상태를 확인하셨나요? 연결과 재발급을 다시 허용합니다. 만료된 문자 링크는 복원되지 않습니다.'
+      : '수강 및 계정 상태를 확인하셨나요? 연결과 재발급을 다시 허용합니다. 만료된 알림톡 링크는 복원되지 않습니다.'
     if (!window.confirm(row.studentName + ' · ' + row.studentKey + ' · ' + row.classLabel + '\n' + notice)) return
     cancelRead()
     setChangingRecovery(true)
@@ -504,7 +504,7 @@ export default function RegularAdminPage() {
         </section>}
         <section aria-labelledby="onsite-title">
           <h2 id="onsite-title">{savedRow ? '등록 결과' : confirmation ? '등록 내용 확인' : '현강 학생 등록'}</h2>
-          <p className="hint">현장 등록은 청구서를 보내지 않습니다. 대치온 등록과 첫 안내 문자 발송은 각각 자동 연동을 켠 경우에만 진행합니다. 디스코드 개인관리방은 학생이 계정을 연결하고 서버에 입장한 뒤 준비합니다.</p>
+          <p className="hint">현장 등록은 청구서를 보내지 않습니다. 대치온 등록과 첫 안내 알림톡 발송은 각각 자동 연동을 켠 경우에만 진행합니다. 디스코드 개인관리방은 학생이 계정을 연결하고 서버에 입장한 뒤 준비합니다.</p>
           {saved && savedRow ? (
             <>
               <div role="status" className="result">
@@ -515,7 +515,7 @@ export default function RegularAdminPage() {
                   <p>{savedRow.paid ? '수납 확인' : '수납 미확인'} · 시트 {sheetStatus[savedRow.rosterState]}</p>
                   {savedRow.lms && <p data-lms={savedRow.lms.status}>{lmsSummary(savedRow.lms)}</p>}
                   {savedRow.discord && <p data-discord={savedRow.discord.status}>디스코드 {discordStatus[savedRow.discord.status]}</p>}
-                  {savedRow.welcome && <p data-welcome={savedRow.welcome.status}>첫 안내 문자 {welcomeStatus[savedRow.welcome.status]}</p>}
+                  {savedRow.welcome && <p data-welcome={savedRow.welcome.status}>첫 안내 알림톡 {welcomeStatus[savedRow.welcome.status]}</p>}
                   {savedRow.card && <p data-card={savedRow.card.status}>학생카드 {cardStatus[savedRow.card.status]} · 교재 {textbookLabel(savedRow.card)}</p>}
                 </div>
               </div>
@@ -593,9 +593,9 @@ export default function RegularAdminPage() {
           {board.recoveryUnavailable && <p role="alert">디스코드 이어하기와 재발급 상태를 조회하지 못했습니다.</p>}
           {recoveryError && <p role="alert">{recoveryError}</p>}
           {discordReviews > 0 && <p data-discord="review">디스코드 확인 필요 {discordReviews}건</p>}
-          {board.followupUnavailable && <p role="alert">학생카드와 첫 안내 문자 상태를 조회하지 못했습니다. 재작성이나 재발송을 요청하기 전에 기존 기록을 대조해 주세요.</p>}
+          {board.followupUnavailable && <p role="alert">학생카드와 첫 안내 알림톡 상태를 조회하지 못했습니다. 재작성이나 재발송을 요청하기 전에 기존 기록을 대조해 주세요.</p>}
           {!board.registrations.length ? <p>저장된 등록 내역이 없습니다.</p> : <>
-            {board.registrations.some(item => item.welcome) && <p>첫 안내 문자의 ‘발송 접수’는 문자 서비스가 요청을 받은 상태입니다. 실제 수신 여부는 별도로 확인해 주세요.</p>}
+            {board.registrations.some(item => item.welcome) && <p>첫 안내 알림톡의 ‘발송 접수’는 솔라피가 요청을 받은 상태입니다. 실제 수신 여부는 별도로 확인해 주세요.</p>}
             <div role="group" aria-label="등록 상태 필터" className="filters">
               {Object.entries(registrationFilters).map(([label, matches]) => (
                 <button type="button" key={label} aria-pressed={filter === label} onClick={() => setFilter(label)}>
@@ -618,7 +618,8 @@ export default function RegularAdminPage() {
                       {item.discord?.userId && <p>디스코드 계정 ID <code>{item.discord.userId}</code></p>}
                       {item.discord?.roomId && <p>개인관리방 ID <code>{item.discord.roomId}</code></p>}
                       {item.card?.checkedAt && <p>카드 조회 · {checkedTime(item.card.checkedAt)}</p>}
-                      {item.welcome?.at && <p>첫 안내 문자 · {checkedTime(item.welcome.at)}</p>}
+                      {item.welcome?.recipientLast4 && /^\d{4}$/.test(item.welcome.recipientLast4) && <p>알림톡 수신 010-****-{item.welcome.recipientLast4}</p>}
+                      {item.welcome?.at && <p>첫 안내 알림톡 · {checkedTime(item.welcome.at)}</p>}
                       {item.recovery?.at && <p>최근 재발급 요청 · {checkedTime(item.recovery.at)}</p>}
                     </details>
                   </div>
@@ -634,8 +635,8 @@ export default function RegularAdminPage() {
                       <p data-card={item.card.status}>학생카드 {cardStatus[item.card.status]}</p>
                       <p data-shipping={item.card.shipping}>교재 {textbookLabel(item.card)}</p>
                     </>}
-                    {item.welcome && <p data-welcome={item.welcome.status}>첫 안내 문자 {welcomeStatus[item.welcome.status]}</p>}
-                    {item.recovery?.status && <p data-welcome={item.recovery.status}>링크 재발급 문자 {reissueStatus[item.recovery.status]}</p>}
+                    {item.welcome && <p data-welcome={item.welcome.status}>첫 안내 알림톡 {welcomeStatus[item.welcome.status]}</p>}
+                    {item.recovery?.status && <p data-welcome={item.recovery.status}>링크 재발급 알림톡 {reissueStatus[item.recovery.status]}</p>}
                     {item.discord?.canIssue && !item.recovery?.paused && <button type="button" className="link-button" disabled={paused || !!loadError || item.recovery?.status === 'sending'}
                       onClick={() => { cancelRead(); setLinkTarget(item) }}>
                       전용 링크 {reissueLink(item.discord) ? '재발급' : '발급'}
@@ -650,7 +651,7 @@ export default function RegularAdminPage() {
                   {item.discord?.issue && <p className="issue" data-discord={item.discord.status}>디스코드 · {item.discord.issue}</p>}
                   {item.card?.issue && <p className="issue">학생카드 · {item.card.issue}</p>}
                   {item.card?.shipping === 'incomplete' && !item.card.issue && <p className="issue">학생카드 2쪽에서 학생 이름, 우편번호, 주소, 상세주소, 학생 휴대폰 번호 중 빠진 항목을 확인해 주세요.</p>}
-                  {item.welcome?.issue && <p className="issue">첫 안내 문자 · {item.welcome.issue}</p>}
+                  {item.welcome?.issue && <p className="issue">첫 안내 알림톡 · {item.welcome.issue}</p>}
                 </li>
               ))}
             </ul>

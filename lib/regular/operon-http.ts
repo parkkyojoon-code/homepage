@@ -66,6 +66,7 @@ export async function operonAdmin(request:Request, ports:SalePorts, lectures=fal
 
 const contact = {
   version, classId:z.string().min(1).max(100), student:z.unknown(), payerPhone:z.string().min(1).max(40).optional(),
+  noticePhone:z.string().min(1).max(40).optional(),
 }
 const snapshot = z.string().regex(/^[a-f0-9]{64}$/)
 const webInput = z.discriminatedUnion('action', [
@@ -96,7 +97,7 @@ export async function operonStudent(request:Request, ports:SalePorts) {
       return status ? json({status}) : error('접수 내역을 확인할 수 없습니다. 학원에 문의해 주세요.',404)
     }
     if (!preview && !ports.intakeEnabled) return error('현재 신청 준비 중입니다.',409)
-    const applicant = {student:data.student,classId:data.classId,payerPhone:data.payerPhone}
+    const applicant = {student:data.student,classId:data.classId,payerPhone:data.payerPhone,noticePhone:data.noticePhone}
     if (data.action === 'register') {
       if (preview) return error('미리보기에서는 신청을 접수할 수 없습니다.',403)
       // A retry must recover the original result even after a change to the catalog.

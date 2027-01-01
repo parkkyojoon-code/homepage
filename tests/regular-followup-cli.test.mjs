@@ -61,16 +61,26 @@ test('두 작업자의 check는 각자의 설정과 DB만 확인하고 발송·�
     return {rows:[{name:'fixture'}]}
   }}
   const deps={withClient:fn=>fn(db)}
-  assert.deepEqual(await run(['welcome','check','fixture'],{...env,SOLAPI_API_KEY:'fake-key',
-    SOLAPI_API_SECRET:'fake',SOLAPI_SENDER:'01000000000'},deps),{welcome:'config_checked'})
+  const kakao={...env,REGULAR27_ORIGIN:'https://pkjmath.com',SOLAPI_API_KEY:'fake-key',
+    SOLAPI_API_SECRET:'fake',REGULAR27_ALIMTALK_PF_ID:'test-profile',
+    REGULAR27_ALIMTALK_ONLINE_TEMPLATE_ID:'online',REGULAR27_ALIMTALK_OFFLINE_TEMPLATE_ID:'offline',
+    REGULAR27_ALIMTALK_REISSUE_TEMPLATE_ID:'reissue'}
+  assert.deepEqual(await run(['welcome','check','fixture'],kakao,deps),{welcome:'config_checked'})
+  assert.deepEqual(await run(['reissue','check','fixture'],kakao,deps),{reissue:'config_checked'})
+  for (const field of Object.keys(kakao).filter(key=>/^(REGULAR27_ALIMTALK_|SOLAPI_)/.test(key))) {
+    await assert.rejects(run(['welcome','check','fixture'],{
+      ...kakao,[field]:'',SOLAPI_SENDER:'01000000000',
+    },deps),/^Error: ALIMTALK_CONFIGURATION_REQUIRED$/)
+  }
   assert.deepEqual(await run(['cards','check','fixture'],{REGULAR27_DATABASE_NAME:'fixture',REGULAR27_SHEET_ID:'student-roster',
     REGULAR27_CARD_CONFIG:JSON.stringify(config),REGULAR27_CARD_GOOGLE_CREDENTIALS:credentials},deps),{cards:'config_checked'})
   await assert.rejects(run(once,ready,{provider:{},withClient:fn=>fn({query:async()=>({rows:[{name:'other'}]})})}),/DATABASE_MISMATCH/)
 })
 
-test('안내 사전 점검은 문자 설정이나 발송 권한 없이 학생용 웹과 명단만 확인한다',async()=>{
+test('안내 사전 점검은 알림톡 설정이나 발송 권한 없이 허용된 학생용 웹과 명단만 확인한다',async()=>{
   const args=['welcome','preflight','fixture']
-  const config={...env,REGULAR27_WELCOME_GUIDE_REVIEWED:'true'}
+  const config={...env,REGULAR27_ORIGIN:'https://regular27-link-check-production.up.railway.app',
+    REGULAR27_WELCOME_GUIDE_REVIEWED:'true'}
   let checked=0
   const deps={
     withClient:fn=>fn({query:async sql=>{
@@ -79,7 +89,7 @@ test('안내 사전 점검은 문자 설정이나 발송 권한 없이 학생용
     }}),
     fetch:async(url,init)=>{
       checked++
-      assert.equal(url,env.REGULAR27_ORIGIN+'/api/regular/discord')
+      assert.equal(url,config.REGULAR27_ORIGIN+'/api/regular/discord')
       assert.equal(JSON.parse(init.body).action,'readiness')
       return new Response(null,{status:204,headers:{'X-Regular-Welcome':'ready-v1'}})
     },
@@ -87,6 +97,9 @@ test('안내 사전 점검은 문자 설정이나 발송 권한 없이 학생용
   await assert.rejects(run(args,env,deps),/GUIDE_NOT_VERIFIED/)
   await assert.rejects(run([...args,'other'],config,deps),/INVALID_COMMAND/)
   await assert.rejects(run(['cards','preflight','fixture'],config,deps),/INVALID_COMMAND/)
+  for (const task of ['welcome','reissue']) {
+    await assert.rejects(run([task,'preflight','fixture'],ready,deps),/ALIMTALK_CONFIGURATION_REQUIRED/)
+  }
   assert.deepEqual(await run(args,config,deps),{welcome:'web_checked'})
   assert.equal(checked,1)
 })

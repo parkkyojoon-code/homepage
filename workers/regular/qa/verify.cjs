@@ -60,14 +60,12 @@ function mockWelcome(db) {
     assert.equal(outbox.length,count+1)
     const message=outbox[count]
     assert.ok(message.phone===phone)
-    assert.ok(message.text.includes(online?'교재 배송지':'수업 현장'))
-    const urls=message.text.match(/https?:\/\/\S+/g)??[]
-    assert.equal(urls.length,2)
-    assert.ok(urls.includes(settings.notionUrl))
-    const link=new URL(urls.find(url=>url!==settings.notionUrl))
-    assert.ok(link.origin+link.pathname+link.search===origin+'/regular/discord')
-    assert.ok(/^#link=[A-Za-z0-9_-]{43}$/.test(link.hash))
-    const token=link.hash.slice(6)
+    assert.equal(message.kind,online?'online':'offline')
+    assert.equal(message.notionUrl,settings.notionUrl)
+    assert.equal(message.origin,origin)
+    assert.ok(message.studentLabel.includes('*'))
+    const token=message.token
+    assert.ok(/^[A-Za-z0-9_-]{43}$/.test(token))
     let cookie
     async function post(body) {
       const response=await discordStudent(new Request(origin+'/api/regular/discord',{
@@ -119,7 +117,9 @@ function mockWelcome(db) {
     assert.equal((await send()).reissue,'empty')
     assert.equal(sent.length,1)
     assert.ok(sent[0].phone===student.studentPhone)
-    const token=sent[0].text.match(/#link=([\w-]{43})/)[1]
+    assert.equal(sent[0].kind,'reissue')
+    assert.equal(sent[0].origin,origin)
+    const token=sent[0].token
     const opened=await discordStudent(post('',{action:'open',token}),recovery)
     assert.equal(opened.status,200)
     assert.equal((await opened.json()).card.status,'submitted')

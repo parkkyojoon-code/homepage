@@ -6,7 +6,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { adminBoard, confirmOnsite, previewWeb, registerWeb, readReceiptStatus } from '../.regular-build/lib/regular/ledger.js'
 import { runNextWelcome } from '../.regular-build/lib/regular/welcome.js'
 import { discordStudent } from '../.regular-build/lib/regular/discord-http.js'
-import { solapiReadyProvider } from '../.regular-build/lib/daechion/ready-message.js'
+import { solapiAlimtalkProvider } from '../.regular-build/lib/regular/alimtalk.js'
 import { syncCards } from '../.regular-build/lib/regular/cards.js'
 import { regularAdmin } from '../.regular-build/lib/regular/admin-http.js'
 import { makeOperon } from '../.regular-build/lib/regular/operon.js'
@@ -140,15 +140,13 @@ describe('오페론 최초 안내와 학생카드', () => {
 
   async function openMessage() {
     assert.equal(messages.length, 1)
-    const { phone, text, receiptId } = messages[0]
+    const { phone, token, receiptId, studentLabel, courseName } = messages[0]
     assert.equal(phone, student.studentPhone)
-    const urls = text.match(/https?:\/\/\S+/g) ?? []
-    assert.equal(urls.length, 2)
-    assert.ok(urls.includes(settings.notionUrl))
-    const link = new URL(urls.find(url => url !== settings.notionUrl))
-    assert.equal(link.origin + link.pathname + link.search, origin + '/regular/discord')
-    assert.match(link.hash, /^#link=[A-Za-z0-9_-]{43}$/)
-    const token = link.hash.slice(6)
+    assert.equal(studentLabel,'가*생')
+    assert.equal(courseName,'수리논술 오페론')
+    assert.equal(messages[0].notionUrl,settings.notionUrl)
+    assert.equal(messages[0].origin,origin)
+    assert.match(token,/^[A-Za-z0-9_-]{43}$/)
     const { session, view } = await openDiscord(db, token)
     assert.equal(view.status, 'login')
     const { rows } = await db.query('SELECT * FROM regular27.welcome_messages')
@@ -175,7 +173,8 @@ describe('오페론 최초 안내와 학생카드', () => {
       assert.equal(await run(), 'empty')
       const { view } = await openMessage()
       assert.equal(view.lms, 'pending')
-      assert.match(messages[0].text, classId === 'online' ? /배송지/ : /현장.*(받|수령)/)
+      assert.equal(messages[0].kind,classId==='online'?'online':'offline')
+      assert.equal(messages[0].classLabel,view.classLabel)
       assert.equal(view.classLabel, classId === 'online' ? '온라인' : '검수관 · 토요일 오전')
       const { registrations: [row], billing } = await board()
       assert.equal(row.rosterState, 'pending')
@@ -221,7 +220,7 @@ describe('오페론 최초 안내와 학생카드', () => {
   })
 
   for (const [reason, reply] of [
-    ['응답 유실', async message => { throw Error(message.text) }],
+    ['응답 유실', async message => { throw Error(message.token) }],
     ['접수 거절', async () => ({ accepted: false })],
     ['접수 번호 누락', async () => ({ accepted: true })],
   ]) {
@@ -270,7 +269,7 @@ describe('오페론 최초 안내와 학생카드', () => {
     assert.equal(result, 'review')
     assert.deepEqual((await db.query('SELECT state, reason, message_id FROM regular27.welcome_messages')).rows,
       [{ state: 'review', reason: 'interrupted', message_id: null }])
-    const first = messages[0].text.match(/#link=([A-Za-z0-9_-]{43})/)[1]
+    const first = messages[0].token
     await assert.rejects(openDiscord(db, first), { code: 'invalid' })
     assert.equal((await openDiscord(db, replacement.token)).view.status, 'login')
     assert.equal(await run(), 'empty')
@@ -390,23 +389,29 @@ describe('오페론 최초 안내와 학생카드', () => {
     assert.equal(data.registrations[0].discord,undefined)
   })
 
-  it('문자 전송 형식과 접수번호를 대조하고 다른 건의 성공 응답을 거부한다',async()=>{
+  it('현장 수강 알림톡 형식과 접수번호를 대조하고 다른 건의 성공 응답을 거부한다',async()=>{
     const target=await onsite()
     let payload
-    const provider=solapiReadyProvider({apiKey:'fixture',apiSecret:'fixture',sender:'01000000000',
+    const qa={...settings,origin:'https://regular27-link-check-production.up.railway.app'}
+    const check=(url,init)=>discordStudent(new Request(url,init),{...webPorts,origin:qa.origin})
+    const provider=solapiAlimtalkProvider({...qa,apiKey:'fixture',apiSecret:'fixture',pfId:'test-profile',
+      templates:{online:'web',offline:'campus',reissue:'again'},
       fetcher:async(_url,options)=>{
         payload=JSON.parse(options.body)
         return Response.json({groupInfo:{count:{registeredSuccess:1,registeredFailed:0}},
-          messageList:[{messageId:'mock-sms',statusCode:'2000',customFields:{pkjmathReceiptId:randomUUID()}}]})
+          messageList:[{messageId:'mock-ata',statusCode:'2000',customFields:{pkjmathReceiptId:randomUUID()}}]})
       }})
-    assert.equal(await runNextWelcome(db,provider,settings,target,webCheck),'review')
+    assert.equal(await runNextWelcome(db,provider,qa,target,check),'review')
     assert.equal(payload.allowDuplicates,false)
     assert.equal(payload.messages.length,1)
     assert.equal(payload.messages[0].to,student.studentPhone)
-    assert.equal(payload.messages[0].type,'LMS')
-    assert.ok(payload.messages[0].text.includes('현장'))
-    assert.ok(Buffer.byteLength(payload.messages[0].text,'utf8')<=2000)
-    assert.equal(await runNextWelcome(db,provider,settings,target,webCheck),'empty')
+    assert.equal(payload.messages[0].type,'ATA')
+    assert.equal(payload.messages[0].kakaoOptions.templateId,'campus')
+    assert.equal(payload.messages[0].kakaoOptions.variables['#{학생명}'],'가*생')
+    assert.equal(payload.messages[0].kakaoOptions.variables['#{수강반}'],'검수관 · 토요일 오전')
+    assert.equal(payload.messages[0].kakaoOptions.disableSms,true)
+    assert.ok(!JSON.stringify(payload).includes(student.name))
+    assert.equal(await runNextWelcome(db,provider,qa,target,check),'empty')
   })
 
   it('카드 조회가 실패하거나 오래되면 기존 미제출 표시를 조회 대기로 바꾸고 복구 후 새 결과를 표시한다', async () => {

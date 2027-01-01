@@ -34,7 +34,7 @@ export function frozenJob(r:Row, billId:string): BillSendJob | null {
       textbookFee:Number(r.textbook_fee), sections:[r.section as WebQuote['section']],
     }, {
       classId:r.class_id, student:{name:r.name, studentPhone:r.student_phone, guardianPhone:r.guardian_phone},
-      payerPhone:saved.payerPhone,
+      payerPhone:saved.payerPhone, noticePhone:saved.noticePhone,
     }, saved.snapshot)
     if (!isDeepStrictEqual(quote,saved) || quote.mode !== r.mode || !quote.section.tenantId ||
         (quote.section.mode === 'offline' && !quote.section.lectureIds?.length)) return null
