@@ -7,10 +7,13 @@ const {januaryRoster}=require('../.regular-build/lib/regular/sheets.js')
 const {insertJanuary,rosterTargets}=require('../.regular-build/lib/regular/worker.js')
 const {automationTransaction}=require('../.regular-build/lib/daechion/automation-store.js')
 const {run}=require('./regular-discord.cjs')
+const {readOperon}=require('../.regular-build/lib/regular/operon.js')
+const {saveInitialDraft,readDraft,summary}=require('./regular-operon-draft.cjs')
 
 const migrations=['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery']
 const role='regular27_discord'
 const safe=new Set(['INVALID_TARGET','UNSAFE_SETUP','EXISTING_SCHEMA_OR_ROLE','INVALID_INITIAL_ROSTER',
+  'DRAFT_MAPPING','DRAFT_NOT_EMPTY_OR_NOT_READY','DRAFT_MISMATCH','INVALID_DRAFT','DRAFT_EXPIRED',
   'REGULAR_ROSTER_READ_UNCONFIRMED','WRONG_DATABASE','UNEXPECTED_ACCESS','SCHEMA_INCOMPLETE','ROSTER_READ_EXPIRED'])
 function guard(ok,reason='UNSAFE_SETUP') {
   if(!ok)throw Error(reason)
@@ -90,15 +93,17 @@ async function execute(env){
   const url=new URL(env.DAECHION_DATABASE_URL)
   const setup=(env.REGULAR27_SETUP_DATABASE_URL||'').trim()
   const seed=(env.REGULAR27_SEED_READ||'').trim()
+  const draft=(env.REGULAR27_INITIAL_DRAFT||'').trim()
   guard(env.RAILWAY_SERVICE_NAME==='regular27-discord'&&env.RAILWAY_ENVIRONMENT_NAME==='production'&&
     env.RAILWAY_PROJECT_NAME==='pkjmath 홈페이지'&&name&&file&&url.username===role&&
     url.protocol==='postgresql:'&&url.hostname.endsWith('.railway.internal')&&url.pathname==='/'+name&&
     !url.search&&!url.hash&&!Object.entries(env).some(([k,v])=>k.startsWith('REGULAR27_')&&k.endsWith('_ENABLED')&&v==='true'),
     'INVALID_TARGET')
-  if(!env.REGULAR27_DISCORD_BOT_TOKEN&&(!setup||!seed))return {scope:'regular27-idle'}
+  if(draft)guard(setup&&!seed&&!env.REGULAR27_DISCORD_BOT_TOKEN&&env.REGULAR27_DISCORD_CONFIG)
+  if(!env.REGULAR27_DISCORD_BOT_TOKEN&&(!setup||(!seed&&!draft)))return {scope:'regular27-idle'}
   if(setup){
     const admin=new URL(setup)
-    guard(!env.REGULAR27_DISCORD_BOT_TOKEN&&seed&&admin.protocol===url.protocol&&
+    guard(!env.REGULAR27_DISCORD_BOT_TOKEN&&(seed||draft)&&admin.protocol===url.protocol&&
       admin.host===url.host&&admin.pathname===url.pathname&&!admin.search&&!admin.hash&&admin.username!==role)
   }else guard(!seed&&env.REGULAR27_DISCORD_BOT_TOKEN)
   const db=new Client({connectionString:setup||url.href,connectionTimeoutMillis:10000,
@@ -108,6 +113,10 @@ async function execute(env){
   try{
     const {rows:[target]}=await db.query("SELECT current_database() AS name,current_user AS login")
     guard(target.name===name,'WRONG_DATABASE')
+    if(draft){
+      await assertScope(db)
+      return await saveInitialDraft(db,readDraft(draft,file),JSON.parse(env.REGULAR27_DISCORD_CONFIG),file)
+    }
     if(setup){
       const january=rosterTargets(file,env.REGULAR27_MONTH_GIDS)['2027-01']
       const entries=await januaryRoster(scopedRead(seed,file),january)
@@ -118,10 +127,12 @@ async function execute(env){
     await db.query('BEGIN READ ONLY')
     await assertScope(db)
     const report=await run(['check',name],env,{withClient:fn=>fn(db)})
+    const {current}=await readOperon(db)
     await db.query('COMMIT')
     const server=await run(['inspect'],env)
     return {...server,scope:'regular27-check',roster:true,schemaReady:true,
-      activeClasses:report.classes.length,configured:report.configured}
+      activeClasses:report.classes.length,configured:report.configured,
+      ...(current?{published:current.offer.webPublished,...summary(current.settings)}:{})}
   }finally{await db.end()}
 }
 

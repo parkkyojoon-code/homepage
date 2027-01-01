@@ -34,6 +34,7 @@ on:
       - 'scripts/regular-lms.cjs'
       - 'scripts/regular-discord.cjs'
       - 'scripts/regular-discord-setup.cjs'
+      - 'scripts/regular-operon-draft.cjs'
       - 'scripts/regular-followup.cjs'
       - 'lib/daechion/ready-message.ts'
       - 'workers/regular/**'
@@ -97,6 +98,7 @@ jobs:
       - name: Verify the Discord-only image starts in read-only mode
         run: |
           docker build -f workers/regular/discord/Dockerfile -t regular-discord:ci .
+          docker run --rm --network none regular-discord:ci node -e "require('./scripts/regular-discord-setup.cjs')"
           test "$(docker image inspect -f '{{json .Config.Cmd}}' regular-discord:ci)" = '["node","scripts/regular-discord.cjs","inspect"]'
           if docker run --rm --network none regular-discord:ci > discord-startup.log 2>&1; then exit 1; fi
           test "$(cat discord-startup.log)" = "REGULAR_DISCORD_FAILED"
