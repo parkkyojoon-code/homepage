@@ -19,7 +19,7 @@ const room={id:id(15),guild_id:cfg.guildId,type:0,name:target.name,topic:target.
   permission_overwrites:[
     {type:0,id:cfg.guildId,deny:'1024',allow:'0'},
     ...[cfg.coachRoleId,cfg.ascenderRoleId].map(id=>({type:0,id,deny:'0',allow:'68608'})),
-    {type:1,id:target.userId,deny:'0',allow:'68608'},
+    {type:1,id:target.userId,deny:'103079346177',allow:'68608'},
   ]}
 
 function fixture(config=cfg) {
@@ -212,6 +212,91 @@ test('이미 가입한 계정·읽기 전용이 아닌 입장 채널·다른 서
   assert.deepEqual(f.writes(),[])
 })
 
+const entryRule=(id:string,type:0|1,allow='0',deny='0')=>({id,type,allow,deny})
+function entryFixture() {
+  const f=fixture()
+  f.botRole.permissions='268504081'
+  f.replies[student]=unknown
+  const setRules=(...rules:ReturnType<typeof entryRule>[])=>{
+    f.replies[entry]={...lobby,permission_overwrites:[...lobby.permission_overwrites,...rules]}
+  }
+  return {...f,setRules,inspect:()=>f.api.inspectServer([cfg.categoryId])}
+}
+
+test('서버 권한이 충분해도 입장 채널에서 초대·보기·채널 관리 중 하나가 차단되면 사전 점검과 발급을 모두 중단한다',async()=>{
+  for (const deny of ['1','1024','16']) {
+    const f=entryFixture()
+    f.setRules(entryRule(f.botRole.id,0,'1'),entryRule(cfg.botId,1,'0',deny))
+    await assert.rejects(f.inspect(),{code:'auth'})
+    await assert.rejects(f.issue(),{code:'auth'})
+    assert.deepEqual(f.writes(),[])
+  }
+  const f=entryFixture()
+  f.setRules(entryRule(id(18),0,'1'),entryRule(target.userId,1,'1'))
+  await assert.rejects(f.inspect(),{code:'auth'})
+  await assert.rejects(f.issue(),{code:'auth'})
+  assert.deepEqual(f.writes(),[])
+})
+
+test('입장 채널의 봇 역할 허용을 모두 합산한 뒤 봇 본인 덮어쓰기를 마지막에 적용한다',async()=>{
+  for (const reverse of [true,false]) {
+    const f=entryFixture()
+    const other=id(18)
+    f.info.roles.push({id:other,position:1,managed:false,permissions:'0'})
+    f.replies[guild+'/members/'+cfg.botId]={user:{id:cfg.botId,bot:true},roles:[other,f.botRole.id]}
+    const rules=[entryRule(other,0,'1'),entryRule(f.botRole.id,0,'0','17')]
+    f.setRules(entryRule(cfg.botId,1,'16'),...(reverse?rules.reverse():rules))
+    await f.inspect()
+    assert.deepEqual(f.writes(),[])
+    assert.equal((await f.issue()).code,f.invite.code)
+    assert.equal(f.writes().length,1)
+  }
+})
+
+test('사전 점검과 회원 조회 뒤에 봇 역할이 회수되면 초대 직전에 다시 검사한다',async()=>{
+  const f=entryFixture()
+  const other=id(18)
+  f.info.roles.push({id:other,position:1,managed:false,permissions:'0'})
+  const botMember={user:{id:cfg.botId,bot:true},roles:[f.botRole.id,other]}
+  f.replies[guild+'/members/'+cfg.botId]=botMember
+  f.setRules(entryRule(other,0,'1'))
+  await f.inspect()
+  assert.equal(await f.member(),'absent')
+  botMember.roles.pop()
+  await assert.rejects(f.issue(),{code:'auth'})
+  assert.deepEqual(f.writes(),[])
+})
+
+test('관리자 봇도 입장 채널의 기본 역할 읽기·기록 허용과 전송·초대 금지를 우회할 수 없다',async()=>{
+  const f=entryFixture()
+  f.botRole.permissions='8'
+  f.setRules(entryRule(cfg.botId,1,'0','1041'))
+  await f.inspect()
+  for (const deny of ['1','2048','3073','67585']) {
+    f.replies[entry]={...lobby,permission_overwrites:[entryRule(cfg.guildId,0,'0',deny)]}
+    await assert.rejects(f.inspect(),{code:'settings'})
+    await assert.rejects(f.issue(),{code:'settings'})
+  }
+  assert.deepEqual(f.writes(),[])
+})
+
+test('기본 역할이 입장 채널에서 스레드를 만들거나 메시지를 쓸 수 있으면 초대가 중단된다',async()=>{
+  for (const index of [35,36,38]) {
+    const f=entryFixture()
+    const threadPermission=BigInt(1)<<BigInt(index)
+    f.botRole.permissions='8'
+    f.info.roles[0].permissions=String(BigInt(68609)|threadPermission)
+    await assert.rejects(f.inspect(),{code:'settings'})
+    await assert.rejects(f.issue(),{code:'settings'})
+    assert.deepEqual(f.writes(),[])
+    f.replies[entry]={...lobby,permission_overwrites:[
+      entryRule(cfg.guildId,0,'66560',String(BigInt(2049)|threadPermission)),
+    ]}
+    await f.inspect()
+    assert.equal((await f.issue()).code,f.invite.code)
+  }
+})
+
 test('초대 대상 또는 만료 검증 실패에는 공개 링크를 대체 발급하지 않는다',async()=>{
   for (const csv of ['', 'user_id\n'+id(19), 'user_id\n'+target.userId+'\n'+id(9), JSON.stringify([target.userId])]) {
     const f=fixture()
@@ -315,6 +400,33 @@ test('개인방은 최초 생성 시부터 학생 한 명과 코치·어센더 �
   assert.equal(await f.api.createRoom(target),room.id)
   assert.equal(await f.api.verifyRoom(target,room.id),true)
   assert.equal(f.writes().length,1)
+})
+
+test('기본 역할에 허용된 초대·전체 멘션·공개 및 비공개 스레드 생성은 개인방 학생 본인에게만 금지한다',async()=>{
+  const f=fixture()
+  const restricted=[0,17,35,36].reduce((bits,index)=>bits|(BigInt(1)<<BigInt(index)),BigInt(0))
+  f.info.roles[0].permissions=String(BigInt(68608)|restricted)
+  f.replies[student]=assigned
+  await f.api.createRoom(target)
+  const body=f.writes()[0].body as {permission_overwrites:typeof room.permission_overwrites}
+  const studentRule=body.permission_overwrites.find(o=>o.id===target.userId)
+  assert.deepEqual(studentRule,{type:1,id:target.userId,allow:'68608',deny:String(restricted)})
+  for (const roleId of [cfg.coachRoleId,cfg.ascenderRoleId]) {
+    assert.deepEqual(body.permission_overwrites.find(o=>o.id===roleId),{id:roleId,type:0,allow:'68608',deny:'0'})
+  }
+})
+
+test('이전 학생 권한의 방은 이어하기에 허용하지 않고 자동 변경하거나 새로 만들지 않는다',async()=>{
+  const f=fixture()
+  f.replies[student]=assigned
+  const legacy={...room,permission_overwrites:room.permission_overwrites.map(o=>o.type===1?{...o,deny:'0'}:o)}
+  f.replies[rooms]=[category,legacy]
+  f.replies['/channels/'+room.id]=legacy
+  assert.equal(await f.api.verifyRoom(target,room.id),false)
+  await assert.rejects(f.api.planRoom(target,[category.id]),{code:'room'})
+  await assert.rejects(f.api.findRoom(target),{code:'room'})
+  await assert.rejects(f.api.createRoom(target),{code:'room'})
+  assert.deepEqual(f.writes(),[])
 })
 
 test('직전의 반 역할 확인은 읽기 전용 방 검사에만 재사용하고 방 생성 전에 다시 조회한다',async()=>{

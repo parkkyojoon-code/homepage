@@ -25,7 +25,9 @@ function flags(...indices:number[]) {
   return indices.reduce((mask,bit)=>mask | (BigInt(1)<<BigInt(bit)),BigInt(0))
 }
 const invite=flags(0),admin=flags(3),view=flags(10),read=view|flags(16),readWrite=read|flags(11)
-const manage=flags(4,28)
+const createThreads=flags(35,36),sendInThreads=flags(38)
+const studentRoomDeny=invite|flags(17)|createThreads
+const manageChannels=flags(4),manage=manageChannels|flags(28)
 const unknownMember=Symbol('unknown member')
 // Guild management, moderation and audit privileges identify privileged accounts.
 const staff=flags(1,2,3,4,5,7,13,19,22,23,24,27,28,29,30,33,34,40,41)
@@ -110,17 +112,18 @@ export function discordBot(config:DiscordConfig,token:string,fetcher:typeof fetc
     if (bot.user.id!==botId || !bot.user.bot || bot.pending ||
         (!(permissions & admin) && (!botAccess || (permissions & (manage|readWrite))!==(manage|readWrite))))
       throw new DiscordProviderError('auth')
-    return {guild,getRole,base,botRoleId:permissions & admin ? undefined : botAccess?.id,validUntil:Date.now()+5000,
+    return {guild,getRole,base,permissions,botRoleIds:new Set(bot.roles),
+      botRoleId:permissions & admin ? undefined : botAccess?.id,validUntil:Date.now()+5000,
       highest:Math.max(0,...botRoles.map(r=>r.position))}
   }
 
   // Cache the role catalog briefly within one job. Explicit membership checks
   // and all mutations still read the student directly from Discord.
   let last:Awaited<ReturnType<typeof guildContext>>|undefined
-  async function context(userId:string) {
+  async function context(userId:string,refresh=false) {
     checked(snowflake,userId,'identity')
     if (config.protectedUserIds.includes(userId) || userId===botId) throw new DiscordProviderError('identity')
-    if (!last || last.validUntil<=Date.now()) last=await guildContext()
+    if (refresh || !last || last.validUntil<=Date.now()) last=await guildContext()
     if (last.guild.owner_id===userId) throw new DiscordProviderError('identity')
     return last
   }
@@ -152,16 +155,35 @@ export function discordBot(config:DiscordConfig,token:string,fetcher:typeof fetc
     return {...ctx,status:'assigned' as const}
   }
 
-  async function checkEntry(base:bigint) {
+  async function checkEntry({base,permissions,botRoleIds}:Awaited<ReturnType<typeof guildContext>>) {
     const entry=checked(channel,await request('/channels/'+entryChannelId,'settings'),'settings')
-    const everyone=entry.permission_overwrites?.find(o=>o.id===guildId && o.type===0)
-    const access=everyone ? (base & ~BigInt(everyone.deny)) | BigInt(everyone.allow) : base
-    if (entry.id!==entryChannelId || entry.guild_id!==guildId || entry.type!==0 || !entry.permission_overwrites ||
-        (access & readWrite)!==read || (access & invite)) throw new DiscordProviderError('settings')
+    const rules=entry.permission_overwrites
+    if (entry.id!==entryChannelId || entry.guild_id!==guildId || entry.type!==0 || !rules ||
+        new Set(rules.map(o=>o.type+':'+o.id)).size!==rules.length) throw new DiscordProviderError('settings')
+    const apply=(bits:bigint,rule?:z.infer<typeof overwrite>)=>
+      rule ? (bits & ~BigInt(rule.deny)) | BigInt(rule.allow) : bits
+    const everyone=rules.find(o=>o.id===guildId && o.type===0)
+    const access=apply(base,everyone)
+    if ((access & readWrite)!==read || (access & (invite|createThreads|sendInThreads)))
+      throw new DiscordProviderError('settings')
+    if (permissions & admin) return
+
+    // Discord combines all matching role overwrites before applying the member
+    // overwrite. The bot also needs to fetch invite metadata for this channel.
+    let allow=BigInt(0),deny=BigInt(0)
+    for (const rule of rules) {
+      if (rule.type!==0 || rule.id===guildId || !botRoleIds.has(rule.id)) continue
+      allow|=BigInt(rule.allow)
+      deny|=BigInt(rule.deny)
+    }
+    const roles=(apply(permissions,everyone) & ~deny) | allow
+    const effective=apply(roles,rules.find(o=>o.type===1 && o.id===botId))
+    const required=view|invite|manageChannels
+    if ((effective & required)!==required) throw new DiscordProviderError('auth')
   }
 
   async function checkRecipient(userId:string) {
-    await checkEntry((await context(userId)).base)
+    await checkEntry(await context(userId,true))
     const recipient=checked(user,await request('/users/'+userId,'identity'),'identity')
     if (recipient.id!==userId || recipient.bot || recipient.system ||
         await request(guildPath+'/members/'+userId,'identity')!==unknownMember) throw new DiscordProviderError('identity')
@@ -216,8 +238,10 @@ export function discordBot(config:DiscordConfig,token:string,fetcher:typeof fetc
     const acl=[
       {id:guildId,type:0,allow:'0',deny:String(view)},
       ...roles.map(id=>({id,type:0,allow,deny:'0'})),
-      {id:userId,type:1,allow,deny:'0'},
+      // Explicit member denies override broad permissions inherited from other roles.
+      {id:userId,type:1,allow,deny:String(studentRoomDeny)},
     ]
+    // A legacy or edited ACL needs staff review. Never rewrite an existing room.
     function matches(c:z.infer<typeof channel>,parent=categoryId) {
       const actual=c.permission_overwrites
       return c.guild_id===guildId && c.type===0 && c.parent_id===parent && c.topic===marker &&
@@ -258,7 +282,7 @@ export function discordBot(config:DiscordConfig,token:string,fetcher:typeof fetc
     async inspectServer(categoryIds) {
       const ctx=await guildContext()
       for (const roleId of classes) checkClassRole(ctx,roleId)
-      await checkEntry(ctx.base)
+      await checkEntry(ctx)
       const {serverRemaining,categories}=await inventory(categoryIds)
       return {serverRemaining,categories}
     },

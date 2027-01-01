@@ -57,7 +57,7 @@
 
 ### 작업자 설정
 
-저장소 루트에서 `workers/regular/Dockerfile`을 사용해 별도 서비스로 실행한다. 전용 작업자에는 웹과 동일한 `DAECHION_DATABASE_URL`, `REGULAR27_SHEET_ID` 및 `REGULAR27_DATABASE_NAME`을 설정한다. 결제선생 키, Google 계정, 대치온 관리자 세션과 디스코드 로그인 앱의 비밀값은 필요 없다.
+저장소 루트에서 `workers/regular/discord/Dockerfile`을 사용해 별도 서비스로 실행한다. 기본 실행 명령은 조회 후 종료하는 `inspect`다. 공개 도메인과 자동 재시작은 끈다. DB를 함께 검증할 때부터 웹과 동일한 `DAECHION_DATABASE_URL`, `REGULAR27_SHEET_ID` 및 `REGULAR27_DATABASE_NAME`을 설정한다. 결제선생 키, Google 계정, 대치온 관리자 세션과 디스코드 로그인 앱의 비밀값은 필요 없다.
 
 `REGULAR27_DISCORD_CONFIG`에는 아래 예시의 가상 번호를 실제 서버·봇·채널·역할·보호 계정 ID로 바꾼 JSON을 넣는다. 모든 번호는 문자열로 유지한다. `protectedUserIds`에 학생 연결에서 제외할 직원·운영 계정을 빠짐없이 지정한다. `classes`의 키는 홈페이지 수업 설정의 반 ID다. 반마다 서로 다른 공지용 역할을 지정한다. 현강 반의 표시 문구가 바뀌거나 연결이 없으면 해당 건을 보류한다. 반 전용 분류가 있으면 `categoryId`를 지정한다.
 
@@ -79,6 +79,8 @@
 ```
 
 ### 개인관리방 공간과 사전 점검
+
+판매할 반을 저장하기 전에는 `REGULAR27_DISCORD_CONFIG`와 `REGULAR27_DISCORD_BOT_TOKEN`만 설정하고 `node scripts/regular-discord.cjs inspect`를 실행할 수 있다. 봇 신원, 반 역할, 입장방과 개인관리방 공간을 조회한 뒤 종료한다. 일반 회원이 입장방을 읽을 수 있고 글을 쓰거나 초대를 만들 수 없는지, 봇이 입장방 조회와 초대 생성 및 채널 관리를 할 수 있는지 확인한다. 결과의 `scope`가 `discord-only`이면 홈페이지 수업 설정과 명단은 검사하지 않은 상태다. 판매 반을 확정한 뒤에는 아래의 `check`와 `preflight`도 실행한다.
 
 [디스코드 공식 한도](https://support.discord.com/hc/en-us/articles/33694251638295-Discord-Account-Caps-Server-Caps-and-More)는 카테고리당 채널 50개, 서버 전체 500개다. 서버 전체에는 카테고리 자체와 음성·공지 채널도 포함된다. 예를 들어 개인관리방 315개를 계획한다면 빈 카테고리 7개 이상과 서버 전체 여유 공간을 확인한다.
 

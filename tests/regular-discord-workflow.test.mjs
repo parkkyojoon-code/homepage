@@ -52,6 +52,29 @@ function fakeBot() {
   }
 }
 
+it('디스코드 단독 검사는 DB와 명단 없이 서버만 조회하고 식별자를 출력하지 않는다',async()=>{
+  const cfg={...config,fallbackCategoryIds:[id(31)]}
+  const env={REGULAR27_DISCORD_CONFIG:JSON.stringify(cfg),REGULAR27_DISCORD_BOT_TOKEN:'fixture'}
+  let reads=0
+  const deps={
+    withClient:()=>assert.fail('점검 중 DB 접근'),
+    makeProvider:()=>({
+      async inspectServer(ids){
+        reads++
+        assert.deepEqual(ids,[id(4),id(31),id(10)])
+        return {serverRemaining:95,categories:ids.map(categoryId=>({categoryId,remaining:50}))}
+      },
+    }),
+  }
+  assert.deepEqual(await cli.run(['inspect'],env,deps),{
+    scope:'discord-only',checkedRoles:2,serverRemaining:95,remaining:95,hasSpace:true,
+  })
+  for (const args of [['inspect','db'],['check'],['preflight'],['worker'],['one']])
+    await assert.rejects(cli.run(args,env,deps),/INVALID_COMMAND/)
+  await assert.rejects(cli.run(['inspect'],{...env,REGULAR27_DISCORD_BOT_TOKEN:''},deps),/INVALID_BOT_CONFIG/)
+  assert.equal(reads,1)
+})
+
 describe('정규반 디스코드 입장과 개인관리방',()=>{
   const db=new PGlite()
   const admin={enabled:true,origin,discordSheet:sheet,authed:async()=>true,run:fn=>fn(db)}

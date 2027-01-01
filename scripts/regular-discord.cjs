@@ -8,6 +8,7 @@ const { requireRoster }=require('../.regular-build/lib/regular/discord-store.js'
 
 function argumentsFor(args,env) {
   const [command,dbName,studentKey,registrationId,discordId]=args
+  if (command==='inspect' && args.length===1) return {command}
   if (!['check','preflight','one','worker'].includes(command) || args.length!==(command==='one'?5:2) ||
       !dbName || dbName!==env.REGULAR27_DATABASE_NAME || !env.REGULAR27_SHEET_ID)
     throw Error('INVALID_COMMAND')
@@ -18,6 +19,17 @@ function argumentsFor(args,env) {
   if (command==='one' && (!/^R27-\d{3,10}$/.test(studentKey) || !z.uuidv4().safeParse(registrationId).success ||
       !/^[1-9]\d{16,19}$/.test(discordId))) throw Error('INVALID_COMMAND')
   return {command,dbName,scope:command==='one'?{registrationId,studentKey,discordId}:{from}}
+}
+
+// Count shared capacity once, even if several classes use the same pool.
+async function inspectPools(config,make,classIds) {
+  const pools=classIds.map(id=>roomCategories(config,config.classes[id]))
+  const ids=[...new Set(pools.flat())]
+  const {serverRemaining,categories}=await make(botSettings(config)).inspectServer(ids)
+  const free=new Map(categories.map(c=>[c.categoryId,c.remaining]))
+  const remaining=pool=>Math.min(serverRemaining,pool.reduce((n,id)=>n+free.get(id),0))
+  const classes=classIds.map((classId,i)=>({classId,remaining:remaining(pools[i])}))
+  return {serverRemaining,remaining:remaining(ids),classes,hasSpace:classes.every(c=>c.remaining>0)}
 }
 
 // No bot gateway, chat listener, Sheets writer, payment credentials or OAuth
@@ -34,6 +46,12 @@ async function run(args,env,deps={}) {
     return fn(db)
   })
   const make=deps.makeProvider ?? (cfg=>discordBot(cfg,token))
+  if (command==='inspect') {
+    // No roster, database connection, invite, or student mutation. This does
+    // not establish that the live offer's sections match these roles.
+    const {classes,...report}=await inspectPools(config,make,Object.keys(config.classes))
+    return {scope:'discord-only',checkedRoles:classes.length,...report}
+  }
   if (command==='check' || command==='preflight') {
     const report=await checked(async db=>{
       await db.query('SELECT registration_id,discord_id,room_id FROM regular27.discord_links LIMIT 0')
@@ -48,15 +66,7 @@ async function run(args,env,deps={}) {
     })
     if (command==='check') return report
     if (!report.configured) throw Error('MAPPING_REQUIRED')
-    // No student IDs, invites, channel names or tokens in diagnostics. Count
-    // shared space only once, even when several classes use the same pool.
-    const pools=report.classes.map(c=>roomCategories(config,config.classes[c.classId]))
-    const ids=[...new Set(pools.flat())]
-    const {serverRemaining,categories}=await make(botSettings(config)).inspectServer(ids)
-    const free=new Map(categories.map(c=>[c.categoryId,c.remaining]))
-    const remaining=pool=>Math.min(serverRemaining,pool.reduce((n,id)=>n+free.get(id),0))
-    const classes=report.classes.map(({classId},i)=>({classId,remaining:remaining(pools[i])}))
-    return {serverRemaining,remaining:remaining(ids),classes,hasSpace:classes.every(c=>c.remaining>0)}
+    return inspectPools(config,make,report.classes.map(c=>c.classId))
   }
   const once=()=>checked(db=>deps.signal?.aborted ? 'empty' : runNextDiscord(db,config,make,scope))
   if (command==='one') return {discord:await once()}
