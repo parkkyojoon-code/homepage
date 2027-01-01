@@ -1,0 +1,55 @@
+import assert from 'node:assert/strict'
+import { it } from 'node:test'
+import { settings } from '../workers/regular/link-check/config.cjs'
+import { allowed } from '../workers/regular/link-check/server.cjs'
+import { operate } from '../workers/regular/link-check/operator.cjs'
+
+const env={RAILWAY_SERVICE_NAME:'regular27-link-check',RAILWAY_PUBLIC_DOMAIN:'example-check.up.railway.app'}
+it('검수 웹은 고정된 소켓과 공개 경로만 사용한다',()=>{
+  assert.throws(()=>settings({...env,RAILWAY_SERVICE_NAME:'homepage'}))
+  assert.throws(()=>settings({...env,RAILWAY_PUBLIC_DOMAIN:'pkjmath.com'}))
+  const configuration=settings({...env,DAECHION_DATABASE_URL:'invalid',REGULAR27_DISCORD_LOGIN_ONLY:'false'})
+  assert.equal(configuration.REGULAR27_DISCORD_LOGIN_ONLY,'true')
+  assert.match(configuration.DAECHION_DATABASE_URL,/regular27_link_check\?host=%2Ftmp$/)
+  for (const path of ['/','/admin','/api/regular/apply','/api/admin/regular','/api/regular/discord/send',
+    '/regular/discord/../../admin','/_next/static/../admin.js','/_next/static/%2e%2e/bad.css']) {
+    for (const method of ['GET','POST','PATCH']) assert.equal(allowed(method,path),false)
+  }
+  assert.equal(allowed('GET','/regular/discord?auth=failed'),true)
+  assert.equal(allowed('GET','/_next/static/chunks/01234.js'),true)
+  assert.equal(allowed('GET','/api/regular/discord/callback?code=test'),true)
+  assert.equal(allowed('POST','/api/regular/discord'),true)
+  assert.equal(allowed('POST','/api/regular/discord/reissue'),true)
+  assert.equal(allowed('POST','/regular/discord'),false)
+})
+
+it('승인된 한 사람에게만 안내 1회와 요청된 재발급 1회를 허용한다',async()=>{
+  const calls=[]
+  const status={bound:false,welcome:null,pending:0,dispatched:0}
+  const db={async query(sql){
+    if (sql.includes('pg_try_advisory_lock')) return {rows:[{locked:true}]}
+    if (sql.includes('pg_advisory_unlock')) return {rows:[]}
+    if (sql.includes('discord_eligible')) return {rows:[{registration_id:'fixture',student_key:'R27-990027'}]}
+    return {rows:[status]}
+  }}
+  const step=command=>operate(db,command,env,async args=>{calls.push(args)})
+  await step('status')
+  await assert.rejects(step('worker'),/REFUSED/)
+  await assert.rejects(step('send-reissue'),/REFUSED/)
+  assert.equal(calls.length,0)
+  await step('send-welcome')
+  assert.deepEqual(calls,[['reissue','preflight','regular27_link_check'],['welcome','one','regular27_link_check','R27-990027','fixture']])
+  for (const welcome of ['sending','review','accepted']) {
+    status.welcome=welcome
+    await assert.rejects(step('send-welcome'),/REFUSED/)
+    await assert.rejects(step('send-reissue'),/REFUSED/)
+  }
+  status.pending=1
+  await step('send-reissue')
+  assert.deepEqual(calls[2],['reissue','once','regular27_link_check'])
+  status.dispatched=1
+  await assert.rejects(step('send-reissue'),/REFUSED/)
+  status.bound=true
+  await assert.rejects(step('send-welcome'),/BOUND/)
+  assert.equal(calls.length,3)
+})

@@ -83,9 +83,9 @@ function Invitation({ view }: { view: DiscordView }) {
   </>
 }
 
-type DiscordConnectProps = { recoveryEnabled?: boolean; reissueEnabled?: boolean }
+type DiscordConnectProps = { recoveryEnabled?: boolean; reissueEnabled?: boolean; loginOnly?: boolean }
 
-export default function DiscordConnect({ recoveryEnabled = false, reissueEnabled = false }: DiscordConnectProps) {
+export default function DiscordConnect({ recoveryEnabled = false, reissueEnabled = false, loginOnly = false }: DiscordConnectProps) {
   const canRecover = recoveryEnabled || reissueEnabled
   const [recovery, setRecovery] = useState<RecoveryReason | null>(null)
   const [view, setView] = useState<DiscordView | null>(null)
@@ -230,8 +230,8 @@ export default function DiscordConnect({ recoveryEnabled = false, reissueEnabled
   return <main data-regular-discord className={s.page + ' ' + d.page}>
     <div className={d.wrap}>
       <p className={d.brand}>박교준 수리논술 · 2027학년도 정규반</p>
-      <h1>디스코드 개인관리방</h1>
-      {current >= 0 && <ol className={d.steps} aria-label="연결 순서">
+      <h1>{loginOnly ? '디스코드 로그인 검수' : '디스코드 개인관리방'}</h1>
+      {!loginOnly && current >= 0 && <ol className={d.steps} aria-label="연결 순서">
         {steps.map((name, i) => <li key={name} aria-current={i === current ? 'step' : undefined} data-done={i < current}>
           <span>{i < current ? <Check size={14} aria-label="완료" /> : i + 1}</span>{name}
         </li>)}
@@ -247,14 +247,19 @@ export default function DiscordConnect({ recoveryEnabled = false, reissueEnabled
             : <p>{reopen} 문제가 계속되면 학원 실장님께 문의해 주세요.</p>)}
         {view && <>
           {status === 'login' && <>
-            <h2>학생 본인 계정으로 로그인</h2>
+            <h2>{loginOnly ? '로그인 후 이 화면으로 돌아오세요' : '학생 본인 계정으로 로그인'}</h2>
             <p>디스코드 계정이 없다면 <a href="https://discord.com/register" target="_blank" rel="noopener noreferrer" className={d.signup}>회원가입</a>과 이메일 인증을 마친 뒤 이 화면으로 돌아오세요.</p>
-            <p>디스코드 사용자 이름과 계정 ID를 확인합니다. 본인 계정과 수강 반을 확인한 뒤 연결하면 해당 계정에 반 역할을 부여하고 개인관리방을 엽니다.</p>
+            {loginOnly ? <p>디스코드 사용자 이름과 계정 ID만 확인합니다. 학생으로 등록하거나 역할과 개인관리방을 만들지 않습니다.</p>
+              : <p>디스코드 사용자 이름과 계정 ID를 확인합니다. 본인 계정과 수강 반을 확인한 뒤 연결하면 해당 계정에 반 역할을 부여하고 개인관리방을 엽니다.</p>}
             <button className={s.primary} disabled={disabled} onClick={() => run({ action: 'login' })}>
               디스코드로 로그인 <ArrowUpRight size={18} aria-hidden />
             </button>
           </>}
-          {status === 'confirm' && <>
+          {status === 'confirm' && loginOnly && <>
+            <h2>디스코드 로그인과 복귀를 확인했습니다</h2>
+            <p>이 계정은 학생으로 연결되지 않았습니다. 검수를 마치려면 창을 닫아 주세요.</p>
+          </>}
+          {status === 'confirm' && !loginOnly && <>
             <h2>본인 계정과 수강 반이 맞나요?</h2>
             <p>연결 후 계정을 직접 바꿀 수 없습니다. 반이 다르면 연결을 멈추고 학원 실장님께 문의해 주세요.</p>
           </>}
@@ -282,14 +287,14 @@ export default function DiscordConnect({ recoveryEnabled = false, reissueEnabled
           <dl className={s.details + ' ' + d.details}>
             {account && <div><dt>디스코드 계정</dt><dd><bdi dir="ltr">@{account.username}</bdi></dd></div>}
             <div><dt>수강 반</dt><dd>{view.classLabel}</dd></div>
-            {view.lms && <div><dt>대치온</dt><dd>{lms[view.lms]}</dd></div>}
+            {!loginOnly && view.lms && <div><dt>대치온</dt><dd>{lms[view.lms]}</dd></div>}
           </dl>
-          {status === 'confirm' && <>
+          {status === 'confirm' && !loginOnly && <>
             {account && confirmation && <button className={s.primary} disabled={disabled}
               onClick={() => run({ action: 'confirm', userId: account.id, confirmation })}>이 계정과 반으로 연결</button>}
             <button className={s.secondary} disabled={disabled} onClick={() => run({ action: 'login' })}>다른 계정으로 로그인</button>
           </>}
-          {(current === 1 || current === 2) && <button className={status === 'invite' ? s.secondary : s.primary}
+          {!loginOnly && (current === 1 || current === 2) && <button className={status === 'invite' ? s.secondary : s.primary}
             disabled={disabled} onClick={() => run({ action: 'check' })}>
             <RefreshCw size={17} aria-hidden /> {current === 1 ? '입장 확인' : '개인관리방 확인'}
           </button>}
@@ -297,8 +302,8 @@ export default function DiscordConnect({ recoveryEnabled = false, reissueEnabled
             <a className={s.primary} href={view.roomUrl} target="_blank" rel="noopener noreferrer">
               개인관리방 열기 <ArrowUpRight size={18} aria-hidden />
             </a>}
-          {view.lms && view.lms !== 'done' && <p className={s.note}>대치온 등록 전에도 디스코드는 연결할 수 있습니다.</p>}
-          <StudentGuide card={error ? undefined : view.card} cardUrl={view.cardUrl} notionUrl={view.notionUrl} />
+          {!loginOnly && view.lms && view.lms !== 'done' && <p className={s.note}>대치온 등록 전에도 디스코드는 연결할 수 있습니다.</p>}
+          {!loginOnly && <StudentGuide card={error ? undefined : view.card} cardUrl={view.cardUrl} notionUrl={view.notionUrl} />}
           <div className={d.refresh}>
             <span>{error ? '최근 상태를 확인하지 못했습니다.' : '마지막 확인 ' + updated}</span>
             <button type="button" disabled={disabled} onClick={() => run({ action: 'status' })}>

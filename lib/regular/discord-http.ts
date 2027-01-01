@@ -16,6 +16,7 @@ interface DiscordWebPorts extends FollowupOptions {
   enabled:boolean
   recovery?:boolean
   reissue?:boolean
+  loginOnly?:boolean
   origin:string
   sheetId:string
   clientId:string
@@ -29,6 +30,7 @@ export function discordWebPorts(env=process.env):DiscordWebPorts {
     enabled:env.REGULAR27_DISCORD_ENABLED==='true',
     recovery:env.REGULAR27_DISCORD_RECOVERY_ENABLED==='true',
     reissue:env.REGULAR27_DISCORD_REISSUE_ENABLED==='true',
+    loginOnly:env.REGULAR27_DISCORD_LOGIN_ONLY==='true',
     followup:env.REGULAR27_FOLLOWUP_ENABLED==='true',
     notionUrl:env.REGULAR27_WELCOME_GUIDE_REVIEWED==='true'?env.REGULAR27_WELCOME_NOTION_URL:undefined,
     cardUrl:env.REGULAR27_CARD_URL,
@@ -118,6 +120,10 @@ export async function discordStudent(request:Request,ports:DiscordWebPorts) {
     const parsed=input.safeParse(body.data)
     if (!parsed.success) return error('연결 요청 내용을 확인해 주세요.',400)
     const data=parsed.data
+    // In the isolated staff login rehearsal, never bind the account or enqueue
+    // a membership check, even with a valid callback and confirmation token.
+    if (ports.loginOnly && (data.action==='confirm' || data.action==='check'))
+      return error('로그인 검수 중에는 학생 계정 연결과 입장 확인을 진행할 수 없습니다.',403)
     if (data.action==='readiness') {
       const reissue=request.headers.get('X-Regular-Reissue')==='1'
       if (reissue && !(ports.recovery && ports.reissue)) return disabled()

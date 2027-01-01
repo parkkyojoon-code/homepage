@@ -151,6 +151,21 @@ describe('학생 본인 문자와 디스코드 로그인',()=>{
     assert.equal(calls.length,0)
   })
 
+  it('운영진 로그인 검수는 복귀에 성공해도 학생 확정과 입장 확인을 거부한다',async()=>{
+    assert.equal(ports.loginOnly,false)
+    ports.loginOnly=discordWebPorts({...env,REGULAR27_DISCORD_LOGIN_ONLY:'true'}).loginOnly
+    const {cookie:session}=await open()
+    await callback(await start(session))
+    const shown=await status(session)
+    assert.equal(shown.status,'confirm')
+    assert.deepEqual(shown.account,user)
+    await post({action:'confirm',userId:user.id,confirmation:shown.confirmation},session,403)
+    await post({action:'check'},session,403)
+    assert.equal((await link()).discord_id,null)
+    assert.equal((await link()).state,'issued')
+    assert.equal(calls.length,3)
+  })
+
   it('계정과 반을 명시적으로 확인해야만 연결하고, 처리 중 재조회와 입장 확인을 구분한다',async()=>{
     const {cookie:session,view}=await open()
     assert.deepEqual(view,{classLabel:registration.classLabel,lms:'pending',status:'login'})

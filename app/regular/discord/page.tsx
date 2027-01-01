@@ -19,6 +19,6 @@ export default function DiscordPage() {
       body:has([data-regular-discord]) > :is(header, footer) { display: none; }
       body > div:has(> [data-regular-discord]) { padding-top: 0 !important; }
     `}</style>
-    <DiscordConnect recoveryEnabled={recoveryEnabled} reissueEnabled={recoveryEnabled && ports.reissue} />
+    <DiscordConnect loginOnly={ports.loginOnly} recoveryEnabled={recoveryEnabled} reissueEnabled={recoveryEnabled && ports.reissue} />
   </>
 }

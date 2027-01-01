@@ -48,6 +48,31 @@ on:
 permissions:
   contents: read
 jobs:
+  discord-login-qa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f workers/regular/link-check/Dockerfile -t regular-link-check:ci .
+      - name: Exercise the login-only image without external connections or real credentials
+        run: |
+          docker run -d --network none --name link-check \
+            -e RAILWAY_SERVICE_NAME=regular27-link-check -e RAILWAY_PUBLIC_DOMAIN=fixture.up.railway.app \
+            -e REGULAR27_QA_NAME=fixture -e REGULAR27_QA_PHONE=01000000099 regular-link-check:ci
+          trap 'docker logs link-check; docker rm -f link-check' EXIT
+          for attempt in {1..40}; do
+            if docker logs link-check 2>&1 | grep -q LINK_CHECK_WEB_READY; then break; fi
+            sleep 1
+          done
+          docker exec link-check node workers/regular/link-check/operator.cjs prepare
+          docker exec link-check node workers/regular/link-check/operator.cjs status | grep -F '"bound":false'
+          docker exec link-check node -e "
+            const get=path=>new Promise((ok,fail)=>require('node:http').get({
+              host:'127.0.0.1',port:8080,path,headers:{host:'fixture.up.railway.app'}
+            },r=>{let text='';r.on('data',c=>text+=c);r.on('end',()=>ok([r.statusCode,text]))}).on('error',fail))
+            Promise.all([get('/regular/discord'),get('/admin')]).then(([[code,page],[denied]])=>{
+              if(code!==200||!page.includes('디스코드 로그인 검수')||denied!==404) process.exit(1)
+            })"
   cards-qa:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
