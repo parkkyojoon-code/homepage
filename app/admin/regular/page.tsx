@@ -75,6 +75,7 @@ interface Registration {
   source: 'web' | 'onsite'
   paid: boolean
   rosterState: 'pending' | 'synced' | 'review'
+  rosterDelayed?: boolean
   lms?: LmsProgress
   discord?: DiscordProgress
   recovery?: { paused: boolean; status: keyof typeof reissueStatus | null; at: string | null }
@@ -84,7 +85,7 @@ interface Registration {
 
 const registrationFilters: Record<string, (row: Registration) => boolean> = {
   '전체': () => true,
-  '확인 필요': row => row.rosterState === 'review' || row.lms?.status === 'review' ||
+  '확인 필요': row => row.rosterState === 'review' || !!row.rosterDelayed || row.lms?.status === 'review' ||
     ['review', 'expired', 'invite_expired'].includes(row.discord?.status ?? '') ||
     row.recovery?.status === 'review' ||
     row.card?.status === 'review' || row.card?.shipping === 'incomplete' || !!row.card?.issue || row.welcome?.status === 'review',
@@ -110,6 +111,7 @@ interface FirstBill {
   payerLast4: string
   billId: string | null
   status: keyof typeof billStatus
+  delayed?: boolean
   issue: string | null
   paidOn: string | null
 }
@@ -253,9 +255,10 @@ export default function RegularAdminPage() {
   const [board, setBoard] = useState<Board | null>(null)
   const [billingOpen, setBillingOpen] = useState<boolean>()
   const bills = board?.billing ?? []
-  const reviews = bills.filter(bill => bill.status === 'review')
+  const reviews = bills.filter(bill => bill.status === 'review' || bill.delayed)
   const paidCount = bills.filter(bill => bill.status === 'paid').length
   const billingVisible = billingOpen ?? reviews.length > 0
+  const delayedRosters = board?.registrations.filter(row => row.rosterDelayed).length ?? 0
   const lmsReviews = board?.registrations.filter(row => row.lms?.status === 'review').length ?? 0
   const discordReviews = board?.registrations.filter(row => row.discord?.status === 'review').length ?? 0
   const [filter, setFilter] = useState('전체')
@@ -343,7 +346,6 @@ export default function RegularAdminPage() {
         if (!previous.course || next.classes.some(c => c.classId === previous.course && c.label === previous.courseLabel)) return previous
         return { ...previous, course: '' }
       })
-      setBillingOpen(open => open ?? next.billing?.some(bill => bill.status === 'review'))
       setBoard(next)
       setUpdatedAt(boardTime.format(new Date()))
       setLoadError('')
@@ -480,8 +482,8 @@ export default function RegularAdminPage() {
             {!bills.length ? <p>홈페이지로 접수된 신청이 없습니다.</p> : <>
               <p>발송 결과가 불분명하면 추가 청구 전에 결제선생에서 청구번호를 대조해 주세요.</p>
               <ul aria-label="첫 청구 내역" tabIndex={0}>
-                {[...reviews, ...bills.filter(bill => bill.status !== 'review')].map(bill => (
-                  <li key={bill.studentKey} data-bill={bill.status}>
+                {[...reviews, ...bills.filter(bill => bill.status !== 'review' && !bill.delayed)].map(bill => (
+                  <li key={bill.studentKey} data-bill={bill.delayed ? 'review' : bill.status}>
                     <div><strong>{bill.studentName}</strong><p>{bill.studentKey}</p></div>
                     <div>{bill.classLabel}
                       {/^\d{4}$/.test(bill.payerLast4) && <p>청구 수신 010-****-{bill.payerLast4}</p>}
@@ -491,7 +493,7 @@ export default function RegularAdminPage() {
                       </details>}
                     </div>
                     <div className="status">
-                      <strong>{billStatus[bill.status]}</strong>
+                      <strong>{bill.delayed ? (bill.status === 'queued' ? '청구 발송 지연' : '결제 조회 지연') : billStatus[bill.status]}</strong>
                       <p>{bill.total.toLocaleString('ko-KR')}원</p>
                       {bill.paidOn && <p>결제일 {bill.paidOn}</p>}
                     </div>
@@ -588,6 +590,7 @@ export default function RegularAdminPage() {
         </section>
         <section aria-labelledby="recent-title">
           <h2 id="recent-title">최근 등록 내역</h2>
+          {delayedRosters > 0 && <p data-sheet="review">명단 반영 지연 {delayedRosters}건 · 확인 필요 목록에서 해당 월을 확인해 주세요.</p>}
           {lmsReviews > 0 && <p data-lms="review">대치온 확인 필요 {lmsReviews}건</p>}
           {board.discordUnavailable && <p role="alert">디스코드 연결 상태를 조회하지 못했습니다. 설정과 명단 연결을 확인해 주세요.</p>}
           {board.recoveryUnavailable && <p role="alert">디스코드 이어하기와 재발급 상태를 조회하지 못했습니다.</p>}
@@ -625,7 +628,9 @@ export default function RegularAdminPage() {
                   </div>
                   <div>
                     <p>{item.paid ? '수납 확인' : '수납 미확인'}</p>
-                    <p data-sheet={item.rosterState}>시트 {sheetStatus[item.rosterState]}</p>
+                    <p data-sheet={item.rosterDelayed ? 'review' : item.rosterState}>
+                      {item.rosterDelayed ? `${monthLabel(item.month)} 명단 반영 지연 · 월별 탭과 자동 반영 작업을 확인해 주세요.` : `시트 ${sheetStatus[item.rosterState]}`}
+                    </p>
                     {item.lms && <p data-lms={item.lms.status}>{lmsSummary(item.lms)}</p>}
                     {item.discord && <p data-discord={item.discord.status}>디스코드 {discordStatus[item.discord.status]}</p>}
                     {item.recovery?.paused && <p data-discord="expired">디스코드 연결 중지됨</p>}

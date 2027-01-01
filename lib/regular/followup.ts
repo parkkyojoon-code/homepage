@@ -14,7 +14,10 @@ const reasons:Record<string,string>={
 const date=(value:unknown)=>value?new Date(value as string).toISOString():null
 
 export async function withFollowupBoard(db:LedgerClient,registrations:Row[]) {
+  // The view can flag a stale check only after the reader has written one.
+  // Until then use the actual confirmation time, not the payment or application date.
   const {rows}=await db.query(`SELECT c.*,d.generation,w.finished_at,w.reserved_at,
+    (c.checked_at IS NULL AND r.confirmed_at<=now()-interval '15 minutes') AS first_check_overdue,
     right(${noticePhoneSql},4) AS notice_suffix,
     CASE WHEN w.state='sending' AND w.reserved_at<=now()-interval '2 minutes' THEN 'review'
          WHEN w.state IS NOT NULL THEN w.state
@@ -31,7 +34,8 @@ export async function withFollowupBoard(db:LedgerClient,registrations:Row[]) {
     const discord=r.discord as Row|undefined
     return {...r,...(discord&&info.delivery==='sending'?{discord:{...discord,canIssue:false}}:{}),
       card:{status:info.status,shipping:info.shipping,checkedAt:date(info.checked_at),
-        issue:info.delayed?'응답 조회가 지연되고 있습니다. 재작성을 요청하기 전에 원본을 확인해 주세요.':
+        issue:info.first_check_overdue?'수강 확정 후 15분이 지났지만 학생카드를 한 번도 조회하지 못했습니다. 학생카드 자동 조회와 설문 원본을 확인해 주세요.':
+          info.delayed?'응답 조회가 지연되고 있습니다. 재작성을 요청하기 전에 원본을 확인해 주세요.':
           reasons[String(info.reason)]??null},
       welcome:{status:info.delivery,recipientLast4:info.notice_suffix,at:date(info.finished_at??info.reserved_at),
         issue:info.delivery==='review'?'솔라피 접수 내역과 지정한 번호의 수신 여부를 확인해 주세요. 자동 재발송하지 않습니다.':

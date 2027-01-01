@@ -41,6 +41,7 @@ function activeOffer(raw:unknown) {
 }
 const summary = `SELECT r.id, r.student_key AS "studentKey", s.name AS "studentName", r.month,
   r.class_label AS "classLabel", r.source, (r.paid_amount IS NOT NULL) AS paid, j.state AS "rosterState",
+  (j.state='pending' AND (j.next_try<=now()-interval '15 minutes' OR j.attempts>=5)) AS "rosterDelayed",
   CASE WHEN l.registration_id IS NOT NULL THEN (SELECT jsonb_build_object(
     'status',l.state,'issue',l.issue,'studentId',l.student_id::text,
     'completed',count(*) FILTER (WHERE g.state='done'),'total',count(*))

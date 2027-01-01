@@ -30,6 +30,7 @@ on:
       - 'lib/daechion/first-lesson.ts'
       - 'db/regular/**'
       - 'scripts/regular.cjs'
+      - 'scripts/regular-roster-*.cjs'
       - 'scripts/regular-billing.cjs'
       - 'scripts/regular-lms.cjs'
       - 'scripts/regular-discord.cjs'
@@ -102,6 +103,11 @@ jobs:
           test "$(docker image inspect -f '{{json .Config.Cmd}}' regular-discord:ci)" = '["node","scripts/regular-discord.cjs","inspect"]'
           if docker run --rm --network none regular-discord:ci > discord-startup.log 2>&1; then exit 1; fi
           test "$(cat discord-startup.log)" = "REGULAR_DISCORD_FAILED"
+      - name: Verify that the roster check cannot run with missing configuration
+        run: |
+          docker build -f workers/regular/roster/Dockerfile -t regular-roster:ci .
+          if docker run --rm --network none regular-roster:ci > roster-startup.log 2>&1; then exit 1; fi
+          grep -F '"reason":"INVALID_TARGET"' roster-startup.log
       - run: docker build --file workers/regular/Dockerfile --tag regular-worker:ci .
       - name: Verify isolated worker dependencies and safe startup
         run: |

@@ -65,18 +65,36 @@ const statusColumns = `r.state, b.bill_id, b.paid_at, b.phase, b.reason, b.read_
 
 export async function billingBoard(db: LedgerClient) {
   const {rows} = await db.query(`SELECT ${statusColumns}, r.id, r.student_key, s.name, r.class_label,
+      CASE WHEN r.state='waiting' AND b.bill_id IS NULL THEN r.created_at
+        WHEN r.state='reserved' AND b.phase IN ('sending','waiting','uncertain') THEN
+          LEAST(b.next_check,CASE WHEN b.check_token IS NOT NULL THEN
+            COALESCE(b.checked_at,b.reserved_at)+CASE
+              WHEN b.checked_at IS NULL THEN interval '1 minute'
+              WHEN b.read_failures>0 THEN interval '10 minutes'
+              WHEN b.checked_at-b.reserved_at<interval '1 hour' THEN interval '30 seconds'
+              WHEN b.checked_at-b.reserved_at<interval '1 day' THEN interval '5 minutes'
+              ELSE interval '1 hour' END
+          END)
+      END <= now()-interval '15 minutes' AS delayed,
       r.tuition+r.textbook_fee AS total, right(r.web_quote->>'payerPhone',4) AS suffix, r.paid_on::text AS paid_on
     FROM regular27.registrations r JOIN regular27.students s USING(student_key)
     LEFT JOIN regular27.bills b ON b.registration_id=r.id
     WHERE r.source='web' AND r.web_quote->>'productId'=$1 ORDER BY r.created_at DESC,r.id`, [operonId])
   return rows.map(row => {
     const current = status(row)
+    // Alert staff when a worker missed its deadline. Never change the receipt,
+    // issue another bill or treat an ordinary unpaid bill as a failed payment.
+    const delay = row.delayed && current!=='review' && current!=='paid'
+      ? current==='queued'
+        ? '접수 후 15분 이상 청구가 시작되지 않았습니다. 자동 발송 설정과 접수 시각을 확인해 주세요.'
+        : '결제 조회 예정 시각이 15분 이상 지났습니다. 재청구하지 말고 결제선생 내역과 조회 작업을 확인해 주세요.'
+      : null
     const issue = reviewText[row.reason as Reason] ??
       (current === 'review' ? '기존 청구 이력을 대조해 주세요.' : current === 'uncertain' ? reviewText.send_unknown : null)
     return {studentKey:row.student_key, studentName:row.name, classLabel:row.class_label, total:row.total,
       registrationId:row.id, payerLast4:/^\d{4}$/.test(String(row.suffix)) ? row.suffix : '미확인',
       billId:row.reason==='quote' ? null : row.bill_id,
-      status:current, issue, paidOn:row.paid_on}
+      status:current, issue:delay ?? issue, ...(delay?{delayed:true}:{}), paidOn:row.paid_on}
   })
 }
 

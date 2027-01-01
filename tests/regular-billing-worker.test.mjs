@@ -81,6 +81,32 @@ describe('정규 첫 청구 작업자 중복·장애 격리',()=>{
     assert.equal(sent.length,1)
   })
 
+  it('첫 청구와 수납 조회가 각각 15분 늦으면 관리자에게만 표시하고 작업 재개 후 해제한다',async()=>{
+    const order=await submit()
+    const bill=async()=>(await adminBoard(db)).billing[0]
+    await db.query("UPDATE regular27.registrations SET created_at=now()-interval '14 minutes'")
+    assert.equal((await bill()).issue,null)
+    await db.query("UPDATE regular27.registrations SET created_at=now()-interval '15 minutes'")
+    assert.equal((await bill()).status,'queued')
+    assert.equal((await bill()).delayed,true)
+    assert.match((await bill()).issue,/청구가 시작되지/)
+    assert.equal(await order.status(),'processing')
+    assert.equal((await stats()).bills,0)
+    assert.equal(await sendNextBill(db,provider(),first),'sent')
+    assert.equal((await bill()).issue,null)
+    await db.query("UPDATE regular27.bills SET check_token=gen_random_uuid(),next_check=now()+interval '1 minute',reserved_at=now()-interval '20 minutes'")
+    assert.equal((await bill()).delayed,true)
+    await db.query("UPDATE regular27.bills SET reserved_at=now()-interval '2 days',checked_at=now()-interval '61 minutes'")
+    assert.equal((await bill()).delayed,undefined)
+    await db.query("UPDATE regular27.bills SET next_check=now()-interval '15 minutes'")
+    assert.match((await bill()).issue,/조회 예정/)
+    assert.equal(await order.status(),'waiting')
+    assert.equal(await pollNextPayment(db,provider(),all),'paid')
+    assert.equal((await bill()).delayed,undefined)
+    assert.equal((await bill()).issue,null)
+    assert.equal((await stats()).bills,1)
+  })
+
   it('반복 작업은 발송만 정지한 뒤에도 기존 건을 확인하고 다음 학생을 청구하지 않는다',async()=>{
     const paid=await submit(1)
     const calls=[]

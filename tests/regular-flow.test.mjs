@@ -168,6 +168,12 @@ test('first signups use an isolated roster; no hidden duplicate after lost reply
     state:'F',amountWon:37400,paidAt:'2027-02-25T01:00:00Z',billId:febBill,
   })},Date.parse('2027-03-01T00:00:00Z'))
   assert.equal(await syncOne(db,f.api,targets),'missing-month')
+  const delayed=async()=>(await board()).registrations.find(row=>row.studentKey==='R27-011').rosterDelayed
+  assert.equal(await delayed(),false)
+  await db.query("UPDATE regular27.roster_jobs SET attempts=5,next_try=now()+interval '3 minutes' WHERE registration_id=$1",[order.id])
+  assert.equal(await delayed(),true)
+  await db.query("UPDATE regular27.roster_jobs SET attempts=0,next_try=now()-interval '15 minutes' WHERE registration_id=$1",[order.id])
+  assert.equal(await delayed(),true)
   assert.equal((await db.query('SELECT attempts FROM regular27.roster_jobs WHERE registration_id=$1',[order.id])).rows[0].attempts,0)
   assert.equal(f.writes.length,2)
   const feb=fixture()
@@ -175,6 +181,7 @@ test('first signups use an isolated roster; no hidden duplicate after lost reply
   Object.assign(feb.info[1],{title:'2027년 2월',sheetId:84})
   const winter=rosterTargets(target.spreadsheetId,'{"2027-01":83,"2027-02":84}')
   assert.equal(await syncOne(db,feb.api,winter),'synced')
+  assert.equal(await delayed(),false)
   assert.equal(feb.all.at(-1)[4],'2027년 2월')
   assert.deepEqual(feb.month[1].slice(0,3),['R27-011','이월 검수','온라인'])
   assert.equal(await syncOne(db,feb.api,winter),'empty')

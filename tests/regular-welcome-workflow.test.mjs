@@ -8,6 +8,7 @@ import { runNextWelcome } from '../.regular-build/lib/regular/welcome.js'
 import { discordStudent } from '../.regular-build/lib/regular/discord-http.js'
 import { solapiAlimtalkProvider } from '../.regular-build/lib/regular/alimtalk.js'
 import { syncCards } from '../.regular-build/lib/regular/cards.js'
+import { studentFollowup } from '../.regular-build/lib/regular/followup.js'
 import { regularAdmin } from '../.regular-build/lib/regular/admin-http.js'
 import { makeOperon } from '../.regular-build/lib/regular/operon.js'
 import { sendNextBill, pollNextPayment } from '../.regular-build/lib/regular/billing.js'
@@ -412,6 +413,34 @@ describe('오페론 최초 안내와 학생카드', () => {
     assert.equal(payload.messages[0].kakaoOptions.disableSms,true)
     assert.ok(!JSON.stringify(payload).includes(student.name))
     assert.equal(await runNextWelcome(db,provider,qa,target,check),'empty')
+  })
+
+  it('학생카드 최초 조회가 15분 이상 지연되면 관리자에게만 알리고 첫 조회가 되면 경고를 해제한다', async () => {
+    const { target, pay } = await web()
+    await pay()
+    assert.equal(await run(target), 'accepted')
+    const { session, view } = await openMessage()
+    const staff = async () => (await board()).registrations[0].card
+    const learner = () => studentFollowup(db, session, view, webPorts)
+    await db.query("UPDATE regular27.registrations SET confirmed_at=now()-interval '14 minutes'")
+    assert.deepEqual(await staff(), { status: 'waiting', shipping: 'pending', issue: null, checkedAt: null })
+    await db.query("UPDATE regular27.registrations SET confirmed_at=now()-interval '15 minutes'")
+    const delayed = await staff()
+    assert.equal(delayed.status, 'waiting')
+    assert.equal(delayed.checkedAt, null)
+    assert.match(delayed.issue, /15분/)
+    const waiting = await learner()
+    assert.deepEqual(waiting.card, { status: 'waiting', shipping: 'pending' })
+    assert.equal(waiting.cardUrl, undefined)
+    assert.equal(waiting.status, 'login')
+    assert.equal(await syncCards(db, sheet, async () => new Map([
+      [target.studentKey, { status: 'submitted', shipping: 'provided', reason: null }],
+    ])), 'checked')
+    const recovered = await staff()
+    assert.equal(recovered.issue, null)
+    assert.ok(recovered.checkedAt)
+    assert.deepEqual((await learner()).card, { status: 'submitted', shipping: 'provided' })
+    assert.equal(messages.length, 1)
   })
 
   it('카드 조회가 실패하거나 오래되면 기존 미제출 표시를 조회 대기로 바꾸고 복구 후 새 결과를 표시한다', async () => {
