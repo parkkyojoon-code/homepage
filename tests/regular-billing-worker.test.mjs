@@ -81,6 +81,27 @@ describe('정규 첫 청구 작업자 중복·장애 격리',()=>{
     assert.equal(sent.length,1)
   })
 
+  it('단건 조회 명령은 지정한 접수 번호를 유지하고 잘못된 번호를 무시하지 않는다',async()=>{
+    const {id}=await submit()
+    const calls=[]
+    const deps={withClient:fn=>fn(db),async fetcher(url,init){
+      const path=new URL(url).pathname
+      calls.push(path)
+      const body=JSON.parse(init.body)
+      return Response.json({code:'0000',bill_id:body.bill?.bill_id??body.bill_id,appr_state:'W'})
+    }}
+    const poll=['poll-one',dbName,first.studentKey]
+    assert.equal((await run(['send-one',dbName,first.studentKey,id],enabled,deps)).dispatch,'sent')
+    await forceDue()
+    await assert.rejects(run([...poll,'incorrect'],enabled,deps),/INVALID_COMMAND/)
+    assert.equal((await run([...poll,randomUUID()],enabled,deps)).payment,'empty')
+    assert.deepEqual(calls,['/if/bill/send'])
+    assert.equal((await run([...poll,id],enabled,deps)).payment,'waiting')
+    await forceDue()
+    assert.equal((await run(poll,enabled,deps)).payment,'waiting')
+    assert.deepEqual(calls,['/if/bill/send','/if/bill/read','/if/bill/read'])
+  })
+
   it('학생이 같아도 접수 번호가 다르면 청구서를 조회하거나 작업을 선점하지 않는다',async()=>{
     const {id}=await submit()
     const p=provider()

@@ -9,10 +9,13 @@ const { sendNextBill, pollNextPayment } = require('../.regular-build/lib/regular
 function settings(args, env) {
   const [command, dbName, studentKey, registrationId] = args
   const targeted = command === 'send-one' || command === 'poll-one'
+  // Keep legacy student-only reads. A supplied registration ID must never be
+  // dropped or silently downgraded to a less specific lookup.
+  const scoped = command === 'send-one' || (command === 'poll-one' && args.length === 4)
   if (!['check','send-one','poll-one','worker'].includes(command) || !dbName ||
-      args.length !== (command === 'send-one' ? 4 : targeted ? 3 : 2) ||
+      args.length !== (scoped ? 4 : targeted ? 3 : 2) ||
       (targeted && !/^R27-\d{3,10}$/.test(studentKey)) ||
-      (command === 'send-one' && !z.uuidv4().safeParse(registrationId).success))
+      (scoped && !z.uuidv4().safeParse(registrationId).success))
     throw Error('INVALID_COMMAND')
   const loop = command === 'worker'
   const enabled = env.REGULAR27_BILLING_ENABLED === 'true'
@@ -28,7 +31,7 @@ function settings(args, env) {
     throw Error('INVALID_BILLING_CALLBACK')
   if (!/^[\w-]{20,200}$/.test(env.REGULAR27_SHEET_ID || '')) throw Error('ROSTER_FILE_MISMATCH')
   return { dbName, command, send, sendScope:loop ? {from} : {studentKey,registrationId},
-    pollScope:loop ? {all:true} : {studentKey} }
+    pollScope:loop ? {all:true} : scoped ? {studentKey,registrationId} : {studentKey} }
 }
 
 async function run(args, env, deps = {}) {
