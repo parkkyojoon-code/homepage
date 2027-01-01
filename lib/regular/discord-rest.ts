@@ -126,13 +126,17 @@ export function discordBot(config:DiscordConfig,token:string,fetcher:typeof fetc
   }
 
   let assigned:{userId:string;roleId:string;ctx:Awaited<ReturnType<typeof context>>}|undefined
-  async function student(userId:string,roleId:string) {
-    assigned=undefined
+  function checkClassRole(ctx:Awaited<ReturnType<typeof guildContext>>,roleId:string) {
     if (classes.filter(id=>id===roleId).length!==1 || ids.includes(roleId)) throw new DiscordProviderError('role')
-    const ctx=await context(userId)
     const target=ctx.getRole(roleId)
     if (target.managed || target.position>=ctx.highest || (BigInt(target.permissions) & unsafeClass))
       throw new DiscordProviderError('role')
+  }
+
+  async function student(userId:string,roleId:string) {
+    assigned=undefined
+    const ctx=await context(userId)
+    checkClassRole(ctx,roleId)
     const raw=await request(guildPath+'/members/'+userId,'identity')
     if (raw===unknownMember) return {...ctx,status:'absent' as const}
     const data=checked(memberData,raw,'identity')
@@ -148,13 +152,16 @@ export function discordBot(config:DiscordConfig,token:string,fetcher:typeof fetc
     return {...ctx,status:'assigned' as const}
   }
 
-  async function checkRecipient(userId:string) {
-    const {base}=await context(userId)
+  async function checkEntry(base:bigint) {
     const entry=checked(channel,await request('/channels/'+entryChannelId,'settings'),'settings')
     const everyone=entry.permission_overwrites?.find(o=>o.id===guildId && o.type===0)
     const access=everyone ? (base & ~BigInt(everyone.deny)) | BigInt(everyone.allow) : base
     if (entry.id!==entryChannelId || entry.guild_id!==guildId || entry.type!==0 || !entry.permission_overwrites ||
         (access & readWrite)!==read || (access & invite)) throw new DiscordProviderError('settings')
+  }
+
+  async function checkRecipient(userId:string) {
+    await checkEntry((await context(userId)).base)
     const recipient=checked(user,await request('/users/'+userId,'identity'),'identity')
     if (recipient.id!==userId || recipient.bot || recipient.system ||
         await request(guildPath+'/members/'+userId,'identity')!==unknownMember) throw new DiscordProviderError('identity')
@@ -211,25 +218,64 @@ export function discordBot(config:DiscordConfig,token:string,fetcher:typeof fetc
       ...roles.map(id=>({id,type:0,allow,deny:'0'})),
       {id:userId,type:1,allow,deny:'0'},
     ]
-    function matches(c:z.infer<typeof channel>) {
+    function matches(c:z.infer<typeof channel>,parent=categoryId) {
       const actual=c.permission_overwrites
-      return c.guild_id===guildId && c.type===0 && c.parent_id===categoryId && c.topic===marker &&
+      return c.guild_id===guildId && c.type===0 && c.parent_id===parent && c.topic===marker &&
         actual?.length===acl.length && acl.every(w=>actual.some(a=>a.id===w.id && a.type===w.type &&
           a.allow===w.allow && a.deny===w.deny))
     }
     return {matches,acl}
   }
 
-  async function find(target:RoomTarget,policy:Awaited<ReturnType<typeof room>>) {
+  // Get Guild Channels excludes threads. Categories and voice channels count
+  // toward the server's 500 channels, and all children count toward each 50.
+  async function inventory(categoryIds:string[]) {
     const all=checked(z.array(channel),await request(guildPath+'/channels','room'),'room')
-    const candidates=all.filter(c=>c.topic===target.marker || c.name===target.name)
-    if (!all.some(c=>c.id===categoryId && c.guild_id===guildId && c.type===4) ||
-        candidates.length>1 || (candidates.length && !policy.matches(candidates[0])))
+    if (!categoryIds.length || new Set(categoryIds).size!==categoryIds.length ||
+        new Set(all.map(c=>c.id)).size!==all.length || all.some(c=>c.guild_id!==guildId))
       throw new DiscordProviderError('room')
+    const serverRemaining=Math.max(0,500-all.length)
+    const categories=categoryIds.map(id=>{
+      if (!all.some(c=>c.id===id && c.type===4)) throw new DiscordProviderError('room')
+      return {categoryId:id,remaining:Math.max(0,50-all.filter(c=>c.parent_id===id).length)}
+    })
+    return {all,serverRemaining,categories}
+  }
+
+  async function find(target:RoomTarget,policy:Awaited<ReturnType<typeof room>>,creating=false) {
+    const {all,serverRemaining,categories}=await inventory([categoryId])
+    const candidates=all.filter(c=>c.topic===target.marker || c.name===target.name)
+    if (candidates.length>1 || (candidates.length && !policy.matches(candidates[0])))
+      throw new DiscordProviderError('room')
+    // Another intake may have taken the last slot since planning. No POST
+    // has been made, so the next attempt can safely choose another category.
+    if (creating && !candidates.length && (!serverRemaining || !categories[0].remaining))
+      throw new DiscordProviderError('room',true,15,true)
     return candidates[0]?.id ?? null
   }
 
   return {
+    async inspectServer(categoryIds) {
+      const ctx=await guildContext()
+      for (const roleId of classes) checkClassRole(ctx,roleId)
+      await checkEntry(ctx.base)
+      const {serverRemaining,categories}=await inventory(categoryIds)
+      return {serverRemaining,categories}
+    },
+    async planRoom(target,categoryIds) {
+      await context(target.userId)
+      const {all,serverRemaining,categories}=await inventory(categoryIds)
+      const candidates=all.filter(c=>c.topic===target.marker || c.name===target.name)
+      if (candidates.length) {
+        const match=candidates[0],parent=match.parent_id
+        if (candidates.length!==1 || !parent || !categoryIds.includes(parent) ||
+            !(await room(target)).matches(match,parent)) throw new DiscordProviderError('room')
+        return parent
+      }
+      const slot=categories.find(c=>c.remaining>0)
+      if (!slot || !serverRemaining) throw new DiscordProviderError('room',true,60,true)
+      return slot.categoryId
+    },
     async member(userId,roleId) { return (await student(userId,roleId)).status },
     invite:issueInvite,
     async addRole(userId,roleId) {
@@ -241,7 +287,7 @@ export function discordBot(config:DiscordConfig,token:string,fetcher:typeof fetc
     async findRoom(target) { return find(target,await room(target)) },
     async createRoom(target) {
       const policy=await preflight(room(target,true))
-      const existing=await preflight(find(target,policy))
+      const existing=await preflight(find(target,policy,true))
       if (existing) return existing
       const created=checked(channel,await request(guildPath+'/channels','room','POST',{
         type:0,parent_id:categoryId,name:target.name,topic:target.marker,permission_overwrites:policy.acl,

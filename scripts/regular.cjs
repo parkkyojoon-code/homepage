@@ -1,22 +1,78 @@
 /* eslint-disable @typescript-eslint/no-require-imports -- CommonJS entry point for the isolated regular build. */
 /* Explicit operator commands. Never run migrations or contact Google at web startup. */
 const {readFileSync}=require('node:fs')
+const {setTimeout:pause}=require('node:timers/promises')
 const path=require('node:path')
 const {withAutomationClient}=require('../.regular-build/lib/daechion/database.js')
 const {googleSheetsApi}=require('../.regular-build/lib/daechion/google-sheets.js')
 const {parseOffer}=require('../.regular-build/lib/regular/policy.js')
-const {seedJanuary,rosterTargets,syncOne,requeueReview}=require('../.regular-build/lib/regular/worker.js')
+const {seedJanuary,rosterTargets,syncOne,requeueReview,checkRoster,missingRosterMonths}=require('../.regular-build/lib/regular/worker.js')
 
-async function run(args,env) {
+// One operation per connection. A stop finishes the current Sheets write and
+// its DB acknowledgement but never starts draining the rest of the queue.
+async function rosterLoop(checked,api,targets,deps) {
+  const {signal}=deps
+  let backoff=5000, warnAfter=0
+  while(!signal?.aborted){
+    let delay
+    try {
+      const result=await checked(async db=>{
+        if(signal?.aborted)return {status:'empty'}
+        const status=await syncOne(db,api,targets)
+        // Also detect missing months during a continuous stream of other jobs.
+        const missing=Date.now()>=warnAfter && status!=='empty' ? await missingRosterMonths(db,targets) : []
+        return {status,missing}
+      })
+      if(result.missing?.length) {
+        console.warn(JSON.stringify({roster:'missing-month',months:result.missing}))
+        warnAfter=Date.now()+300000
+      }
+      const idle=result.status==='empty'||result.status==='missing-month'
+      if(!idle)console.log(JSON.stringify({roster:result.status}))
+      // A normal append requires four Google reads. Pace the single replica.
+      delay=idle?10000:5000
+      backoff=5000
+    } catch (error) {
+      if(['DATABASE_MISMATCH','ROSTER_FILE_MISMATCH','DAECHION_DATABASE_NOT_CONFIGURED'].includes(error?.message))
+        throw error
+      console.error('REGULAR_ROSTER_STEP_FAILED')
+      delay=backoff
+      backoff=Math.min(60000,backoff*2)
+    }
+    if(signal?.aborted)break
+    try {await (deps.pause??pause)(delay,undefined,{signal})}
+    catch(error) {if(!signal?.aborted)throw error}
+  }
+  return {stopped:true}
+}
+
+async function run(args,env,deps={}) {
   const [command, dbName, ...extra]=args
-  if(!['migrate','migrate-billing','migrate-lms','migrate-discord','migrate-welcome','migrate-recovery','seed-january','set-offer','sync-one','recheck'].includes(command)||!dbName||extra.length!==(command==='recheck'?1:0))
+  const sheets=['seed-january','sync-one','check','worker'].includes(command)
+  if((!sheets&&!['migrate','migrate-billing','migrate-lms','migrate-discord','migrate-welcome','migrate-recovery','set-offer','recheck'].includes(command))||
+      !dbName?.trim()||extra.length!==(command==='recheck'?1:0))
     throw Error('INVALID_COMMAND')
-  const sheets=['seed-january','sync-one'].includes(command)
-  if(sheets && (env.REGULAR27_SHEETS_ENABLED!=='true'||!env.REGULAR27_SHEET_ID||
-      env.REGULAR27_SHEET_ID===env.GOOGLE_SHEET_ID)) throw Error('SHEETS_DISABLED')
-  return withAutomationClient(async db=>{
+  const checked=fn=>(deps.withClient??withAutomationClient)(async db=>{
     const {rows:[info]}=await db.query('SELECT current_database() AS name')
-    if(info.name!==dbName)throw Error('DATABASE_MISMATCH')
+    if(info?.name!==dbName)throw Error('DATABASE_MISMATCH')
+    return fn(db)
+  })
+  if(sheets){
+    const file=env.REGULAR27_SHEET_ID
+    if((command!=='check'&&env.REGULAR27_SHEETS_ENABLED!=='true')||!file||
+        [env.GOOGLE_SHEET_ID,env.DAECHION_SHEETS_SPREADSHEET_ID,env.DAECHION_ORDER_SHEETS_SPREADSHEET_ID].includes(file))
+      throw Error('SHEETS_DISABLED')
+    if(command==='worker'&&env.REGULAR27_SHEETS_LOOP_ENABLED!=='true')throw Error('LOOP_DISABLED')
+    const targets=rosterTargets(file,env.REGULAR27_MONTH_GIDS)
+    const api=deps.api??googleSheetsApi(env.REGULAR27_GOOGLE_CREDENTIALS)
+    if(command==='worker')return rosterLoop(checked,api,targets,deps)
+    return checked(async db=>{
+      if(command==='check')return checkRoster(db,api,targets)
+      if(command==='seed-january')return seedJanuary(db,api,targets['2027-01'])
+      return {status:await syncOne(db,api,targets)}
+    })
+  }
+  return checked(async db=>{
     if(command==='recheck')return requeueReview(db,extra[0])
     if(command.startsWith('migrate')){
       const updates={'migrate-billing':'002_billing.sql','migrate-lms':'003_lms.sql','migrate-discord':'004_discord.sql','migrate-welcome':'005_welcome.sql','migrate-recovery':'006_recovery.sql'}
@@ -39,17 +95,21 @@ async function run(args,env) {
       if(updated.rows.length!==1)throw Error('OFFER_CHANGED')
       return {saved:true}
     }
-    const targets=rosterTargets(env.REGULAR27_SHEET_ID,env.REGULAR27_MONTH_GIDS)
-    const api=googleSheetsApi(env.REGULAR27_GOOGLE_CREDENTIALS)
-    if(command==='seed-january')return seedJanuary(db,api,targets['2027-01'])
-    return {status:await syncOne(db,api,targets)}
+    throw Error('INVALID_COMMAND')
   })
 }
-if(require.main===module)run(process.argv.slice(2),process.env)
+module.exports={run}
+if(require.main===module){
+  const controller=new AbortController()
+  if(process.argv[2]==='worker')
+    for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>controller.abort())
+  run(process.argv.slice(2),process.env,{signal:controller.signal})
   .then(r=>console.log(JSON.stringify(r)))
   .catch(e=>{
-    const safe=['INVALID_COMMAND','SHEETS_DISABLED','DATABASE_MISMATCH','INVALID_OFFER','OFFER_CHANGED',
+    const safe=['INVALID_COMMAND','SHEETS_DISABLED','LOOP_DISABLED','DATABASE_MISMATCH','INVALID_OFFER','OFFER_CHANGED',
+      'SHEETS_CREDENTIALS_REQUIRED','DAECHION_DATABASE_NOT_CONFIGURED','ROSTER_LAYOUT_MISMATCH',
       'ROSTER_FILE_MISMATCH','INVALID_STUDENT_KEY','INVALID_ROSTER_TARGETS','INVALID_INITIAL_ROSTER','INITIAL_ROSTER_ALREADY_IMPORTED','REGULAR_ROSTER_READ_UNCONFIRMED']
     console.error(safe.includes(e.message)?e.message:'REGULAR_OPERATION_FAILED')
     process.exitCode=1
   })
+}

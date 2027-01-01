@@ -15,6 +15,11 @@ export interface RoomTarget {
   name:string
 }
 export interface DiscordPort {
+  inspectServer(categoryIds:string[]):Promise<{
+    serverRemaining:number
+    categories:{categoryId:string;remaining:number}[]
+  }>
+  planRoom(target:RoomTarget,categoryIds:string[]):Promise<string>
   member(userId:string,roleId:string):Promise<'absent'|'rules'|'member'|'assigned'>
   invite(userId:string):Promise<{code:string;expiresAt:string}>
   addRole(userId:string,roleId:string):Promise<void>

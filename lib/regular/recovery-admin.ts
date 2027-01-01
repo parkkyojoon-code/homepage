@@ -30,7 +30,13 @@ export async function setRecoveryPaused(db:LedgerClient,id:string,key:string,pau
       WHERE e.registration_id=$1 AND e.student_key=$2 FOR UPDATE OF r,d`,[id,key])
     if (!row) throw new DiscordFlowError('invalid')
     if (!paused) {
-      await db.query('DELETE FROM regular27.discord_pauses WHERE registration_id=$1',[id])
+      const resumed=await db.query('DELETE FROM regular27.discord_pauses WHERE registration_id=$1 RETURNING registration_id',[id])
+      if (!resumed.rows.length) return
+      // Old pauses cleared next_try, including after transient failures. Resume
+      // only unfinished work. Keep backoff, previous writes and review fences.
+      await db.query(`UPDATE regular27.discord_links SET next_try=now()
+        WHERE registration_id=$1 AND next_try IS NULL AND lease IS NULL
+          AND (state IN ('checking','creating') OR (state IN ('invite','rules') AND failures>0))`,[id])
       return
     }
     if (row.busy || (await db.query(`SELECT 1 FROM regular27.discord_reissues
@@ -41,8 +47,12 @@ export async function setRecoveryPaused(db:LedgerClient,id:string,key:string,pau
     const inserted=await db.query(`INSERT INTO regular27.discord_pauses(registration_id)
       VALUES($1) ON CONFLICT DO NOTHING RETURNING registration_id`,[id])
     if (!inserted.rows.length) return
+    // discord_eligible excludes paused rows. Keep a provider's retry deadline
+    // but discard invites and require a fresh request after their cancellation.
     await db.query(`UPDATE regular27.discord_links SET expires_at=now(),generation=generation+1,
-      invite_code=NULL,invite_until=NULL,next_try=NULL,lease=NULL,lease_until=NULL WHERE registration_id=$1`,[id])
+      invite_code=NULL,invite_until=NULL,invite_requested=CASE WHEN state='invite' THEN false ELSE invite_requested END,
+      next_try=CASE WHEN failures>0 AND next_try>now() THEN next_try END,
+      lease=NULL,lease_until=NULL WHERE registration_id=$1`,[id])
     await db.query('DELETE FROM regular27.discord_sessions WHERE registration_id=$1',[id])
     await db.query(`UPDATE regular27.discord_reissues SET token_hash=NULL,
       state=CASE WHEN state='queued' THEN 'cancelled' WHEN state='sending' THEN 'review' ELSE state END,

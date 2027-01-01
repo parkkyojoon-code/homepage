@@ -10,7 +10,7 @@ import {sendNextBill,pollNextPayment} from '../.regular-build/lib/regular/billin
 import {DiscordProviderError} from '../.regular-build/lib/regular/discord-contract.js'
 import {issueDiscord,openDiscord,readDiscord,beginDiscord,consumeDiscordState,finishDiscord,
   confirmDiscord,checkDiscord} from '../.regular-build/lib/regular/discord-store.js'
-import {runNextDiscord} from '../.regular-build/lib/regular/discord-worker.js'
+import {discordSettings,roomCategories,runNextDiscord} from '../.regular-build/lib/regular/discord-worker.js'
 import cli from '../scripts/regular-discord.cjs'
 
 const offer=makeOperon({
@@ -29,6 +29,7 @@ const sheet='fixture-roster'
 function fakeBot() {
   return {
     status:'absent',invites:0,roles:0,rooms:0,existing:null,grant:null,
+    async planRoom(_target,ids){return ids[0]},
     async member(){return this.status},
     async invite(who){
       this.invites++
@@ -269,6 +270,113 @@ describe('정규반 디스코드 입장과 개인관리방',()=>{
     bot.invite=invite
     assert.equal(await run(),'invite')
     assert.equal(bot.invites,1)
+  })
+
+  it('반별 예비 카테고리는 명시된 순서만 허용하며 역할 ID와 중복된 설정을 차단한다',()=>{
+    const cfg=discordSettings({...config,fallbackCategoryIds:[id(31),id(32)]})
+    assert.deepEqual(roomCategories(cfg,cfg.classes.online),[id(4),id(31),id(32)])
+    assert.deepEqual(roomCategories(cfg,cfg.classes.sat),[id(10)])
+    for (const bad of [[id(4)],[id(31),id(31)],[id(9)],[id(6)],[id(3)],['invalid']]) {
+      assert.throws(()=>discordSettings({...config,fallbackCategoryIds:bad}))
+    }
+  })
+
+  it('지정한 예비 카테고리에 한 번만 생성하고, 나중에 앞쪽이 비어도 기존 위치에서 확인한다',async()=>{
+    const cfg=structuredClone(config),reg=await onsite()
+    cfg.classes.sat.fallbackCategoryIds=[id(31),id(32)]
+    await connect(reg)
+    bot.status='member'
+    const visits=[]
+    let plans=0
+    bot.planRoom=async(_target,ids)=>{
+      plans++
+      assert.deepEqual(ids,[id(10),id(31),id(32)])
+      return id(31)
+    }
+    const step=()=>runNextDiscord(db,cfg,options=>{visits.push(options.categoryId);return bot},scope)
+    assert.equal(await step(),'ready')
+    assert.equal((await db.query('SELECT category_id FROM regular27.discord_links')).rows[0].category_id,id(31))
+    await connect(reg,user,true)
+    assert.equal(await step(),'ready')
+    assert.deepEqual(visits,[id(10),id(31),id(31)])
+    assert.deepEqual([plans,bot.roles,bot.rooms],[1,1,1])
+    cfg.classes.sat.fallbackCategoryIds=[id(32)]
+    await connect(reg,user,true)
+    assert.equal(await step(),'review')
+    assert.equal(bot.rooms,1)
+  })
+
+  it('빈 자리가 없으면 반 역할 부여 전에 대기하고, 쓰기 전 다른 학생이 선점하면 안전하게 재배정한다',async()=>{
+    const cfg=structuredClone(config)
+    cfg.classes.sat.fallbackCategoryIds=[id(31)]
+    const session=await connect(await onsite())
+    bot.status='member'
+    let plans=0
+    bot.planRoom=async(_target,ids)=>{
+      if (++plans===1) throw new DiscordProviderError('room',true,60,true)
+      return ids[plans-2]
+    }
+    assert.equal(await run(scope,cfg),'pending')
+    assert.equal((await readDiscord(db,session)).status,'creating')
+    assert.deepEqual([bot.roles,bot.rooms],[0,0])
+    await due()
+    const create=bot.createRoom
+    bot.createRoom=async()=>{throw new DiscordProviderError('room',true,15,true)}
+    assert.equal(await run(scope,cfg),'pending')
+    await due()
+    bot.createRoom=create
+    assert.equal(await run(scope,cfg),'ready')
+    assert.deepEqual([bot.roles,bot.rooms],[1,1])
+    assert.equal((await db.query('SELECT category_id FROM regular27.discord_links')).rows[0].category_id,id(31))
+  })
+
+  it('방 생성 응답 유실 후 선택했던 예비 카테고리만 재조회한다',async()=>{
+    const cfg=structuredClone(config)
+    cfg.classes.sat.fallbackCategoryIds=[id(31)]
+    await connect(await onsite())
+    bot.status='assigned'
+    let plans=0
+    bot.planRoom=async()=>{plans++;return id(31)}
+    bot.createRoom=async()=>{
+      bot.rooms++
+      bot.findRoom=async()=>{throw new DiscordProviderError('network',true)}
+      throw new DiscordProviderError('network')
+    }
+    assert.equal(await run(scope,cfg),'pending')
+    await due()
+    bot.findRoom=async()=>null
+    assert.equal(await run(scope,cfg),'review')
+    assert.deepEqual([plans,bot.rooms],[1,1])
+  })
+
+  it('사전 점검은 반끼리 공유하는 자리를 한 번만 세고 서버 한도와 명단을 확인한다',async()=>{
+    const name=(await db.query('SELECT current_database() AS name')).rows[0].name
+    const cfg=structuredClone(config)
+    cfg.fallbackCategoryIds=[id(31)]
+    cfg.classes.sat.fallbackCategoryIds=[id(31)]
+    const env={REGULAR27_DATABASE_NAME:name,REGULAR27_SHEET_ID:sheet,
+      REGULAR27_DISCORD_CONFIG:JSON.stringify(cfg),REGULAR27_DISCORD_BOT_TOKEN:'fixture'}
+    let reads=0,serverRemaining=20
+    const deps={withClient:fn=>fn(db),makeProvider:()=>({
+      async inspectServer(ids){
+        reads++
+        assert.deepEqual(ids,[id(4),id(31),id(10)])
+        return {serverRemaining,categories:ids.map((categoryId,i)=>({categoryId,remaining:[1,7,2][i]}))}
+      },
+    })}
+    const inspect=()=>cli.run(['preflight',name],env,deps)
+    assert.deepEqual(await inspect(),{serverRemaining:20,remaining:10,hasSpace:true,classes:[
+      {classId:'online',remaining:8},{classId:'sat',remaining:9},
+    ]})
+    serverRemaining=3
+    assert.equal((await inspect()).remaining,3)
+    serverRemaining=0
+    assert.equal((await inspect()).hasSpace,false)
+    await assert.rejects(cli.run(['preflight',name],{...env,REGULAR27_SHEET_ID:'other'},deps))
+    cfg.classes.sat.label='잘못된 반'
+    env.REGULAR27_DISCORD_CONFIG=JSON.stringify(cfg)
+    await assert.rejects(inspect(),/MAPPING_REQUIRED/)
+    assert.equal(reads,3)
   })
 
   it('안전 점검은 외부 호출을 하지 않고 단일 실행은 정확한 DB·명단·등록·관리·계정 번호를 요구한다',async()=>{

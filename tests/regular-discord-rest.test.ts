@@ -238,6 +238,71 @@ test('CSV 부분 응답은 첫 줄의 대상 계정이 맞아도 완전한 초�
   assert.equal(f.writes().length,1)
 })
 
+const extra={...category,id:id(35),name:'예비'}
+const categoryIds=[category.id,extra.id]
+const children=(n:number,parent=category.id,start=100)=>Array.from({length:n},(_,i)=>({
+  id:id(start+i),guild_id:cfg.guildId,type:i%2?0:2,name:'기존-'+i,parent_id:parent,
+}))
+
+test('조회만으로 서버 여유 공간과 카테고리별 잔여 수를 확인하고 51번째 방만 예비로 넘긴다',async()=>{
+  const f=fixture()
+  f.replies[rooms]=[category,extra,...children(49)]
+  assert.deepEqual(await f.api.inspectServer(categoryIds),{serverRemaining:449,categories:[
+    {categoryId:category.id,remaining:1},{categoryId:extra.id,remaining:50},
+  ]})
+  assert.equal(await f.api.planRoom(target,categoryIds),category.id)
+  f.replies[rooms]=[category,extra,...children(50)]
+  assert.equal(await f.api.planRoom(target,categoryIds),extra.id)
+  await assert.rejects(f.api.planRoom(target,[category.id]),{code:'room',retryable:true})
+  f.replies[rooms]=[category,extra,...children(50),...children(50,extra.id,200)]
+  await assert.rejects(f.api.planRoom(target,categoryIds),{code:'room',retryable:true})
+  assert.deepEqual(f.writes(),[])
+})
+
+test('서버 전체가 찼거나 카테고리가 잘못되면 방을 만들지 않고, 배정 후 빈 자리도 다시 확인한다',async()=>{
+  const f=fixture()
+  f.replies[student]=assigned
+  f.replies[rooms]=[category,extra,...children(498,id(38))]
+  assert.equal((await f.api.inspectServer(categoryIds)).serverRemaining,0)
+  await assert.rejects(f.api.planRoom(target,categoryIds),{code:'room',retryable:true})
+  await assert.rejects(f.api.createRoom(target),{code:'room',beforeWrite:true})
+  for (const invalid of [[category],[category,category,extra],[category,{...extra,type:0}],
+    [category,{...extra,guild_id:id(36)}]]) {
+    f.replies[rooms]=invalid
+    await assert.rejects(f.api.inspectServer(categoryIds),{code:'room'})
+    await assert.rejects(f.api.planRoom(target,categoryIds),{code:'room'})
+  }
+  f.replies[rooms]=[category,extra,...children(49)]
+  assert.equal(await f.api.planRoom(target,categoryIds),category.id)
+  f.replies[rooms]=[category,extra,...children(50)]
+  await assert.rejects(f.api.createRoom(target),{code:'room',beforeWrite:true,retryable:true})
+  assert.deepEqual(f.writes(),[])
+})
+
+test('기존 방은 빈 자리보다 우선하며 허용하지 않은 카테고리나 권한이 다른 방은 사용하지 않는다',async()=>{
+  const f=fixture()
+  f.replies[student]=assigned
+  const original={...room,parent_id:extra.id}
+  f.replies[rooms]=[category,extra,original,...children(49,extra.id)]
+  assert.equal(await f.api.planRoom(target,categoryIds),extra.id)
+  await assert.rejects(f.api.planRoom(target,[category.id]),{code:'room'})
+  f.replies[rooms]=[category,extra,original,room]
+  await assert.rejects(f.api.planRoom(target,categoryIds),{code:'room'})
+  f.replies[rooms]=[category,extra,{...original,permission_overwrites:[]}]
+  await assert.rejects(f.api.planRoom(target,categoryIds),{code:'room'})
+  assert.deepEqual(f.writes(),[])
+})
+
+test('서버 사전 점검은 잘못된 입장 채널이나 부여할 수 없는 반 역할을 쓰기 없이 감지한다',async()=>{
+  const f=fixture()
+  f.replies[entry]={...lobby,permission_overwrites:[]}
+  await assert.rejects(f.api.inspectServer([category.id]),{code:'settings'})
+  f.replies[entry]=lobby
+  f.classRole.position=6
+  await assert.rejects(f.api.inspectServer([category.id]),{code:'role'})
+  assert.deepEqual(f.writes(),[])
+})
+
 test('개인방은 최초 생성 시부터 학생 한 명과 코치·어센더 역할에만 읽고 쓰기를 허용한다',async()=>{
   const f=fixture()
   f.replies[student]=assigned

@@ -8,6 +8,16 @@ import { makeOperon } from '../.regular-build/lib/regular/operon.js'
 import { adminBoard, confirmOnsite } from '../.regular-build/lib/regular/ledger.js'
 import { sendNextBill, pollNextPayment } from '../.regular-build/lib/regular/billing.js'
 import { runNextLms } from '../.regular-build/lib/regular/lms.js'
+import { regularAdmin } from '../.regular-build/lib/regular/admin-http.js'
+import { syncCards } from '../.regular-build/lib/regular/cards.js'
+import { discordStudent } from '../.regular-build/lib/regular/discord-http.js'
+import { requestDiscordReissue, runNextReissue } from '../.regular-build/lib/regular/discord-reissue.js'
+import {
+  beginDiscord, checkDiscord, confirmDiscord, consumeDiscordState, finishDiscord, openDiscord, readDiscord,
+} from '../.regular-build/lib/regular/discord-store.js'
+import { runNextDiscord } from '../.regular-build/lib/regular/discord-worker.js'
+import { studentFollowup } from '../.regular-build/lib/regular/followup.js'
+import { runNextWelcome } from '../.regular-build/lib/regular/welcome.js'
 
 const origin = 'https://operon.example.test'
 const tenantId = 'qa-academy'
@@ -120,8 +130,8 @@ describe('오페론 최초 수강 확정과 대치온 연결', () => {
     assert.equal(response.status, code)
     return response.json()
   }
-  async function web(classId = 'online', paid = true) {
-    const sale = { student, payerPhone, version: offer.revision, classId }
+  async function web(classId = 'online', paid = true, noticePhone) {
+    const sale = { student, payerPhone, noticePhone, version: offer.revision, classId }
     const { quote } = await post({ ...sale, action: 'quote' }, 200)
     await post({ ...sale, action: 'register', snapshot: quote.snapshot, agreed: true }, 201)
     const { rows: [record] } = await db.query('SELECT id, student_key FROM regular27.registrations')
@@ -442,5 +452,116 @@ describe('오페론 최초 수강 확정과 대치온 연결', () => {
     assert.equal(row.lms.status, 'review')
     assert.equal(row.lms.completed, 1)
     assert.equal(row.lms.total, 2)
+  })
+
+  describe('같은 등록 건의 수납·대치온·알림톡·디스코드·학생카드 통합 검수', () => {
+    const sheetId = 'fixture-roster'
+    const ports = { enabled: true, origin, sheetId, followup: true, run: fn => fn(db),
+      clientId: '100000000000000001', clientSecret: 'fixture', cardUrl: 'https://forms.gle/Testing12345',
+      notionUrl: 'https://example.notion.site/guide-0123456789abcdef0123456789abcdef' }
+    const id = n => '1000000000000000' + String(n).padStart(2, '0')
+    const user = { id: id(10), username: 'fixture_student' }
+    const config = { guildId: id(1), botId: id(2), entryChannelId: id(3), categoryId: id(4),
+      coachRoleId: id(5), ascenderRoleId: id(6), protectedUserIds: [id(7)], classes: {
+        online: { roleId: id(8), label: '온라인' }, sat: { roleId: id(9), label: '검수관 · 토요일 오전' },
+      } }
+    before(async () => {
+      for (const file of ['004_discord.sql', '005_welcome.sql', '006_recovery.sql'])
+        await db.exec(readFileSync(new URL('../db/regular/' + file, import.meta.url), 'utf8'))
+      await db.query('UPDATE regular27.intake SET roster_file=$1', [sheetId])
+    })
+
+    for (const [path, classId, viaWeb, phone, retry] of [
+      ['홈페이지 온라인 결제', 'online', true, student.guardianPhone, false],
+      ['홈페이지 현강 결제와 첫 안내 실패 시 학생 요청에 따른 재발급', 'sat', true, '01000004444', true],
+      ['현장 명단 확정', 'sat', false, student.studentPhone, false],
+    ]) {
+      it(path + ' 후 학생카드를 늦게 제출해도 한 번만 등록하고 같은 학생의 상태를 갱신한다', async () => {
+        const online = classId === 'online'
+        const mode = online ? 'online' : 'offline'
+        const section = config.classes[classId]
+        const scope = viaWeb ? await web(classId, true, phone) : await onsite()
+        const { effects } = fixture
+        const messages = []
+        const provider = { async send(message) {
+          messages.push(message)
+          if (retry && message.kind !== 'reissue') throw Error('unconfirmed delivery')
+          return { accepted: true, messageId: randomUUID() }
+        } }
+        const welcome = () => runNextWelcome(db, provider, ports, batch,
+          (url, init) => discordStudent(new Request(url, init), ports))
+        const card = submitted => syncCards(db, sheetId, async students => {
+          assert.deepEqual(students, [{ ...student, studentKey: scope.studentKey, classId, classLabel: section.label, mode }])
+          return new Map([[scope.studentKey, { status: submitted ? 'submitted' : 'missing',
+            shipping: online ? (submitted ? 'provided' : 'pending') : 'pickup', reason: null }]])
+        })
+        const delivery = retry ? 'review' : 'accepted'
+        assert.equal(await welcome(), delivery)
+        assert.equal(await welcome(), 'empty')
+        assert.equal(messages[0].classLabel, section.label)
+        assert.equal(await run(), 'done')
+        assert.equal(await card(false), 'checked')
+        if (retry) {
+          await requestDiscordReissue(db, ports, { name: student.name, studentPhone: student.studentPhone })
+          assert.equal(await runNextReissue(db, provider, ports), 'accepted')
+          assert.equal(await runNextReissue(db, provider, ports), 'empty')
+        }
+        const { session } = await openDiscord(db, messages.at(-1).token)
+        const status = async () => studentFollowup(db, session, await readDiscord(db, session), ports)
+        assert.equal((await status()).cardUrl, ports.cardUrl)
+        const state = await beginDiscord(db, session)
+        await finishDiscord(db, session, await consumeDiscordState(db, session, state), user)
+        await confirmDiscord(db, session, user.id, (await status()).confirmation)
+        const writes = []
+        let membership = 'absent'
+        const bot = {
+          async member() { return membership },
+          async invite(who) {
+            writes.push(['invite', who])
+            return { code: 'fixture', expiresAt: new Date(Date.now() + 600000).toISOString() }
+          },
+          async planRoom(_target, ids) { return ids[0] },
+          async addRole(who, role) { writes.push(['role', who, role]); membership = 'assigned' },
+          async findRoom() { return null },
+          async createRoom(room) { writes.push(['room', room.userId, room.marker]); return id(11) },
+          async verifyRoom(room, roomId) { return roomId === id(11) && room.userId === user.id },
+        }
+        const discord = () => runNextDiscord(db, config, () => bot, batch)
+        assert.equal(await discord(), 'invite')
+        membership = 'member'
+        await checkDiscord(db, session)
+        assert.equal(await discord(), 'ready')
+        const ready = await status()
+        assert.equal(ready.roomUrl, 'https://discord.com/channels/' + config.guildId + '/' + id(11))
+        assert.equal(ready.lms, 'done')
+        assert.equal(ready.card.status, 'missing')
+        assert.equal(await card(true), 'checked')
+        const updated = await status()
+        assert.deepEqual(updated.card, { status: 'submitted', shipping: online ? 'provided' : 'pickup' })
+        assert.equal(updated.cardUrl, undefined)
+        assert.equal(updated.roomUrl, ready.roomUrl)
+        for (const task of [welcome, run, discord]) assert.equal(await task(), 'empty')
+        assert.deepEqual(messages.map(m => [m.kind, m.phone]), retry ? [[mode, phone], ['reissue', phone]] : [[mode, phone]])
+        assert.deepEqual(writes, [['invite', user.id], ['role', user.id, section.roleId],
+          ['room', user.id, 'regular27:' + scope.registrationId]])
+        assert.deepEqual(effects.sent.map(b => b.amountWon), viaWeb ? [online ? 439000 : 839000] : [])
+        assert.deepEqual(effects.created, [student])
+        assert.deepEqual(effects.enrolled.map(g => g.lectureId), online ? [] : [101, 102])
+        assert.deepEqual(effects.first.map(g => g.weeklyLectureId), online ? [211] : [])
+        assert.deepEqual(effects.all.map(g => g.weeklyLectureIds), online ? [] : [[211, 212], [221, 222]])
+        const response = await regularAdmin(new Request(origin), { ...ports, discordSheet: sheetId, authed: async () => true })
+        const { registrations } = await response.json()
+        assert.equal(registrations.length, 1)
+        const [row] = registrations
+        assert.equal(row.id, scope.registrationId)
+        assert.equal(row.paid, viaWeb)
+        assert.equal(row.lms.studentId, String(profile.id))
+        assert.equal(row.welcome.status, delivery)
+        assert.equal(row.welcome.recipientLast4, phone.slice(-4))
+        assert.equal(row.discord.roomId, id(11))
+        assert.equal(row.card.status, updated.card.status)
+        assert.equal(row.card.shipping, updated.card.shipping)
+      })
+    }
   })
 })

@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto'
 import {automationTransaction as transaction} from '../daechion/automation-store'
 import type {LedgerClient} from '../daechion/ledger'
 import type {SheetsApi} from '../daechion/sheets-publisher'
-import {januaryRoster,publishRoster,type RosterEntry,type RosterTarget} from './sheets'
+import {checkRosterHeaders,januaryRoster,publishRoster,type RosterEntry,type RosterTarget} from './sheets'
 
 export async function seedJanuary(db:LedgerClient,api:SheetsApi,target:RosterTarget) {
   const entries=await januaryRoster(api,target)
@@ -24,7 +24,8 @@ export async function seedJanuary(db:LedgerClient,api:SheetsApi,target:RosterTar
 type Job=RosterEntry & {attempts:number}
 type Targets=Record<string,RosterTarget>
 export function rosterTargets(spreadsheetId:string, raw:string):Targets {
-  const map:unknown=JSON.parse(raw)
+  let map:unknown
+  try {map=JSON.parse(raw)} catch {throw Error('INVALID_ROSTER_TARGETS')}
   if(!/^[\w-]{20,200}$/.test(spreadsheetId)||!map||Array.isArray(map)||typeof map!=='object')
     throw Error('INVALID_ROSTER_TARGETS')
   const result:Targets={}
@@ -39,13 +40,33 @@ export function rosterTargets(spreadsheetId:string, raw:string):Targets {
   return result
 }
 
-// A lease survives a process crash. The next worker checks both tabs and the
-// original registration marker before attempting any write.
-export async function syncOne(db:LedgerClient,api:SheetsApi,targets:Targets) {
+async function requireTargets(db:LedgerClient,targets:Targets) {
   const {rows:[cfg]}=await db.query('SELECT roster_file,master_gid,january_gid FROM regular27.intake WHERE singleton AND roster_imported_at IS NOT NULL')
   if(!cfg || !targets['2027-01'] || cfg.january_gid!==targets['2027-01'].monthGid ||
      Object.values(targets).some(t=>t.spreadsheetId!==cfg.roster_file || t.masterGid!==cfg.master_gid))
     throw Error('ROSTER_FILE_MISMATCH')
+}
+
+export async function missingRosterMonths(db:LedgerClient,targets:Targets) {
+  const {rows}=await db.query(`SELECT DISTINCT r.month FROM regular27.roster_jobs j
+    JOIN regular27.registrations r ON r.id=j.registration_id
+    WHERE j.state='pending' AND r.state='confirmed' AND NOT(r.month=ANY($1::text[]))
+    ORDER BY r.month`,[Object.keys(targets)])
+  return rows.map(r=>String(r.month))
+}
+
+export async function checkRoster(db:LedgerClient,api:SheetsApi,targets:Targets) {
+  await requireTargets(db,targets)
+  const months=Object.keys(targets).sort()
+  const missingMonths=await missingRosterMonths(db,targets)
+  for(const month of months)await checkRosterHeaders(api,targets[month],month)
+  return {roster:missingMonths.length?'missing-month':'checked',months,missingMonths}
+}
+
+// A lease survives a process crash. The next worker checks both tabs and the
+// original registration marker before attempting any write.
+export async function syncOne(db:LedgerClient,api:SheetsApi,targets:Targets) {
+  await requireTargets(db,targets)
   const lease=randomUUID()
   const {rows:[job]}=await db.query<Job & Record<string,unknown>>(`
     WITH next_job AS (
@@ -63,11 +84,7 @@ export async function syncOne(db:LedgerClient,api:SheetsApi,targets:Targets) {
       EXISTS(SELECT 1 FROM regular27.lms_jobs l WHERE l.registration_id=r.id) AS "managedLms"
     FROM claimed c JOIN regular27.registrations r ON r.id=c.registration_id
     JOIN regular27.students s ON s.student_key=r.student_key`,[lease,Object.keys(targets)])
-  if(!job) {
-    const {rows}=await db.query(`SELECT 1 FROM regular27.roster_jobs j JOIN regular27.registrations r
-      ON r.id=j.registration_id WHERE j.state='pending' AND NOT(r.month=ANY($1::text[])) LIMIT 1`,[Object.keys(targets)])
-    return rows.length?'missing-month':'empty'
-  }
+  if(!job)return (await missingRosterMonths(db,targets)).length?'missing-month':'empty'
   let state:'pending'|'review'|'synced'
   try{
     const target=targets[job.month]

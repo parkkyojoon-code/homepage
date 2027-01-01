@@ -67,9 +67,10 @@ async function request(api: SheetsApi, path: string, body?: unknown) {
   }
 }
 
-async function read(api: SheetsApi, target: RosterTarget, month: string) {
+async function read(api: SheetsApi, target: RosterTarget, month: string, headersOnly = false) {
   const root = '/spreadsheets/' + target.spreadsheetId
-  const fields = 'spreadsheetId,sheets(properties(sheetId,title,gridProperties(rowCount,columnCount))),namedRanges(namedRangeId,name,range(sheetId))'
+  const fields = 'spreadsheetId,sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))' +
+    (headersOnly ? '' : ',namedRanges(namedRangeId,name,range(sheetId))')
   const info = metadata.safeParse(await request(api, root + '?fields=' + fields))
   if (!info.success || info.data.spreadsheetId !== target.spreadsheetId) return null
   const ranges: string[] = []
@@ -80,16 +81,23 @@ async function read(api: SheetsApi, target: RosterTarget, month: string) {
     // Never fit a large sheet into a truncated read that might hide a duplicate.
     if (matches.length !== 1 || sheet.sheetId !== id || sheet.title !== title || !grid ||
         grid.columnCount < 12 || grid.rowCount < 2 || grid.rowCount > maxRows) return null
-    ranges.push("'" + title + "'!A2:L" + grid.rowCount)
+    ranges.push("'" + title + "'!A2:L" + (headersOnly ? 2 : grid.rowCount))
   }
   const query = ranges.map(range => 'ranges=' + encodeURIComponent(range)).join('&')
   const result = values.safeParse(await request(api, root + '/values:batchGet?majorDimension=ROWS&valueRenderOption=UNFORMATTED_VALUE&' + query))
   if (!result.success || result.data.spreadsheetId !== target.spreadsheetId) return null
   const tabs = result.data.valueRanges
   for (const [i, header] of [masterHeader, monthHeader].entries()) {
-    if (tabs[i].range !== ranges[i] || header.some((v, j) => tabs[i].values[0][j] !== v)) return null
+    if (tabs[i].range !== ranges[i] || (headersOnly && tabs[i].values.length !== 1) ||
+        header.some((v, j) => tabs[i].values[0][j] !== v)) return null
   }
   return { master: tabs[0].values.slice(1), monthly: tabs[1].values.slice(1), markers: info.data.namedRanges ?? [] }
+}
+
+// A readiness probe must work after the initial seven students have been imported.
+// Never use januaryRoster here or request the student data rows.
+export async function checkRosterHeaders(api: SheetsApi, target: RosterTarget, month: string) {
+  if (!await read(api,target,month,true)) throw Error('ROSTER_LAYOUT_MISMATCH')
 }
 
 const literal = (v: string | number | null) => v === null ? {} :

@@ -9,6 +9,7 @@ import {discordStudent,discordCallback,discordWebPorts} from '../.regular-build/
 import {issueDiscord,openDiscord,beginDiscord,consumeDiscordState,finishDiscord,readDiscord,
   confirmDiscord} from '../.regular-build/lib/regular/discord-store.js'
 import {runNextDiscord} from '../.regular-build/lib/regular/discord-worker.js'
+import {setRecoveryPaused} from '../.regular-build/lib/regular/recovery-admin.js'
 import {guideVersion,rosterVersion} from '../.regular-build/lib/regular/welcome-readiness.js'
 
 const origin='https://regular.example.test'
@@ -64,6 +65,7 @@ describe('등록한 디스코드 계정으로 이어하기',()=>{
     headers:{Origin:origin,'Content-Type':'application/json',Cookie:cookie,...headers},
     body:JSON.stringify(data)}),ports)
   const link=async()=>(await db.query('SELECT * FROM regular27.discord_links')).rows[0]
+  const pause=value=>setRecoveryPaused(db,reg.id,reg.studentKey,value)
   async function start() {
     const res=await request({action:'resume'})
     assert.equal(res.status,200)
@@ -185,15 +187,84 @@ describe('등록한 디스코드 계정으로 이어하기',()=>{
     assert.deepEqual(await link(),before)
   })
 
+  it('수동 중지 중에는 기한이 지나도 처리하지 않고 재허용 시 남은 재시도 간격을 지킨다',async()=>{
+    const bot={async planRoom(_target,ids){return ids[0]},member:async()=>'rules'}
+    const run=()=>runNextDiscord(db,config,()=>bot,scope)
+    await db.exec("UPDATE regular27.discord_links SET failures=1,issue='network',next_try=now()+interval '1 hour'")
+    const deadline=(await link()).next_try
+    await pause(true)
+    await pause(false)
+    assert.deepEqual((await link()).next_try,deadline)
+    assert.equal(await run(),'empty')
+    await pause(true)
+    await db.exec("UPDATE regular27.discord_links SET next_try=now()-interval '1 minute'")
+    assert.equal(await run(),'empty')
+    await pause(false)
+    assert.equal(await run(),'rules')
+    assert.equal((await link()).failures,0)
+    await assert.rejects(readDiscord(db,first),{code:'invalid'})
+  })
+
+  for (const state of ['checking','invite','rules','creating']) {
+    it('중지 때 예약이 사라진 미결 건만 재허용 후 한 번 다시 확인한다 · '+state,async()=>{
+      await db.query(`UPDATE regular27.discord_links SET state=$1,failures=2,issue='network',next_try=NULL`,[state])
+      const bot={async planRoom(_target,ids){return ids[0]},member:async()=>'assigned',
+        findRoom:async()=>id(12),verifyRoom:async()=>true}
+      const run=()=>runNextDiscord(db,config,()=>bot,scope)
+      await pause(false)
+      assert.equal(await run(),'empty')
+      await pause(true)
+      await pause(false)
+      assert.equal((await link()).failures,2)
+      assert.equal(await run(),'ready')
+      await pause(false)
+      assert.equal(await run(),'empty')
+      assert.equal((await link()).room_id,id(12))
+    })
+  }
+
+  for (const missing of ['role','room']) {
+    it('생성 중 응답이 끊긴 건은 재허용해도 기존 권한이나 방을 다시 만들지 않는다 · '+missing,async()=>{
+      await db.query(`UPDATE regular27.discord_links SET state='creating',role_started=true,room_started=$1,
+        guild_id=$2,role_id=$3,category_id=$4`,[missing==='room',config.guildId,config.classes.sat.roleId,config.categoryId])
+      const writes=[]
+      const bot={async planRoom(_target,ids){return ids[0]},member:async()=>missing==='role'?'member':'assigned',
+        invite:async()=>writes.push('invite'),addRole:async()=>writes.push('role'),
+        findRoom:async()=>null,createRoom:async()=>writes.push('room')}
+      await pause(true)
+      await pause(false)
+      assert.equal(await runNextDiscord(db,config,()=>bot,scope),'review')
+      assert.equal((await link()).issue,missing)
+      await pause(true)
+      await pause(false)
+      assert.equal(await runNextDiscord(db,config,()=>bot,scope),'empty')
+      assert.deepEqual(writes,[])
+    })
+  }
+
+  it('취소된 초대는 다시 허용해도 학생의 입장 확인 전까지 재발급하지 않는다',async()=>{
+    await db.exec("UPDATE regular27.discord_links SET state='invite',invite_requested=true")
+    await pause(true)
+    await pause(false)
+    const row=await link()
+    assert.equal(row.invite_requested,false)
+    assert.equal(row.next_try,null)
+    const flow=await start()
+    await callback(flow)
+    assert.equal((await request({action:'check'},flow.session)).status,200)
+    assert.equal((await link()).invite_requested,true)
+  })
+
   for (const condition of ['정상','서버 탈퇴','역할 회수','방 삭제']) {
     it('완료된 방은 조회만 하고 권한이나 방을 다시 만들지 않는다 · '+condition,async()=>{
       await db.query(`UPDATE regular27.discord_links SET state='ready',next_try=NULL,ready_at=now(),
-        guild_id=$1,role_id=$2,room_id=$3`,[config.guildId,config.classes.sat.roleId,id(12)])
+        guild_id=$1,role_id=$2,room_id=$3,category_id=$4`,[config.guildId,config.classes.sat.roleId,id(12),config.categoryId])
       const flow=await start()
       await callback(flow)
       assert.equal((await status(flow)).status,'checking')
       const writes=[]
       const bot={
+        async planRoom(_target,ids){return ids[0]},
         member:async()=>condition==='서버 탈퇴'?'absent':condition==='역할 회수'?'member':'assigned',
         verifyRoom:async()=>condition!=='방 삭제',
         invite:async()=>writes.push('invite'),addRole:async()=>writes.push('role'),

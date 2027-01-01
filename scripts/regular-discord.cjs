@@ -2,16 +2,16 @@
 const { setTimeout: sleep }=require('node:timers/promises')
 const { z }=require('zod')
 const { withAutomationClient }=require('../.regular-build/lib/daechion/database.js')
-const { discordSettings,runNextDiscord }=require('../.regular-build/lib/regular/discord-worker.js')
+const { botSettings,discordSettings,roomCategories,runNextDiscord }=require('../.regular-build/lib/regular/discord-worker.js')
 const { discordBot }=require('../.regular-build/lib/regular/discord-rest.js')
 const { requireRoster }=require('../.regular-build/lib/regular/discord-store.js')
 
 function argumentsFor(args,env) {
   const [command,dbName,studentKey,registrationId,discordId]=args
-  if (!['check','one','worker'].includes(command) || args.length!==(command==='one'?5:2) ||
+  if (!['check','preflight','one','worker'].includes(command) || args.length!==(command==='one'?5:2) ||
       !dbName || dbName!==env.REGULAR27_DATABASE_NAME || !env.REGULAR27_SHEET_ID)
     throw Error('INVALID_COMMAND')
-  if (command!=='check' && env.REGULAR27_DISCORD_BOT_ENABLED!=='true') throw Error('BOT_DISABLED')
+  if (['one','worker'].includes(command) && env.REGULAR27_DISCORD_BOT_ENABLED!=='true') throw Error('BOT_DISABLED')
   const from=env.REGULAR27_DISCORD_FROM
   if (command==='worker' && (env.REGULAR27_DISCORD_LOOP_ENABLED!=='true' ||
       !z.iso.datetime({offset:true}).safeParse(from).success)) throw Error('LOOP_DISABLED')
@@ -33,18 +33,31 @@ async function run(args,env,deps={}) {
     await requireRoster(db,env.REGULAR27_SHEET_ID)
     return fn(db)
   })
-  if (command==='check') return checked(async db=>{
-    await db.query('SELECT registration_id,discord_id,room_id FROM regular27.discord_links LIMIT 0')
-    await db.query('SELECT registration_id FROM regular27.discord_eligible LIMIT 0')
-    const {rows:[row]}=await db.query('SELECT offer FROM regular27.intake WHERE singleton')
-    const classes=(row?.offer?.sections ?? []).filter(c=>c.enabled).map(c=>{
-      const label=c.mode==='online'?'온라인':c.campus+' · '+c.schedule
-      return {classId:c.classId,label,mapped:Object.hasOwn(config.classes,c.classId) &&
-        config.classes[c.classId].label===label}
-    })
-    return {schema:'regular27',classes,configured:classes.length>0 && classes.every(c=>c.mapped)}
-  })
   const make=deps.makeProvider ?? (cfg=>discordBot(cfg,token))
+  if (command==='check' || command==='preflight') {
+    const report=await checked(async db=>{
+      await db.query('SELECT registration_id,discord_id,room_id FROM regular27.discord_links LIMIT 0')
+      await db.query('SELECT registration_id FROM regular27.discord_eligible LIMIT 0')
+      const {rows:[row]}=await db.query('SELECT offer FROM regular27.intake WHERE singleton')
+      const classes=(row?.offer?.sections ?? []).filter(c=>c.enabled).map(c=>{
+        const label=c.mode==='online'?'온라인':c.campus+' · '+c.schedule
+        return {classId:c.classId,label,mapped:Object.hasOwn(config.classes,c.classId) &&
+          config.classes[c.classId].label===label}
+      })
+      return {schema:'regular27',classes,configured:classes.length>0 && classes.every(c=>c.mapped)}
+    })
+    if (command==='check') return report
+    if (!report.configured) throw Error('MAPPING_REQUIRED')
+    // No student IDs, invites, channel names or tokens in diagnostics. Count
+    // shared space only once, even when several classes use the same pool.
+    const pools=report.classes.map(c=>roomCategories(config,config.classes[c.classId]))
+    const ids=[...new Set(pools.flat())]
+    const {serverRemaining,categories}=await make(botSettings(config)).inspectServer(ids)
+    const free=new Map(categories.map(c=>[c.categoryId,c.remaining]))
+    const remaining=pool=>Math.min(serverRemaining,pool.reduce((n,id)=>n+free.get(id),0))
+    const classes=report.classes.map(({classId},i)=>({classId,remaining:remaining(pools[i])}))
+    return {serverRemaining,remaining:remaining(ids),classes,hasSpace:classes.every(c=>c.remaining>0)}
+  }
   const once=()=>checked(db=>deps.signal?.aborted ? 'empty' : runNextDiscord(db,config,make,scope))
   if (command==='one') return {discord:await once()}
   let backoff=5000
@@ -74,8 +87,9 @@ if (require.main===module) {
   run(process.argv.slice(2),process.env,{signal:controller.signal})
     .then(result=>console.log(JSON.stringify(result)))
     .catch(error=>{
-      const safe=['INVALID_COMMAND','BOT_DISABLED','LOOP_DISABLED','INVALID_BOT_CONFIG','DATABASE_MISMATCH']
-      console.error(safe.includes(error?.message)?error.message:'REGULAR_DISCORD_FAILED')
+      const safe=['INVALID_COMMAND','BOT_DISABLED','LOOP_DISABLED','INVALID_BOT_CONFIG','DATABASE_MISMATCH','MAPPING_REQUIRED']
+      const issue=['auth','settings','role','room','network'].includes(error?.code)?'_'+error.code.toUpperCase():''
+      console.error(safe.includes(error?.message)?error.message:'REGULAR_DISCORD_FAILED'+issue)
       process.exitCode=1
     })
 }

@@ -4,9 +4,10 @@ import type { LedgerClient } from '../daechion/ledger'
 import { DiscordProviderError, type DiscordConfig, type DiscordPort, type RoomTarget } from './discord-contract'
 
 const id=z.string().regex(/^[1-9]\d{16,19}$/)
-const section=z.strictObject({label:z.string().trim().min(1).max(300),roleId:id,categoryId:id.optional()})
+const fallbackCategoryIds=z.array(id).max(49).optional()
+const section=z.strictObject({label:z.string().trim().min(1).max(300),roleId:id,categoryId:id.optional(),fallbackCategoryIds})
 const settings=z.strictObject({
-  guildId:id,botId:id,entryChannelId:id,categoryId:id,coachRoleId:id,ascenderRoleId:id,
+  guildId:id,botId:id,entryChannelId:id,categoryId:id,fallbackCategoryIds,coachRoleId:id,ascenderRoleId:id,
   protectedUserIds:z.array(id).min(1),classes:z.record(z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/),section),
 })
 const scopeSchema=z.union([
@@ -20,13 +21,28 @@ type DB=LedgerClient
 type Outcome='empty'|'stale'|'invite'|'rules'|'ready'|'pending'|'review'
 class Stale extends Error {}
 
+// A section with a dedicated category must opt in to its own overflow list.
+// Never send it to another class's category just because there is room there.
+export function roomCategories(cfg:DiscordSettings,target:DiscordSettings['classes'][string]) {
+  const spare=target.fallbackCategoryIds ?? (target.categoryId ? [] : cfg.fallbackCategoryIds ?? [])
+  return [target.categoryId ?? cfg.categoryId,...spare]
+}
+
+export function botSettings(cfg:DiscordSettings,categoryId=cfg.categoryId):DiscordConfig {
+  return {guildId:cfg.guildId,botId:cfg.botId,categoryId,entryChannelId:cfg.entryChannelId,
+    coachRoleId:cfg.coachRoleId,ascenderRoleId:cfg.ascenderRoleId,protectedUserIds:cfg.protectedUserIds,
+    classRoles:Object.fromEntries(Object.entries(cfg.classes).map(([classId,c])=>[classId,c.roleId]))}
+}
+
 export function discordSettings(input:unknown) {
   const cfg=settings.parse(input)
   const values=Object.values(cfg.classes)
-  const ids=[cfg.guildId,cfg.botId,cfg.entryChannelId,cfg.categoryId,cfg.coachRoleId,cfg.ascenderRoleId,
+  const ids=[cfg.guildId,cfg.botId,cfg.entryChannelId,cfg.coachRoleId,cfg.ascenderRoleId,
     ...values.map(c=>c.roleId)]
+  const groups=[[cfg.categoryId,...(cfg.fallbackCategoryIds ?? [])],...values.map(c=>roomCategories(cfg,c))]
   if (!values.length || new Set(ids).size!==ids.length ||
-      values.some(c=>c.categoryId && c.categoryId!==cfg.categoryId && ids.includes(c.categoryId)))
+      groups.some(group=>new Set(group).size!==group.length || group.some(value=>ids.includes(value))) ||
+      new Set(groups.flat()).size>50)
     throw new DiscordProviderError('settings')
   return cfg
 }
@@ -70,14 +86,14 @@ async function provision(job:Job,cfg:DiscordSettings,makeProvider:Provider):Prom
   const target=Object.hasOwn(cfg.classes,key) && cfg.classes[key]
   if (!target || target.label!==row.class_label) throw new DiscordProviderError('settings')
   const userId=String(row.discord_id),roleId=target.roleId
-  const categoryId=target.categoryId ?? cfg.categoryId
+  const categories=roomCategories(cfg,target)
+  const categoryId=String(row.category_id ?? categories[0])
   if ((row.guild_id && row.guild_id!==cfg.guildId) || (row.role_id && row.role_id!==roleId) ||
-      (row.category_id && row.category_id!==categoryId)) throw new DiscordProviderError('settings')
+      !categories.includes(categoryId) || ((row.room_id || row.room_started) && !row.category_id))
+    throw new DiscordProviderError('settings')
   if (cfg.protectedUserIds.includes(userId) || userId===cfg.botId) throw new DiscordProviderError('identity')
   await save('guild_id=$5,role_id=$6,category_id=$7',[cfg.guildId,roleId,categoryId])
-  const bot=makeProvider({guildId:cfg.guildId,botId:cfg.botId,categoryId,entryChannelId:cfg.entryChannelId,
-    coachRoleId:cfg.coachRoleId,ascenderRoleId:cfg.ascenderRoleId,protectedUserIds:cfg.protectedUserIds,
-    classRoles:Object.fromEntries(Object.entries(cfg.classes).map(([classId,c])=>[classId,c.roleId]))})
+  let bot=makeProvider(botSettings(cfg,categoryId))
   const member=await bot.member(userId,roleId)
   const room:RoomTarget={userId,roleId,marker:'regular27:'+row.registration_id,
     name:String(row.student_key).toLowerCase()+'-개인관리방'}
@@ -123,6 +139,16 @@ async function provision(job:Job,cfg:DiscordSettings,makeProvider:Provider):Prom
   }
   if (member!=='member' && member!=='assigned') throw new DiscordProviderError('identity')
   await save(`state='creating',invite_code=NULL,invite_until=NULL,invite_requested=false`)
+  // Once a create request may have been sent, only reconcile its pinned
+  // category. A lost response must never create a second room in a spare.
+  if (!row.room_started) {
+    const next=await bot.planRoom(room,categories)
+    if (!categories.includes(next)) throw new DiscordProviderError('settings')
+    if (next!==categoryId) {
+      await save('category_id=$5',[next])
+      bot=makeProvider(botSettings(cfg,next))
+    }
+  }
   if (member==='member') {
     if (row.role_started || row.room_started) throw new DiscordProviderError('role')
     await save('role_started=true')
