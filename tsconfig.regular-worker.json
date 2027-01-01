@@ -6,7 +6,7 @@
   },
   "files": [
     "lib/daechion/database.ts", "lib/daechion/client.ts", "lib/daechion/payssam.ts",
-    "lib/daechion/google-sheets.ts", "lib/regular/worker.ts",
+    "lib/daechion/google-sheets.ts", "lib/regular/worker.ts", "lib/regular/operon.ts",
     "lib/regular/billing.ts", "lib/regular/lms.ts", "lib/regular/discord-worker.ts",
     "lib/regular/discord-rest.ts", "lib/regular/discord-store.ts", "lib/regular/discord-reissue.ts",
     "lib/regular/welcome.ts", "lib/regular/cards.ts", "lib/regular/card-reader.ts",
