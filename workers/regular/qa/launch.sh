@@ -11,4 +11,11 @@ initdb --auth-local=peer --auth-host=reject --locale=C.UTF-8 -E UTF8 -D "$PGDATA
 pg_ctl -D "$PGDATA" -o "-h '' -k /tmp -c log_min_error_statement=panic -c log_statement=none" -l "$PGDATA/qa.log" -w start >/dev/null
 trap 'pg_ctl -m fast -D "$PGDATA" -w stop >/dev/null' EXIT
 createdb regular27_qa
+if [ -z "$readonly_input" ]; then
+  # Exercise the real job SQL with synthetic providers on an isolated local DB.
+  # The original live Sheets read-only probe never enters this path.
+  createdb regular27_journey
+  REGULAR27_QA_SOCKET=journey node --test /app/tests/regular-journey.test.mjs
+  printf '%s\n' '{"syntheticIntake":"passed","routes":3}'
+fi
 REGULAR27_QA_CARD_READ="$readonly_input" node /app/workers/regular/qa/verify.cjs

@@ -81,6 +81,20 @@ describe('정규 첫 청구 작업자 중복·장애 격리',()=>{
     assert.equal(sent.length,1)
   })
 
+  it('학생이 같아도 접수 번호가 다르면 청구서를 조회하거나 작업을 선점하지 않는다',async()=>{
+    const {id}=await submit()
+    const p=provider()
+    assert.equal(await sendNextBill(db,p,first),'sent')
+    await forceDue()
+    let calls=0
+    const lookup=provider({async read(billId){calls++;return {state:'W',billId}}})
+    assert.equal(await pollNextPayment(db,lookup,{...first,registrationId:randomUUID()}),'empty')
+    assert.equal(calls,0)
+    assert.equal((await one('SELECT check_token FROM regular27.bills')).check_token,null)
+    assert.equal(await pollNextPayment(db,lookup,{...first,registrationId:id}),'waiting')
+    assert.equal(calls,1)
+  })
+
   it('첫 청구와 수납 조회가 각각 15분 늦으면 관리자에게만 표시하고 작업 재개 후 해제한다',async()=>{
     const order=await submit()
     const bill=async()=>(await adminBoard(db)).billing[0]

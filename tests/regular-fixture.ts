@@ -15,9 +15,9 @@ type Change = { addNamedRange?: { namedRange: Marker }; appendCells?: { sheetId:
 export const master = ['관리번호','학생 이름','학생 연락처','보호자 연락처','첫 수강월','등록 근거','대치온 계정','계정 등록일','학생카드','디스코드','본인 번호','비고']
 export const monthly = ['관리번호','학생 이름','수강 방식','캠퍼스·반','수강료(원)','청구 상태','수납 상태','오페론 권한','학생카드','디스코드','본인 번호','비고']
 
-export function fixture() {
-  const tabs = ['전체 학생 명단', '2027년 1월'].map((title, i) => ({
-    properties: { title, sheetId: i ? target.monthGid : target.masterGid, gridProperties: { rowCount: 1000, columnCount: 12 } },
+export function fixture(monthCount = 1) {
+  const tabs = ['전체 학생 명단', ...Array.from({length:monthCount},(_,i)=>'2027년 '+(i+1)+'월')].map((title, i) => ({
+    properties: { title, sheetId: i ? target.monthGid+i-1 : target.masterGid, gridProperties: { rowCount: 1000, columnCount: 12 } },
     rows: [[...(i ? monthly : master)]] as (string | number)[][],
   }))
   const ranges: Marker[] = []
@@ -38,9 +38,10 @@ export function fixture() {
         assert.equal(query.get('valueRenderOption'), 'UNFORMATTED_VALUE')
         const requested = query.getAll('ranges')
         assert.equal(requested.length, 2)
-        return { spreadsheetId: target.spreadsheetId, valueRanges: tabs.map(({ properties, rows }, i) => {
-          assert.equal(requested[i], "'" + properties.title + "'!A2:L1000")
-          return { range: flags.staleHeader ? "'다른 월'!A2:L1000" : requested[i], values: structuredClone(rows) }
+        return { spreadsheetId: target.spreadsheetId, valueRanges: requested.map((range,i) => {
+          const tab=tabs.find(t=>range==="'" + t.properties.title + "'!A2:L1000")
+          assert.ok(tab && (i===0)===(tab===tabs[0]))
+          return { range: flags.staleHeader ? "'다른 월'!A2:L1000" : range, values: structuredClone(tab.rows) }
         }) }
       }
       assert.equal(method, 'POST')
@@ -69,6 +70,6 @@ export function fixture() {
       return { spreadsheetId: target.spreadsheetId, replies: requests.map(() => ({})) }
     },
   }
-  return { api, info: tabs.map(t => t.properties), all: tabs[0].rows, month: tabs[1].rows, ranges,
+  return { api, info: tabs.map(t => t.properties), all: tabs[0].rows, month: tabs[1].rows, months:tabs.slice(1).map(t=>t.rows), ranges,
     calls: () => calls, writes, flags, publish: (e: Partial<RosterEntry> = {}) => publishRoster(api, target, { ...entry, ...e }) }
 }

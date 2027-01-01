@@ -4,6 +4,8 @@
     "../../../lib/daechion/database.ts",
     "../../../lib/regular/admin-http.ts",
     "../../../lib/regular/billing.ts",
+    "../../../lib/regular/lms.ts",
+    "../../../lib/regular/operon-http.ts",
     "../../../lib/regular/operon.ts",
     "../../../lib/regular/card-api.ts",
     "../../../lib/regular/cards.ts",

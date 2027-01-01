@@ -96,12 +96,14 @@ export async function pollNextPayment(db:LedgerClient, provider:PaymentProvider,
     WHERE b.next_check<=now() AND b.phase IN ('waiting','uncertain','sending') AND b.paid_at IS NULL
       AND r.source='web' AND r.state='reserved' AND r.web_quote->>'productId'=$1
       AND ($2::text IS NULL OR r.student_key=$2)
+      AND ($4::uuid IS NULL OR r.id=$4)
     ORDER BY b.next_check,b.registration_id LIMIT 1 FOR UPDATE OF b SKIP LOCKED
     )
     UPDATE regular27.bills b SET check_token=$3,next_check=now()+interval '1 minute',
       phase=CASE WHEN phase='sending' THEN 'uncertain' ELSE phase END
     FROM due WHERE b.registration_id=due.registration_id RETURNING b.registration_id,b.bill_id,b.account`,
-    [operonId,'studentKey' in target ? target.studentKey : null,token])
+    [operonId,'studentKey' in target ? target.studentKey : null,token,
+      'registrationId' in target ? target.registrationId : null])
   if (!bill) return 'empty'
   // A temporary account misconfiguration must not query an unrelated merchant.
   let obs: PaymentObservation = {state:'UNKNOWN'}
