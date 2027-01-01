@@ -12,11 +12,12 @@ export async function syncCards(db:LedgerClient,sheetId:string,read:ReadCards) {
   const {rows:[lock]}=await db.query("SELECT pg_try_advisory_lock(hashtext('regular27.card_sync')) AS acquired")
   if (!lock?.acquired) return 'busy'
   try {
-    const studentsQuery=`SELECT e.registration_id,e.student_key,e.class_id,e.class_label,r.mode,
-      s.name,s.student_phone,s.guardian_phone FROM regular27.discord_eligible e
+    // The card roster also includes students whose Discord linking was paused.
+    const studentsQuery=`SELECT e.registration_id,r.student_key,r.class_id,r.class_label,r.mode,
+      s.name,s.student_phone,s.guardian_phone FROM regular27.card_board e
       JOIN regular27.registrations r ON r.id=e.registration_id
-      JOIN regular27.students s ON s.student_key=e.student_key`
-    const {rows}=await db.query(studentsQuery+' ORDER BY e.student_key')
+      JOIN regular27.students s ON s.student_key=r.student_key`
+    const {rows}=await db.query(studentsQuery+' ORDER BY r.student_key')
     if (!rows.length) return 'empty'
     const students=rows.map((r):CardStudent=>({
       studentKey:String(r.student_key),name:String(r.name),studentPhone:String(r.student_phone),
@@ -37,13 +38,13 @@ export async function syncCards(db:LedgerClient,sheetId:string,read:ReadCards) {
       const {rows:[latest]}=await db.query("SELECT offer->>'revision' AS revision FROM regular27.intake WHERE singleton FOR SHARE")
       if (latest?.revision!==offer?.revision) throw Error('CARD_OFFER_CHANGED')
       // Do not apply an old match after a staff correction during a slow read.
-      const current=await db.query(studentsQuery+' WHERE e.registration_id=ANY($1::uuid[]) ORDER BY e.student_key FOR SHARE OF r,s',
+      const current=await db.query(studentsQuery+' WHERE e.registration_id=ANY($1::uuid[]) ORDER BY r.student_key FOR SHARE OF r,s',
         [rows.map(r=>r.registration_id)])
       if (current.rows.length!==rows.length||rows.some((r,i)=>Object.keys(r).some(k=>r[k]!==current.rows[i][k])))
         throw Error('CARD_REGISTRATION_CHANGED')
       await db.query(`INSERT INTO regular27.card_checks(registration_id,status,shipping,reason)
         SELECT c.* FROM jsonb_to_recordset($1::jsonb) AS c(registration_id uuid,status text,shipping text,reason text)
-        JOIN regular27.discord_eligible e ON e.registration_id=c.registration_id
+        JOIN regular27.card_board e ON e.registration_id=c.registration_id
         ON CONFLICT(registration_id) DO UPDATE SET status=excluded.status,shipping=excluded.shipping,
           reason=excluded.reason,checked_at=now()`,[JSON.stringify(checks)])
       await db.query('UPDATE regular27.card_sync SET failed=false WHERE singleton')

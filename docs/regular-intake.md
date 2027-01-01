@@ -28,7 +28,7 @@
 
 1. GitHub와 같은 Node 22 환경에서 `npm ci`, `npm run test:regular`, `npm run test:legacy-auth`, `npm run test:daechion`을 실행한다. 실제 학생 정보·연락처·인증값을 테스트에 사용하지 않는다.
 2. 별도 검수 DB와 가상 학생만 있는 비공개 명단으로 먼저 점검한다. 검수와 운영 DB의 이름이 같을 수도 있으니 서비스·환경·DB 주소도 확인한다. 서비스 설정에는 `DAECHION_DATABASE_URL`을 사용한다. 자동 실행은 기본적으로 꺼 둔다.
-3. `npm run build:regular-worker` 후 새 DB에서 `node scripts/regular.cjs migrate <DB명>`을 한 번만 실행한다. 001부터 005까지 함께 설치한다. 기존 DB는 아직 적용하지 않은 단계만 순서대로 적용한다. 002는 `node scripts/regular.cjs migrate-billing <DB명>`, 003은 `node scripts/regular.cjs migrate-lms <DB명>`, 004는 `node scripts/regular.cjs migrate-discord <DB명>`, 005는 `node scripts/regular.cjs migrate-welcome <DB명>`으로 추가한다. 기존 영역을 삭제하지 않는다.
+3. `npm run build:regular-worker` 후 새 DB에서 `node scripts/regular.cjs migrate <DB명>`을 한 번만 실행한다. 001부터 006까지 함께 설치한다. 기존 DB는 아직 적용하지 않은 단계만 순서대로 적용한다. 002는 `node scripts/regular.cjs migrate-billing <DB명>`, 003은 `node scripts/regular.cjs migrate-lms <DB명>`, 004는 `node scripts/regular.cjs migrate-discord <DB명>`, 005는 `node scripts/regular.cjs migrate-welcome <DB명>`, 006은 `node scripts/regular.cjs migrate-recovery <DB명>`으로 추가한다. 기존 영역을 삭제하지 않는다.
 4. 시트 작업자에만 아래 명단 설정을 연결한다. `node scripts/regular.cjs seed-january <DB명>`은 전체와 1월 탭의 관리번호 R27-001부터 R27-007까지 7명과 이름을 대조한다. 기존 명단이 달라졌다면 초기화하지 말고 대상부터 다시 검토한다. 성공 시 파일과 1월 탭을 고정한다.
 5. **오페론은 아래 예시 명령과 JSON을 건너뛴다.** 6번의 관리자 기능을 켜고 [수업 관리에서 직접 설정한다](./operon-2027.md). 별도의 현장 등록 시험 전용 DB에서만 `REGULAR27_OFFER_JSON`과 `node scripts/regular.cjs set-offer <DB명>`을 사용할 수 있다. 최초에는 `REGULAR27_PREVIOUS_REVISION`을 비우고 다음에는 기존 revision을 지정한다. 이 시험용 설정과 오페론은 같은 DB에서 혼용할 수 없다.
 6. 검수 웹에 `REGULAR27_ORIGIN`을 끝 슬래시 없는 해당 홈페이지 HTTPS 주소로, `REGULAR27_ADMIN_ENABLED`를 `true`로 설정한다. 기존 관리자 로그인으로만 접근한다.

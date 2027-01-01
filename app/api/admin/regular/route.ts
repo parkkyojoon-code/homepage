@@ -17,6 +17,7 @@ function handle(request:Request) {
   return regularAdmin(request,{
     discordSheet:configured(discord) ? discord.sheetId : undefined,
     followup:discord.followup,
+    recovery:discord.recovery,
     rosterSheet:discord.sheetId,
     enabled:process.env.REGULAR27_ADMIN_ENABLED==='true',
     origin:process.env.REGULAR27_ORIGIN??'',

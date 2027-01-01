@@ -18,14 +18,15 @@ export async function rosterVersion(db:LedgerClient,sheetId:string) {
   return digest([sheetId,String(row.db),String(row.imported)])
 }
 
-export async function verifyWelcomeWeb(db:LedgerClient,target:Target,request:typeof fetch) {
+export async function verifyWelcomeWeb(db:LedgerClient,target:Target,request:typeof fetch,reissue=false) {
   try {
     const response=await request(target.origin+'/api/regular/discord',{
-      method:'POST',headers:{Origin:target.origin,'Content-Type':'application/json'},
+      method:'POST',headers:{Origin:target.origin,'Content-Type':'application/json',...(reissue?{'X-Regular-Reissue':'1'}:{})},
       body:JSON.stringify({action:'readiness',guide:guideVersion(target),roster:await rosterVersion(db,target.sheetId)}),
       cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(6000),
     })
-    if (response.status===204 && response.headers.get('X-Regular-Welcome')==='ready-v1') return
+    if (response.status===204 && response.headers.get('X-Regular-Welcome')==='ready-v1' &&
+        (!reissue||response.headers.get('X-Regular-Reissue')==='ready-v1')) return
   } catch { /* No origin, response body, or transport diagnostics in logs. */ }
   throw Error('WELCOME_WEB_NOT_READY')
 }

@@ -15,11 +15,12 @@ const {run} = require('../../../scripts/regular-followup.cjs')
 const {cardConfig} = require('../../../.regular-build/lib/regular/card-reader.js')
 const {regularAdmin} = require('../../../.regular-build/lib/regular/admin-http.js')
 const {discordStudent} = require('../../../.regular-build/lib/regular/discord-http.js')
+const {requestReissueHttp} = require('../../../.regular-build/lib/regular/recovery-http.js')
 const {runNextWelcome} = require('../../../.regular-build/lib/regular/welcome.js')
 const {syncCards} = require('../../../.regular-build/lib/regular/cards.js')
 const dbName = 'regular27_qa'
 const origin = 'https://regular.example.test'
-const migrations = ['001_initial','002_billing','003_lms','004_discord','005_welcome']
+const migrations = ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery']
 let phase = 'boot'
 
 function getOnly(file,token) {
@@ -95,7 +96,38 @@ function mockWelcome(db) {
     await empty()
     return ()=>post({action:'status'})
   }
-  return {open,empty}
+  async function reissue(student,expectedDb) {
+    const recovery={...ports,recovery:true,reissue:true}
+    const sent=[]
+    const send=()=>run(['reissue','once',expectedDb],{
+      REGULAR27_SHEET_ID:settings.sheetId,REGULAR27_ORIGIN:origin,REGULAR27_DATABASE_NAME:expectedDb,
+      REGULAR27_WELCOME_NOTION_URL:settings.notionUrl,REGULAR27_WELCOME_GUIDE_REVIEWED:'true',
+      REGULAR27_DISCORD_REISSUE_ENABLED:'true',
+    },{
+      withClient:fn=>fn(db),fetch:(url,init)=>discordStudent(new Request(url,init),recovery),
+      provider:{async send(msg){sent.push(msg);return {accepted:true,messageId:'fixture-reissue'}}},
+    })
+    const post=(path,body)=>new Request(origin+'/api/regular/discord'+path,{
+      method:'POST',headers:{origin,'Content-Type':'application/json'},body:JSON.stringify(body),
+    })
+    for (let n=0;n<2;n++) {
+      const result=await requestReissueHttp(post('/reissue',{name:student.name,studentPhone:student.studentPhone}),recovery)
+      assert.equal(result.status,202)
+      assert.deepEqual(await result.json(),{ok:true})
+    }
+    assert.equal((await send()).reissue,'accepted')
+    assert.equal((await send()).reissue,'empty')
+    assert.equal(sent.length,1)
+    assert.ok(sent[0].phone===student.studentPhone)
+    const token=sent[0].text.match(/#link=([\w-]{43})/)[1]
+    const opened=await discordStudent(post('',{action:'open',token}),recovery)
+    assert.equal(opened.status,200)
+    assert.equal((await opened.json()).card.status,'submitted')
+    const resume=await discordStudent(post('',{action:'resume'}),recovery)
+    assert.equal(resume.status,200)
+    assert.ok(new URL((await resume.json()).url).searchParams.get('state').startsWith('r.'))
+  }
+  return {open,empty,reissue}
 }
 
 async function exercise(db,source,api,expectedDb=dbName,watchSubmission=false) {
@@ -187,7 +219,9 @@ async function exercise(db,source,api,expectedDb=dbName,watchSubmission=false) {
     await syncCards(db,target.spreadsheetId,submitted)
     assert.deepEqual(await board(),['submitted/provided','submitted/pickup'])
     await welcome.empty()
-    return {source:'synthetic',...summary,cardQA:'passed',studentRecovery:true}
+    phase='self-service'
+    await welcome.reissue(input.student,expectedDb)
+    return {source:'synthetic',...summary,cardQA:'passed',studentRecovery:true,mockReissue:1}
   }
   phase='sheet-connection'
   const env={REGULAR27_SHEET_ID:target.spreadsheetId,REGULAR27_DATABASE_NAME:expectedDb,
@@ -257,7 +291,7 @@ async function main() {
     assert.equal(row.remote,null)
     const result=await exercise(client,config,config?getOnly(config.spreadsheetId,data.token):null,
       dbName,data?.watchSubmission===true)
-    console.log(JSON.stringify({regular27:'ok',migrations:5,syntheticRoster:7,syntheticRegistrations:2,adminRecovery:true,...result}))
+    console.log(JSON.stringify({regular27:'ok',migrations:migrations.length,syntheticRoster:7,syntheticRegistrations:2,adminRecovery:true,...result}))
   } finally {await client.end()}
 }
 module.exports={exercise,getOnly}

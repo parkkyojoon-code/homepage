@@ -7,16 +7,17 @@ const {requireRoster}=require('../.regular-build/lib/regular/discord-store.js')
 function plan(args,env) {
   const [task,command,dbName,studentKey,registrationId]=args
   const welcome=task==='welcome'
-  const preflight=welcome && command==='preflight'
+  const reissue=task==='reissue'
+  const preflight=(welcome||reissue) && command==='preflight'
   if (task==='cards' && command==='verify' && args.length===2) {
     if (!env.REGULAR27_SHEET_ID?.trim()) throw Error('INVALID_COMMAND')
     if (env.REGULAR27_CARD_ENABLED!=='true') throw Error('FOLLOWUP_DISABLED')
     return {task,command,welcome:false}
   }
-  if ((!welcome && task!=='cards')||(!preflight && !['check',welcome?'one':'once','worker'].includes(command))||
+  if ((!welcome && !reissue && task!=='cards')||(!preflight && !['check',welcome?'one':'once','worker'].includes(command))||
       args.length!==(command==='one'?5:3)||!dbName||dbName!==env.REGULAR27_DATABASE_NAME||
       !env.REGULAR27_SHEET_ID?.trim()) throw Error('INVALID_COMMAND')
-  const prefix=welcome?'REGULAR27_WELCOME':'REGULAR27_CARD'
+  const prefix=welcome?'REGULAR27_WELCOME':reissue?'REGULAR27_DISCORD_REISSUE':'REGULAR27_CARD'
   if (command!=='check' && !preflight && env[prefix+'_ENABLED']!=='true') throw Error('FOLLOWUP_DISABLED')
   if (command==='worker' && env[prefix+'_LOOP_ENABLED']!=='true') throw Error('LOOP_DISABLED')
   if (command==='one' && (!/^R27-\d{3,10}$/.test(studentKey)||!z.uuidv4().safeParse(registrationId).success))
@@ -27,23 +28,36 @@ function plan(args,env) {
   return {task,welcome,command,dbName,scope:command==='one'?{studentKey,registrationId}:{from}}
 }
 
-// Two independent jobs share only the CLI. Neither service needs the other's
-// credentials, and a failed Sheets request never gates account creation or SMS.
+// Separate commands prevent a one-off welcome, a student reissue request or a
+// failed Sheets read from triggering any other job.
 function prepare(p,env,deps) {
   const sheetId=env.REGULAR27_SHEET_ID
-  if (p.welcome) {
+  if (p.welcome || p.task==='reissue') {
     const {welcomeSettings,runNextWelcome}=require('../.regular-build/lib/regular/welcome.js')
     const {solapiReadyProvider}=require('../.regular-build/lib/daechion/ready-message.js')
     const settings=welcomeSettings({sheetId,origin:env.REGULAR27_ORIGIN,notionUrl:env.REGULAR27_WELCOME_NOTION_URL})
     if (p.command!=='check' && env.REGULAR27_WELCOME_GUIDE_REVIEWED!=='true') throw Error('GUIDE_NOT_VERIFIED')
     if (p.command==='preflight') return async db=>{
       const {verifyWelcomeWeb}=require('../.regular-build/lib/regular/welcome-readiness.js')
-      await verifyWelcomeWeb(db,settings,deps.fetch??fetch)
+      await verifyWelcomeWeb(db,settings,deps.fetch??fetch,p.task==='reissue')
       return 'web_checked'
     }
     const provider=deps.provider??solapiReadyProvider({
       apiKey:env.SOLAPI_API_KEY,apiSecret:env.SOLAPI_API_SECRET,sender:env.SOLAPI_SENDER,
     })
+    if (p.task==='reissue') {
+      const {runNextReissue}=require('../.regular-build/lib/regular/discord-reissue.js')
+      const {verifyWelcomeWeb}=require('../.regular-build/lib/regular/welcome-readiness.js')
+      return async db=>{
+        // Avoid polling the public site while idle. Check its flags, roster,
+        // DB and guide before reserving a fresh student-requested message.
+        const pending=await db.query(`SELECT 1 FROM regular27.discord_reissues
+          WHERE state='queued' OR (state='sending' AND reserved_at<=now()-interval '2 minutes') LIMIT 1`)
+        if (!pending.rows.length) return 'empty'
+        await verifyWelcomeWeb(db,settings,deps.fetch??fetch,true)
+        return runNextReissue(db,provider,settings)
+      }
+    }
     return db=>runNextWelcome(db,provider,settings,p.scope,deps.fetch??fetch)
   }
   const {cardConfig,readCards,verifyCardSource}=require('../.regular-build/lib/regular/card-reader.js')
@@ -65,7 +79,8 @@ async function run(args,env,deps={}) {
       throw Error('DATABASE_MISMATCH')
     if (p.command==='check') {
       await requireRoster(db,env.REGULAR27_SHEET_ID)
-      await db.query(p.welcome?'SELECT receipt_id,state FROM regular27.welcome_messages LIMIT 0':
+      await db.query(p.task==='reissue'?'SELECT receipt_id,state,recipient_hash FROM regular27.discord_reissues LIMIT 0':
+        p.welcome?'SELECT receipt_id,state FROM regular27.welcome_messages LIMIT 0':
         'SELECT registration_id,status,shipping FROM regular27.card_board LIMIT 0')
       return 'config_checked'
     }
@@ -78,7 +93,7 @@ async function run(args,env,deps={}) {
     try {
       const status=await once()
       if (status!=='empty') console.log(JSON.stringify({[p.task]:status}))
-      delay=p.welcome?(status==='empty'?5000:1000):120000
+      delay=p.task==='cards'?120000:(status==='empty'?5000:1000)
       backoff=10000
     } catch (error) {
       console.error(error?.message==='WELCOME_WEB_NOT_READY'?'WELCOME_WEB_NOT_READY':'REGULAR_FOLLOWUP_STEP_FAILED')

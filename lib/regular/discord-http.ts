@@ -8,11 +8,14 @@ import { studentFollowup,type FollowupOptions } from './followup'
 import { safeCardUrl, safeNotionUrl } from './welcome-links'
 import { guideVersion, rosterVersion } from './welcome-readiness'
 import {
+  beginDiscordResume, consumeDiscordResume, finishDiscordResume,
   beginDiscord, checkDiscord, confirmDiscord, consumeDiscordState, finishDiscord, openDiscord, readDiscord, requireRoster,
 } from './discord-store'
 
 interface DiscordWebPorts extends FollowupOptions {
   enabled:boolean
+  recovery?:boolean
+  reissue?:boolean
   origin:string
   sheetId:string
   clientId:string
@@ -24,6 +27,8 @@ interface DiscordWebPorts extends FollowupOptions {
 export function discordWebPorts(env=process.env):DiscordWebPorts {
   return {
     enabled:env.REGULAR27_DISCORD_ENABLED==='true',
+    recovery:env.REGULAR27_DISCORD_RECOVERY_ENABLED==='true',
+    reissue:env.REGULAR27_DISCORD_REISSUE_ENABLED==='true',
     followup:env.REGULAR27_FOLLOWUP_ENABLED==='true',
     notionUrl:env.REGULAR27_WELCOME_GUIDE_REVIEWED==='true'?env.REGULAR27_WELCOME_NOTION_URL:undefined,
     cardUrl:env.REGULAR27_CARD_URL,
@@ -38,6 +43,9 @@ export function discordWebPorts(env=process.env):DiscordWebPorts {
 const discord='https://discord.com'
 const callbackPath='/api/regular/discord/callback'
 const sessionName='__Host-regular27_discord'
+// The prefix cannot occur in a normal base64url state. A failed resume must
+// never fall back to the first-time login path or a different student's tab.
+const resumePrefix='r.'
 const hash=(value:string)=>createHash('sha256').update(value).digest('base64url')
 // A slow response from a previous tab must not clear a more recent login's verifier.
 const verifierName=(state:string)=>'__Host-regular27_pkce_'+hash(state).slice(0,16)
@@ -47,6 +55,7 @@ const input=z.discriminatedUnion('action',[
   z.strictObject({action:z.literal('readiness'),guide:opaque,roster:opaque}),
   z.strictObject({action:z.literal('open'),token:opaque}),
   z.strictObject({action:z.literal('status')}),
+  z.strictObject({action:z.literal('resume')}),
   z.strictObject({action:z.literal('login')}),
   z.strictObject({action:z.literal('confirm'),userId:snowflake,confirmation:opaque}),
   z.strictObject({action:z.literal('check')}),
@@ -58,7 +67,9 @@ const headers={
 const json=(body:unknown,status=200)=>Response.json(body,{headers,status})
 const error=(message:string,status:number)=>json({error:message},status)
 const disabled=()=>error('현재 디스코드 연결을 준비 중입니다.',404)
-const invalid=()=>error('연결 시간이 지났거나 이미 사용한 링크입니다. 가장 최근 문자로도 열리지 않으면 학원에 재발급을 요청해 주세요.',401)
+const invalid=(recovery?:boolean)=>error(recovery
+  ?'연결 시간이 지났거나 이미 사용한 링크입니다. 연결한 디스코드 계정으로 이어가거나 새 링크를 요청해 주세요.'
+  :'연결 시간이 지났거나 이미 사용한 링크입니다. 가장 최근 문자로도 열리지 않으면 학원에 재발급을 요청해 주세요.',401)
 
 export function configured(ports:DiscordWebPorts) {
   return ports.enabled && !!ports.sheetId.trim() && snowflake.safeParse(ports.clientId).success &&
@@ -85,8 +96,7 @@ function cookie(request:Request,name:string) {
   return opaque.safeParse(matches[0].slice(name.length+1)).data
 }
 
-function authorize(ports:DiscordWebPorts,state:string) {
-  const verifier=randomBytes(32).toString('base64url')
+function authorize(ports:DiscordWebPorts,state:string,verifier=randomBytes(32).toString('base64url')) {
   const params=new URLSearchParams({
     response_type:'code',client_id:ports.clientId,scope:'identify',prompt:'consent',
     redirect_uri:ports.origin+callbackPath,state,
@@ -109,6 +119,8 @@ export async function discordStudent(request:Request,ports:DiscordWebPorts) {
     if (!parsed.success) return error('연결 요청 내용을 확인해 주세요.',400)
     const data=parsed.data
     if (data.action==='readiness') {
+      const reissue=request.headers.get('X-Regular-Reissue')==='1'
+      if (reissue && !(ports.recovery && ports.reissue)) return disabled()
       const notionUrl=safeNotionUrl(ports.notionUrl)
       if (!ports.followup || !notionUrl || !safeCardUrl(ports.cardUrl) ||
           data.guide!==guideVersion({...ports,notionUrl})) return disabled()
@@ -119,9 +131,12 @@ export async function discordStudent(request:Request,ports:DiscordWebPorts) {
           FROM regular27.discord_eligible e JOIN regular27.card_board c USING(registration_id)
           JOIN regular27.discord_links d USING(registration_id)
           JOIN regular27.discord_sessions s USING(registration_id,generation) LIMIT 0`)
+        if (reissue) await db.query('SELECT receipt_id FROM regular27.discord_reissues LIMIT 0')
         return true
       })
-      return ready ? new Response(null,{status:204,headers:{...headers,'X-Regular-Welcome':'ready-v1'}}) : disabled()
+      if (!ready) return disabled()
+      return new Response(null,{status:204,headers:{...headers,'X-Regular-Welcome':'ready-v1',
+        ...(reissue?{'X-Regular-Reissue':'ready-v1'}:{})}})
     }
     if (data.action==='open') {
       const {session,view}=await run(ports,async db=>{
@@ -130,8 +145,16 @@ export async function discordStudent(request:Request,ports:DiscordWebPorts) {
       })
       return setCookie(json(view),sessionName,opaque.parse(session),86400)
     }
+    if (data.action==='resume') {
+      if (!ports.recovery) return disabled()
+      const verifier=randomBytes(32).toString('base64url')
+      const {state,session}=await run(ports,db=>beginDiscordResume(db,verifier))
+      // Rotate the browser cookie *before* leaving the page. A late callback
+      // can only authorize its own cookie, never replace a newer tab's cookie.
+      return setCookie(authorize(ports,resumePrefix+state,verifier),sessionName,session,86400)
+    }
     const session=cookie(request,sessionName)
-    if (!session) return invalid()
+    if (!session) return invalid(ports.recovery)
     switch (data.action) {
       case 'login': return authorize(ports,opaque.parse(await run(ports,db=>beginDiscord(db,session))))
       case 'status':
@@ -144,7 +167,7 @@ export async function discordStudent(request:Request,ports:DiscordWebPorts) {
     }
   } catch (e) {
     if (e instanceof DiscordFlowError) {
-      if (e.code==='invalid') return invalid()
+      if (e.code==='invalid') return invalid(ports.recovery)
       if (e.code==='disabled') return disabled()
       if (e.code==='conflict') return error('계정이나 연결 상태가 바뀌었습니다. 새로고침 후 계정과 반을 다시 확인해 주세요.',409)
       if (e.code==='wait') {
@@ -191,37 +214,50 @@ async function identify(ports:DiscordWebPorts,code:string,verifier:string) {
   }
 }
 
-function redirect(result:''|'failed'|'cancelled') {
+type AuthResult=''|'failed'|'cancelled'|'resume-failed'|'resume-cancelled'|'unlinked'
+function redirect(result:AuthResult) {
   const location='/regular/discord'+(result ? '?auth='+result : '')
   return new Response(null,{status:303,headers:{...headers,Location:location}})
 }
 
 export async function discordCallback(request:Request,ports:DiscordWebPorts) {
   let consumedCookie=''
-  let result:''|'failed'|'cancelled'='failed'
+  const query=new URL(request.url).searchParams
+  const states=query.getAll('state')
+  const resume=states.some(state=>state.startsWith(resumePrefix))
+  const failed=resume?'resume-failed':'failed'
+  let result:AuthResult=failed
   try {
-    if (request.method!=='GET' || !configured(ports)) return redirect('failed')
+    if (request.method!=='GET' || !configured(ports) || (resume&&!ports.recovery)) return redirect(failed)
     const session=cookie(request,sessionName)
-    const query=new URL(request.url).searchParams
-    const states=query.getAll('state')
-    if (!session || states.length!==1 || !opaque.safeParse(states[0]).success) return redirect('failed')
+    if (!session || states.length!==1) return redirect(failed)
+    const state=resume?states[0].slice(resumePrefix.length):states[0]
+    if (!opaque.safeParse(state).success) return redirect(failed)
     const name=verifierName(states[0])
     const verifier=cookie(request,name)
-    if (!verifier) return redirect('failed')
-    // Commit the one-use state before any network I/O. finishDiscord rechecks the attempt
-    // in case another login started while Discord was answering.
-    const attempt=await run(ports,db=>consumeDiscordState(db,session,states[0]))
+    if (!verifier) return redirect(failed)
+    // Commit one-time state before any Discord network I/O. Resume never
+    // accepts a student identifier or registration from the browser.
+    const ticket=await run(ports,async db=>resume
+      ? {resume:true as const,expiresAt:await consumeDiscordResume(db,session,state,verifier)}
+      : {resume:false as const,attempt:await consumeDiscordState(db,session,state)})
     consumedCookie=name
     const errors=query.getAll('error'),codes=query.getAll('code')
     if (query.getAll('iss').length===1 && query.get('iss')===discord) {
-      if (errors.length===1 && errors[0]==='access_denied' && !codes.length) result='cancelled'
+      if (errors.length===1 && errors[0]==='access_denied' && !codes.length)
+        result=resume?'resume-cancelled':'cancelled'
       if (!errors.length && codes.length===1 && /^[\x21-\x7e]{1,512}$/.test(codes[0])) {
         const account=await identify(ports,codes[0],verifier)
-        await run(ports,db=>finishDiscord(db,session,attempt,account))
-        result=''
+        if (ticket.resume) {
+          const linked=await run(ports,db=>finishDiscordResume(db,session,ticket.expiresAt,account))
+          result=linked?'':'unlinked'
+        } else {
+          await run(ports,db=>finishDiscord(db,session,ticket.attempt,account))
+          result=''
+        }
       }
     }
-  } catch { result='failed' }
+  } catch { result=failed }
   const response=redirect(result)
   return consumedCookie ? setCookie(response,consumedCookie,'',0) : response
 }

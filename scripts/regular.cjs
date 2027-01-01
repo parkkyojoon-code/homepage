@@ -9,7 +9,7 @@ const {seedJanuary,rosterTargets,syncOne,requeueReview}=require('../.regular-bui
 
 async function run(args,env) {
   const [command, dbName, ...extra]=args
-  if(!['migrate','migrate-billing','migrate-lms','migrate-discord','migrate-welcome','seed-january','set-offer','sync-one','recheck'].includes(command)||!dbName||extra.length!==(command==='recheck'?1:0))
+  if(!['migrate','migrate-billing','migrate-lms','migrate-discord','migrate-welcome','migrate-recovery','seed-january','set-offer','sync-one','recheck'].includes(command)||!dbName||extra.length!==(command==='recheck'?1:0))
     throw Error('INVALID_COMMAND')
   const sheets=['seed-january','sync-one'].includes(command)
   if(sheets && (env.REGULAR27_SHEETS_ENABLED!=='true'||!env.REGULAR27_SHEET_ID||
@@ -19,7 +19,7 @@ async function run(args,env) {
     if(info.name!==dbName)throw Error('DATABASE_MISMATCH')
     if(command==='recheck')return requeueReview(db,extra[0])
     if(command.startsWith('migrate')){
-      const updates={'migrate-billing':'002_billing.sql','migrate-lms':'003_lms.sql','migrate-discord':'004_discord.sql','migrate-welcome':'005_welcome.sql'}
+      const updates={'migrate-billing':'002_billing.sql','migrate-lms':'003_lms.sql','migrate-discord':'004_discord.sql','migrate-welcome':'005_welcome.sql','migrate-recovery':'006_recovery.sql'}
       const files=command==='migrate'?['001_initial.sql',...Object.values(updates)]:[updates[command]]
       await db.query('BEGIN')
       try{

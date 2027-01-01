@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import type { LedgerClient } from '../daechion/ledger'
 import { automationTransaction as transaction } from '../daechion/automation-store'
 import { DiscordFlowError, type DiscordView, type DiscordIssue } from './discord-contract'
+import { activateReissue } from './discord-reissue'
 
 type DB=LedgerClient
 type Row=Record<string,unknown>
@@ -111,9 +112,13 @@ function view(row:Row,session:string):DiscordView {
 export async function openDiscord(db:DB,token:string) {
   const session=random()
   return transaction(db,async()=>{
-    const {rows:[link]}=await db.query(`SELECT d.registration_id,d.generation FROM regular27.discord_links d
+    const key=digest(token)
+    const find=async()=>(await db.query(`SELECT d.registration_id,d.generation FROM regular27.discord_links d
       JOIN regular27.discord_eligible e USING(registration_id)
-      WHERE d.token_hash=$1 AND d.expires_at>now() FOR UPDATE OF d`,[digest(token)])
+      WHERE d.token_hash=$1 AND d.expires_at>now() FOR UPDATE OF d`,[key])).rows[0]
+    let link=await find()
+    // Merely asking for an SMS cannot invalidate the student's existing link.
+    if (!link && await activateReissue(db,key)) link=await find()
     if (!link) throw new DiscordFlowError('invalid')
     await db.query(`INSERT INTO regular27.discord_sessions(session_hash,registration_id,generation)
       VALUES($1,$2,$3)`,[hash(session),link.registration_id,link.generation])
@@ -123,6 +128,49 @@ export async function openDiscord(db:DB,token:string) {
 
 export async function readDiscord(db:DB,session:string) {
   return view(await sessionRow(db,session),session)
+}
+
+// A returning student has no usable SMS token. Reserve a fresh browser cookie
+// without granting it access to any registration. Only the account reported
+// by Discord can turn it into a student session after a one-time PKCE callback.
+export async function beginDiscordResume(db:DB,verifier:string) {
+  const state=random(), session=random()
+  await db.query(`WITH expired AS (
+    DELETE FROM regular27.discord_resume_attempts WHERE expires_at<=now())
+    INSERT INTO regular27.discord_resume_attempts(state_hash,verifier_hash,expires_at)
+    VALUES($1,$2,now()+interval '10 minutes')`,[hash(state),hash(session+':'+verifier)])
+  return {state,session}
+}
+
+export async function consumeDiscordResume(db:DB,session:string,state:string,verifier:string) {
+  const {rows:[attempt]}=await db.query<{expires_at:Date}>(`DELETE FROM regular27.discord_resume_attempts
+    WHERE state_hash=$1 AND verifier_hash=$2 AND expires_at>now()
+    RETURNING expires_at`,[digest(state),hash(session+':'+verifier)])
+  if (!attempt) throw new DiscordFlowError('invalid')
+  return attempt.expires_at
+}
+
+export async function finishDiscordResume(db:DB,session:string,expiresAt:Date,user:{id:string;username:string}) {
+  if (!userId.test(user.id) || !user.username.trim() || user.username.length>80)
+    throw new DiscordFlowError('invalid')
+  return transaction(db,async()=>{
+    const {rows:[link]}=await db.query(`SELECT d.registration_id,d.generation,d.state
+      FROM regular27.discord_links d JOIN regular27.discord_eligible e USING(registration_id)
+      WHERE d.discord_id=$1 AND $2::timestamptz>now() FOR UPDATE OF d`,[user.id,expiresAt])
+    if (!link) return false
+    // The worker's room_id path only verifies existing membership, role and
+    // channel. It never restores removed permissions or creates a second room.
+    // A review or in-flight job must retain its status, lease and retry delay.
+    if (link.state==='ready') {
+      await db.query(`UPDATE regular27.discord_links SET state='checking',ready_at=NULL,next_try=now()
+        WHERE registration_id=$1 AND room_id IS NOT NULL`,[link.registration_id])
+    }
+    await db.query('DELETE FROM regular27.discord_sessions WHERE expires_at<=now()')
+    await db.query(`INSERT INTO regular27.discord_sessions(
+      session_hash,registration_id,generation,candidate_id,candidate_name,authorized)
+      VALUES($1,$2,$3,$4,$5,true)`,[digest(session),link.registration_id,link.generation,user.id,user.username])
+    return true
+  })
 }
 
 export async function beginDiscord(db:DB,session:string) {

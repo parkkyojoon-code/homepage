@@ -8,6 +8,7 @@
     "../../../lib/regular/card-api.ts",
     "../../../lib/regular/cards.ts",
     "../../../lib/regular/discord-http.ts",
+    "../../../lib/regular/recovery-http.ts",
     "../../../lib/regular/welcome.ts",
     "../../../lib/regular/worker.ts",
     "../../../tests/regular-fixture.ts",

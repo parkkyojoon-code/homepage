@@ -5,12 +5,14 @@ import { ArrowUpRight, Check, LockKeyhole, RefreshCw } from 'lucide-react'
 import type { DiscordView } from '@/lib/regular/discord-contract'
 import { safeCardUrl, safeNotionUrl } from '@/lib/regular/welcome-links'
 import { studentPollMs, watchVisibleStatus } from '@/lib/regular/visible-status'
+import DiscordRecovery from './DiscordRecovery'
+import { discordEntry, type RecoveryReason } from './discord-recovery'
 import s from './operon.module.css'
 import d from './discord.module.css'
 
 type RequestBody =
   | { action: 'open'; token: string }
-  | { action: 'status' | 'login' | 'check' }
+  | { action: 'status' | 'login' | 'check' | 'resume' }
   | { action: 'confirm'; userId: string; confirmation: string }
 
 const steps = ['계정 확인', '서버 입장', '개인관리방']
@@ -81,7 +83,11 @@ function Invitation({ view }: { view: DiscordView }) {
   </>
 }
 
-export default function DiscordConnect() {
+type DiscordConnectProps = { recoveryEnabled?: boolean; reissueEnabled?: boolean }
+
+export default function DiscordConnect({ recoveryEnabled = false, reissueEnabled = false }: DiscordConnectProps) {
+  const canRecover = recoveryEnabled || reissueEnabled
+  const [recovery, setRecovery] = useState<RecoveryReason | null>(null)
   const [view, setView] = useState<DiscordView | null>(null)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
@@ -114,6 +120,13 @@ export default function DiscordConnect() {
       const data = await res.json()
       if (pending.current?.controller !== controller) return
       if (!res.ok) {
+        if (canRecover && res.status === 401) {
+          setView(null)
+          setError('')
+          setRetry(false)
+          setRecovery(body.action === 'open' ? 'link' : 'missing')
+          return
+        }
         const temporary = res.status === 429 || res.status >= 500
         if (!temporary || body.action === 'confirm') setView(null)
         if (res.status === 429) setCooldown(true)
@@ -121,7 +134,7 @@ export default function DiscordConnect() {
         setError(data.error || '디스코드 연결 정보를 확인하지 못했습니다.')
         return
       }
-      if (body.action === 'login') {
+      if (body.action === 'login' || body.action === 'resume') {
         const url = new URL(data.url)
         if (url.origin !== 'https://discord.com' || url.pathname !== '/oauth2/authorize') throw new Error()
         window.location.replace(url.href)
@@ -129,6 +142,7 @@ export default function DiscordConnect() {
       }
       if (!Object.hasOwn(stage, data.status) || !data.classLabel) throw new Error()
       if (body.action === 'check') setCooldown(true)
+      setRecovery(null)
       setView(data)
       setUpdated(new Date().toLocaleTimeString('ko-KR', { timeZone: 'Asia/Seoul', hour12: false }))
       setError('')
@@ -146,13 +160,14 @@ export default function DiscordConnect() {
         setBusy(false)
       }
     }
-  }, [])
+  }, [canRecover])
 
   useEffect(() => {
     let mounted = true
     function clear() {
       pending.current?.controller.abort()
       pending.current = null
+      setRecovery(null)
       setView(null)
       setUpdated('')
       setBusy(false)
@@ -164,18 +179,17 @@ export default function DiscordConnect() {
     function start() {
       clear()
       const { hash, search, pathname } = window.location
-      const auth = new URLSearchParams(search).get('auth')
       if (hash || search) window.history.replaceState(null, '', pathname)
       if (window.self !== window.top) return setError('다른 페이지 안에서는 계정을 연결할 수 없습니다.')
-      if (hash && auth === null) {
-        const match = /^#link=([A-Za-z0-9_-]{43})$/.exec(hash)
-        if (!match) return setError('전용 링크가 올바르지 않습니다.')
-        void run({ action: 'open', token: match[1] })
+      const entry = discordEntry(hash, search)
+      if (entry.action === 'recover') {
+        if (canRecover) setRecovery(entry.reason)
+        else setError('전용 링크가 올바르지 않습니다.')
         return
       }
+      if (entry.action === 'open') return void run(entry)
       void run({ action: 'status' })
-      if (auth === 'cancelled') setNotice('로그인을 취소했습니다. 본인 계정으로 다시 로그인해 주세요.')
-      if (auth === 'failed') setNotice('로그인을 마치지 못했습니다. 디스코드 계정을 다시 확인해 주세요.')
+      setNotice(entry.notice)
     }
     function restore(event: PageTransitionEvent) {
       if (event.persisted) start()
@@ -193,7 +207,7 @@ export default function DiscordConnect() {
       window.removeEventListener('pagehide', clear)
       window.removeEventListener('pageshow', restore)
     }
-  }, [run])
+  }, [run, canRecover])
 
   useEffect(() => {
     if (!cooldown) return
@@ -225,12 +239,16 @@ export default function DiscordConnect() {
       <section className={s.enroll} aria-live="polite" aria-busy={busy}>
         {notice && <p className={s.warning}>{notice}</p>}
         {error && <p role="alert" className={s.error}>{error}</p>}
-        {!view && (!error ? <p>연결 상태를 확인하고 있습니다.</p>
+        {!view && recovery && <DiscordRecovery reason={recovery} busy={disabled}
+          resume={recoveryEnabled ? () => run({ action: 'resume' }) : undefined}
+          reissue={reissueEnabled} checkBrowser={() => run({ action: 'status' })} />}
+        {!view && !recovery && (!error ? <p>연결 상태를 확인하고 있습니다.</p>
           : retry ? <button className={s.secondary} disabled={disabled} onClick={() => run({ action: 'status' })}>상태 다시 확인</button>
             : <p>{reopen} 문제가 계속되면 학원 실장님께 문의해 주세요.</p>)}
         {view && <>
           {status === 'login' && <>
             <h2>학생 본인 계정으로 로그인</h2>
+            <p>디스코드 계정이 없다면 <a href="https://discord.com/register" target="_blank" rel="noopener noreferrer" className={d.signup}>회원가입</a>과 이메일 인증을 마친 뒤 이 화면으로 돌아오세요.</p>
             <p>디스코드 사용자 이름과 계정 ID를 확인합니다. 본인 계정과 수강 반을 확인한 뒤 연결하면 해당 계정에 반 역할을 부여하고 개인관리방을 엽니다.</p>
             <button className={s.primary} disabled={disabled} onClick={() => run({ action: 'login' })}>
               디스코드로 로그인 <ArrowUpRight size={18} aria-hidden />
@@ -289,7 +307,7 @@ export default function DiscordConnect() {
           </div>
         </>}
       </section>
-      <p className={d.privacy}><LockKeyhole size={15} aria-hidden />전용 링크를 다른 사람에게 보내지 마세요. 디스코드에 전화번호를 입력할 필요가 없습니다.</p>
+      <p className={d.privacy}><LockKeyhole size={15} aria-hidden />전용 링크를 다른 사람에게 보내지 마세요. 학원에 등록한 연락처는 디스코드 채팅에 올리지 마세요.</p>
     </div>
   </main>
 }

@@ -59,6 +59,9 @@ const welcomeStatus = {
   waiting: '발송 대기', sending: '발송 중', accepted: '발송 접수', review: '확인 필요', manual: '수동 전달 대상',
 }
 
+const reissueStatus = {
+  queued: '발송 대기', sending: '발송 중', accepted: '발송 접수', review: '발송 확인 필요', cancelled: '발송 취소',
+}
 const koreaTime = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', dateStyle: 'short', timeStyle: 'short' })
 const boardTime = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', timeStyle: 'medium', hour12: false })
 const checkedTime = (value: string) => Number.isFinite(Date.parse(value)) ? koreaTime.format(new Date(value)) : '시각 미확인'
@@ -74,6 +77,7 @@ interface Registration {
   rosterState: 'pending' | 'synced' | 'review'
   lms?: LmsProgress
   discord?: DiscordProgress
+  recovery?: { paused: boolean; status: keyof typeof reissueStatus | null; at: string | null }
   card?: StudentCard & { issue: string | null; checkedAt: string | null }
   welcome?: { status: keyof typeof welcomeStatus; issue: string | null; at: string | null }
 }
@@ -82,6 +86,7 @@ const registrationFilters: Record<string, (row: Registration) => boolean> = {
   '전체': () => true,
   '확인 필요': row => row.rosterState === 'review' || row.lms?.status === 'review' ||
     ['review', 'expired', 'invite_expired'].includes(row.discord?.status ?? '') ||
+    row.recovery?.status === 'review' ||
     row.card?.status === 'review' || row.card?.shipping === 'incomplete' || !!row.card?.issue || row.welcome?.status === 'review',
   '학생카드 미제출': row => row.card?.status === 'missing',
   '카드 조회 대기': row => row.card?.status === 'waiting',
@@ -115,6 +120,7 @@ interface Board {
   billing?: FirstBill[]
   discordUnavailable?: boolean
   followupUnavailable?: boolean
+  recoveryUnavailable?: boolean
 }
 
 interface Confirmation {
@@ -267,13 +273,40 @@ export default function RegularAdminPage() {
   const [uncertain, setUncertain] = useState(false)
   const [saving, setSaving] = useState(false)
   const submitting = useRef(false)
-  const paused = !!confirmation || saving || !!linkTarget
+  const [changingRecovery, setChangingRecovery] = useState(false)
+  const [recoveryError, setRecoveryError] = useState('')
+  const paused = !!confirmation || saving || !!linkTarget || changingRecovery
   const savedId = saved?.id
 
   const cancelRead = useCallback(() => {
     activeRead.current?.abort()
     activeRead.current = null
   }, [])
+
+  async function changeRecovery(row: Registration) {
+    if (paused || !row.recovery) return
+    const stop = !row.recovery.paused
+    const notice = stop
+      ? '홈페이지의 디스코드 연결과 재발급을 중지할까요? 기존 전용 링크와 접속 세션이 만료됩니다. 디스코드 역할 회수와 방 정리는 별도로 진행해 주세요.'
+      : '수강 및 계정 상태를 확인하셨나요? 연결과 재발급을 다시 허용합니다. 만료된 문자 링크는 복원되지 않습니다.'
+    if (!window.confirm(row.studentName + ' · ' + row.studentKey + ' · ' + row.classLabel + '\n' + notice)) return
+    cancelRead()
+    setChangingRecovery(true)
+    setRecoveryError('')
+    try {
+      const response = await fetch(endpoint + '/discord', {
+        method: 'PATCH', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ registrationId: row.id, studentKey: row.studentKey, paused: stop }),
+      })
+      const result = await response.json()
+      if (!response.ok || result.paused !== stop)
+        setRecoveryError(result?.error || '디스코드 연결 상태를 확인해 주세요.')
+    } catch {
+      setRecoveryError('변경 결과를 확인하지 못했습니다. 명단을 다시 확인해 주세요.')
+    } finally {
+      setChangingRecovery(false)
+    }
+  }
 
   const refresh = useCallback(async () => {
     if (paused || submitting.current || activeRead.current) return
@@ -557,6 +590,8 @@ export default function RegularAdminPage() {
           <h2 id="recent-title">최근 등록 내역</h2>
           {lmsReviews > 0 && <p data-lms="review">대치온 확인 필요 {lmsReviews}건</p>}
           {board.discordUnavailable && <p role="alert">디스코드 연결 상태를 조회하지 못했습니다. 설정과 명단 연결을 확인해 주세요.</p>}
+          {board.recoveryUnavailable && <p role="alert">디스코드 이어하기와 재발급 상태를 조회하지 못했습니다.</p>}
+          {recoveryError && <p role="alert">{recoveryError}</p>}
           {discordReviews > 0 && <p data-discord="review">디스코드 확인 필요 {discordReviews}건</p>}
           {board.followupUnavailable && <p role="alert">학생카드와 첫 안내 문자 상태를 조회하지 못했습니다. 재작성이나 재발송을 요청하기 전에 기존 기록을 대조해 주세요.</p>}
           {!board.registrations.length ? <p>저장된 등록 내역이 없습니다.</p> : <>
@@ -584,6 +619,7 @@ export default function RegularAdminPage() {
                       {item.discord?.roomId && <p>개인관리방 ID <code>{item.discord.roomId}</code></p>}
                       {item.card?.checkedAt && <p>카드 조회 · {checkedTime(item.card.checkedAt)}</p>}
                       {item.welcome?.at && <p>첫 안내 문자 · {checkedTime(item.welcome.at)}</p>}
+                      {item.recovery?.at && <p>최근 재발급 요청 · {checkedTime(item.recovery.at)}</p>}
                     </details>
                   </div>
                   <div>
@@ -591,6 +627,7 @@ export default function RegularAdminPage() {
                     <p data-sheet={item.rosterState}>시트 {sheetStatus[item.rosterState]}</p>
                     {item.lms && <p data-lms={item.lms.status}>{lmsSummary(item.lms)}</p>}
                     {item.discord && <p data-discord={item.discord.status}>디스코드 {discordStatus[item.discord.status]}</p>}
+                    {item.recovery?.paused && <p data-discord="expired">디스코드 연결 중지됨</p>}
                   </div>
                   <div>
                     {item.card && <>
@@ -598,9 +635,14 @@ export default function RegularAdminPage() {
                       <p data-shipping={item.card.shipping}>교재 {textbookLabel(item.card)}</p>
                     </>}
                     {item.welcome && <p data-welcome={item.welcome.status}>첫 안내 문자 {welcomeStatus[item.welcome.status]}</p>}
-                    {item.discord?.canIssue && <button type="button" className="link-button" disabled={paused || !!loadError}
+                    {item.recovery?.status && <p data-welcome={item.recovery.status}>링크 재발급 문자 {reissueStatus[item.recovery.status]}</p>}
+                    {item.discord?.canIssue && !item.recovery?.paused && <button type="button" className="link-button" disabled={paused || !!loadError || item.recovery?.status === 'sending'}
                       onClick={() => { cancelRead(); setLinkTarget(item) }}>
                       전용 링크 {reissueLink(item.discord) ? '재발급' : '발급'}
+                    </button>}
+                    {item.recovery && <button type="button" className="link-button" disabled={paused || !!loadError}
+                      onClick={() => changeRecovery(item)}>
+                      디스코드 연결 {item.recovery.paused ? '다시 허용' : '중지'}
                     </button>}
                   </div>
                   {item.lms?.issue && <p className="issue" data-lms={item.lms.status}>대치온 · {item.lms.issue}</p>}

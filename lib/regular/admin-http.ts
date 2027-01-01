@@ -5,11 +5,13 @@ import { z } from 'zod'
 import { DiscordFlowError } from './discord-contract'
 import { issueDiscord, requireRoster, withDiscordBoard } from './discord-store'
 import { withFollowupBoard } from './followup'
+import { setRecoveryPaused, withRecoveryBoard } from './recovery-admin'
 
 export interface AdminPorts {
   enabled:boolean
   discordSheet?:string
   followup?:boolean
+  recovery?:boolean
   rosterSheet?:string
   origin:string
   authed():Promise<boolean>
@@ -66,7 +68,7 @@ export async function regularAdmin(request:Request,ports:AdminPorts) {
       const board=await adminBoard(db)
       if (!ports.discordSheet && !ports.followup) return board
       let registrations:Record<string,unknown>[]=board.registrations
-      const flags:{discordUnavailable?:boolean;followupUnavailable?:boolean}={}
+      const flags:{discordUnavailable?:boolean;followupUnavailable?:boolean;recoveryUnavailable?:boolean}={}
       try {
         await requireRoster(db,ports.discordSheet??ports.rosterSheet)
       } catch {
@@ -80,6 +82,10 @@ export async function regularAdmin(request:Request,ports:AdminPorts) {
       if (ports.followup) {
         try {registrations=await withFollowupBoard(db,registrations)}
         catch {flags.followupUnavailable=true}
+      }
+      if (ports.discordSheet && ports.recovery) {
+        try {registrations=await withRecoveryBoard(db,registrations)}
+        catch {flags.recoveryUnavailable=true}
       }
       return {...board,...flags,registrations}
     }))
@@ -101,16 +107,28 @@ export async function regularAdmin(request:Request,ports:AdminPorts) {
 const linkRequest=z.strictObject({
   registrationId:z.uuidv4(),studentKey:z.string().regex(/^R27-\d{3,10}$/),reissue:z.boolean(),
 })
+const pauseRequest=linkRequest.omit({reissue:true}).extend({paused:z.boolean()})
 
 export async function regularDiscordAdmin(request:Request,ports:AdminPorts) {
   try {
     if (!ports.enabled || !ports.discordSheet || !ports.origin.startsWith('https://'))
       return error('디스코드 연결을 준비 중입니다.',404)
     if (!await ports.authed()) return error('관리자 로그인이 필요합니다.',401)
-    if (request.method!=='POST') return error('지원하지 않는 요청입니다.',405)
+    if (request.method!=='POST' && !(request.method==='PATCH' && ports.recovery))
+      return error('지원하지 않는 요청입니다.',405)
     if (!sameSite(request,ports.origin)) return error('요청 출처를 확인할 수 없습니다.',403)
     const body=await readRegularBody(request)
     if ('failure' in body) return body.failure
+    if (request.method==='PATCH') {
+      const input=pauseRequest.safeParse(body.data)
+      if (!input.success) return error('학생과 연결 상태를 다시 확인해 주세요.',400)
+      const {registrationId,studentKey,paused}=input.data
+      await ports.run(async db=>{
+        await requireRoster(db,ports.discordSheet)
+        await setRecoveryPaused(db,registrationId,studentKey,paused)
+      })
+      return json({paused})
+    }
     const data=linkRequest.safeParse(body.data)
     if (!data.success) return error('등록 번호와 학생 관리번호를 확인해 주세요.',400)
     const {registrationId,studentKey,reissue}=data.data
@@ -120,6 +138,11 @@ export async function regularDiscordAdmin(request:Request,ports:AdminPorts) {
     })
     return json({url:ports.origin+'/regular/discord#link='+link.token,expiresAt:link.expiresAt},201)
   } catch (e) {
+    if (request.method==='PATCH') {
+      if (e instanceof DiscordFlowError && e.code==='conflict')
+        return error('문자 발송이나 디스코드 처리가 진행 중입니다. 잠시 후 다시 확인해 주세요.',409)
+      return error('연결 상태를 변경하지 못했습니다. 명단을 새로고침해 주세요.',e instanceof DiscordFlowError?409:503)
+    }
     if (e instanceof DiscordFlowError && e.code==='conflict')
       return error('이미 발급 상태가 변경됐습니다. 등록 내역을 새로고침해 주세요.',409)
     if (e instanceof DiscordFlowError && e.code==='invalid')

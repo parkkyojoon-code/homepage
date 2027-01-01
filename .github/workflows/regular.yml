@@ -62,6 +62,7 @@ jobs:
           grep -F '"studentSessions":2' qa.log
           grep -F '"duplicateSends":0' qa.log
           grep -F '"studentRecovery":true' qa.log
+          grep -F '"mockReissue":1' qa.log
   worker-image:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
@@ -106,6 +107,9 @@ jobs:
           REGULAR27_LMS_ENABLED: 'false'
           REGULAR27_LMS_LOOP_ENABLED: 'false'
           REGULAR27_DISCORD_ENABLED: 'false'
+          REGULAR27_DISCORD_RECOVERY_ENABLED: 'false'
+          REGULAR27_DISCORD_REISSUE_ENABLED: 'false'
+          REGULAR27_DISCORD_REISSUE_LOOP_ENABLED: 'false'
           REGULAR27_DISCORD_BOT_ENABLED: 'false'
           REGULAR27_DISCORD_LOOP_ENABLED: 'false'
           REGULAR27_FOLLOWUP_ENABLED: 'false'

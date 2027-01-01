@@ -31,7 +31,7 @@ export async function withFollowupBoard(db:LedgerClient,registrations:Row[]) {
           reasons[String(info.reason)]??null},
       welcome:{status:info.delivery,at:date(info.finished_at??info.reserved_at),
         issue:info.delivery==='review'?'솔라피 접수 여부와 학생 수신 여부를 확인해 주세요. 자동 재발송하지 않습니다.':
-          Number(info.generation)>1?'전용 링크가 재발급되었습니다. 새 링크의 전달 여부를 확인해 주세요.':null}}
+          Number(info.generation)>1?'첫 안내 링크가 만료되거나 재발급되었습니다. 현재 연결 상태를 확인해 주세요.':null}}
   })
 }
 

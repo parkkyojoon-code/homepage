@@ -28,7 +28,7 @@ function textFor(settings:Settings,token:string,online:boolean) {
     '',
     '디스코드 연결과 대치온 등록 상태 확인',
     settings.origin+'/regular/discord#link='+token,
-    '학생 본인만 48시간 안에 열어 주세요. 다른 사람에게 전달하지 마세요.',
+    '학생 본인만 48시간 안에 계정 연결을 확정해 주세요. 다른 사람에게 전달하지 마세요.',
     '',
     '학생카드 작성, 대치온 이용, 과제 제출 및 첨삭 안내',
     settings.notionUrl,
