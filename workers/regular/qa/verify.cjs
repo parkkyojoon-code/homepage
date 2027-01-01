@@ -5,6 +5,7 @@
 const fs = require('node:fs')
 const assert = require('node:assert/strict')
 const {randomUUID} = require('node:crypto')
+const {setTimeout:sleep} = require('node:timers/promises')
 const {fixture,target} = require('../../../.regular-build/tests/regular-fixture.js')
 const {seedJanuary} = require('../../../.regular-build/lib/regular/worker.js')
 const {makeOperon} = require('../../../.regular-build/lib/regular/operon.js')
@@ -32,7 +33,8 @@ function getOnly(file,token) {
   }}
 }
 
-async function exercise(db,source,api,expectedDb=dbName) {
+async function exercise(db,source,api,expectedDb=dbName,watchSubmission=false) {
+  if (watchSubmission && !source) throw Error('missing source')
   phase = 'migrations'
   for (const file of migrations) {
     const sql = fs.readFileSync(__dirname+'/../../../db/regular/'+file+'.sql','utf8')
@@ -72,14 +74,19 @@ async function exercise(db,source,api,expectedDb=dbName) {
     assert.equal(response.status,200)
     const rows=(await response.json()).registrations
     assert.equal(rows.length,2)
-    return rows.map(r=>r.card.status+'/'+r.card.shipping).sort()
+    return [selected,registration].map(({studentKey})=>{
+      const row=rows.find(r=>r.studentKey===studentKey)
+      assert.ok(row)
+      if (studentKey===selected.studentKey) assert.equal(row.id,id)
+      return row.card.status+'/'+row.card.shipping
+    })
   }
   phase='card-status'
   await syncCards(db,target.spreadsheetId,async()=>new Map([
     [registration.studentKey,{status:'submitted',shipping:'pickup',reason:null}],
     [selected.studentKey,{status:'submitted',shipping:'provided',reason:null}],
   ]))
-  assert.deepEqual(await board(),['submitted/pickup','submitted/provided'])
+  assert.deepEqual(await board(),['submitted/provided','submitted/pickup'])
   await assert.rejects(syncCards(db,target.spreadsheetId,async()=>{throw Error('fixture')}),/CARD_SYNC_UNCONFIRMED/)
   assert.deepEqual(await board(),['waiting/pending','waiting/pickup'])
   if (!source) {
@@ -100,6 +107,39 @@ async function exercise(db,source,api,expectedDb=dbName) {
   assert.equal((await run(['cards','check',expectedDb],env,deps)).cards,'config_checked')
   assert.equal((await run(['cards','once',expectedDb],env,deps)).cards,'checked')
   assert.deepEqual(await board(),['missing/pending','missing/pickup'])
+  if (watchSubmission) {
+    // Observe the real worker on this same disposable DB. No writes to Sheets.
+    phase='submission-watch'
+    const stop=new AbortController()
+    const deadline=Date.now()+600000
+    let passes=0, consecutive=0
+    await run(['cards','worker',expectedDb],{...env,REGULAR27_CARD_LOOP_ENABLED:'true'},{
+      ...deps,signal:stop.signal,async pause(delay) {
+        assert.equal(delay,120000)
+        const [online,onsite]=await board()
+        assert.equal(onsite,'missing/pickup')
+        if (++passes===1) {
+          assert.equal(online,'missing/pending')
+          console.log(JSON.stringify({cardQA:'ready',online,onsite}))
+        }
+        if (online==='submitted/provided') {
+          if (++consecutive===2) return stop.abort()
+        } else {
+          assert.equal(online,'missing/pending')
+          assert.equal(consecutive,0)
+        }
+        assert.ok(Date.now()<deadline && passes<60)
+        await sleep(10000)
+      },
+    })
+    assert.equal(consecutive,2)
+    const {cards:after}=await run(['cards','verify'],env,deps)
+    assert.equal(after.prior,cards.prior)
+    assert.equal(after.needsReview,cards.needsReview)
+    assert.ok(after.current>cards.current)
+    return {source:'read-only',...after,cardQA:'passed',online:'submitted/provided',
+      onsite:'missing/pickup',passes,consecutive}
+  }
   return {source:'read-only',checkedColumns:cards.checkedColumns,prior:cards.prior,current:cards.current,needsReview:cards.needsReview}
 }
 
@@ -123,7 +163,8 @@ async function main() {
     const row=(await client.query('SELECT current_database() AS db,inet_server_addr() AS remote')).rows[0]
     assert.equal(row.db,dbName)
     assert.equal(row.remote,null)
-    const result=await exercise(client,config,config?getOnly(config.spreadsheetId,data.token):null)
+    const result=await exercise(client,config,config?getOnly(config.spreadsheetId,data.token):null,
+      dbName,data?.watchSubmission===true)
     console.log(JSON.stringify({regular27:'ok',migrations:5,syntheticRoster:7,syntheticRegistrations:2,adminRecovery:true,...result}))
   } finally {await client.end()}
 }
