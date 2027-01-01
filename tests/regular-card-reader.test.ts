@@ -182,6 +182,23 @@ test('홈페이지의 새 현강 ID는 등록 반과 지역이 하나로 일치�
   assert.deepEqual(mapped.classAnswers, { web: ['온라인 수강생'] })
 })
 
+test('오페론 현강 네 곳은 학생카드의 해당 지역 한 곳만 일치할 때 대조를 통과한다', async () => {
+  const campusAnswers = { 대치: ['서울 대치'], 송도: ['인천 송도'], 부산: ['부산 센텀'], 일산: ['경기 일산'] }
+  const mapped = cardConfig({ ...config, classAnswers: { online: ['온라인 수강생'] }, campusAnswers })
+  const sections = Object.keys(campusAnswers).map((campus, i) => ({
+    classId: 'campus-' + i, campus, mode: 'offline', schedule: '미정 · 미정', enabled: true,
+  }))
+  for (const section of sections) {
+    const registered = { ...onsite, classId: section.classId, classLabel: section.campus + ' · ' + section.schedule }
+    for (const [campus, [answer]] of Object.entries(campusAnswers)) {
+      const { api } = fixture([{ ...second, class: answer }])
+      const card = (await readCards(api, mapped, [registered], sections)).get(onsite.studentKey)
+      if (section.campus === campus) assert.deepEqual(card, { status: 'submitted', shipping: 'pickup', reason: null })
+      else assert.equal(card?.reason, 'class')
+    }
+  }
+})
+
 test('exact class labels only, including when two classes share one answer', async () => {
   for (const answer of ['실습반', '온라인 수강생 (기타)', '실습반, 온라인 수강생', null]) {
     assert.deepEqual(await check([{ ...response, class: answer }]), { status: 'review', reason: 'class', shipping: 'pending' })
