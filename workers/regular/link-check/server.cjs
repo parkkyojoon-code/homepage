@@ -1,7 +1,17 @@
 /* eslint-disable @typescript-eslint/no-require-imports -- Disposable Railway service. */
 'use strict'
 const {createServer}=require('node:http')
-const {settings}=require('./config.cjs')
+
+// Strip dispatch credentials in the web process before loading application
+// modules. The separate operator process retains its own environment.
+function prepareWebEnvironment(env) {
+  for (const key of Object.keys(env)) {
+    if (/^(SOLAPI_|REGULAR27_(?:ALIMTALK|QA|DISCORD_BOT)_|PG|DATABASE_URL|DAECHION_|DISCORD_BOT)/i.test(key))
+      delete env[key]
+  }
+  const {settings}=require('./config.cjs')
+  Object.assign(env,settings(env))
+}
 
 // No admin, application, webhook or send endpoints. Compare raw paths before
 // Next normalizes encoded separators, dot segments or unexpected hostnames.
@@ -14,11 +24,9 @@ function allowed(method,url) {
 }
 
 async function start() {
+  prepareWebEnvironment(process.env)
   const host=process.env.RAILWAY_PUBLIC_DOMAIN
   const port=Number(process.env.PORT||8080)
-  for (const key of Object.keys(process.env))
-    if (/^(SOLAPI_|REGULAR27_QA_|PG|DATABASE_URL|DAECHION_|DISCORD_BOT)/.test(key)) delete process.env[key]
-  Object.assign(process.env,settings(process.env))
   const app=require('next')({dev:false,hostname:'0.0.0.0',port})
   await app.prepare()
   const handle=app.getRequestHandler()
@@ -35,4 +43,4 @@ async function start() {
   }).listen(port,'0.0.0.0',()=>console.log('LINK_CHECK_WEB_READY'))
 }
 if (require.main===module) start().catch(()=>{console.error('LINK_CHECK_WEB_FAILED');process.exitCode=1})
-module.exports={allowed}
+module.exports={allowed,prepareWebEnvironment}

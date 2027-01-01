@@ -6,19 +6,24 @@ import {checkRosterHeaders,januaryRoster,publishRoster,type RosterEntry,type Ros
 
 export async function seedJanuary(db:LedgerClient,api:SheetsApi,target:RosterTarget) {
   const entries=await januaryRoster(api,target)
-  return transaction(db,async()=>{
-    const existing=await db.query('SELECT roster_imported_at FROM regular27.intake WHERE singleton FOR UPDATE')
-    if(existing.rows.length!==1||existing.rows[0].roster_imported_at ||
-       (await db.query('SELECT 1 FROM regular27.students LIMIT 1')).rows.length)
-      throw new Error('INITIAL_ROSTER_ALREADY_IMPORTED')
-    for(const entry of entries){
-      await db.query(`INSERT INTO regular27.students(student_key,name,student_phone,guardian_phone,preexisting)
-        VALUES ($1,$2,$3,$4,true)`,[entry.studentKey,entry.name,entry.studentPhone,entry.guardianPhone])
-    }
-    await db.query('UPDATE regular27.intake SET roster_imported_at=now(),roster_file=$1,master_gid=$2,january_gid=$3 WHERE singleton',
-      [target.spreadsheetId,target.masterGid,target.monthGid])
-    return {imported:entries.length,missingStudentPhone:entries.filter(e=>!e.studentPhone).length}
-  })
+  return transaction(db,()=>insertJanuary(db,entries,target))
+}
+
+// Called inside the seed transaction or the atomic first-time installation.
+export async function insertJanuary(db:LedgerClient,entries:Awaited<ReturnType<typeof januaryRoster>>,target:RosterTarget) {
+  if(entries.length!==7 || entries.some((entry,index)=>entry.studentKey!=='R27-00'+(index+1)))
+    throw new Error('INVALID_INITIAL_ROSTER')
+  const existing=await db.query('SELECT roster_imported_at FROM regular27.intake WHERE singleton FOR UPDATE')
+  if(existing.rows.length!==1||existing.rows[0].roster_imported_at ||
+     (await db.query('SELECT 1 FROM regular27.students LIMIT 1')).rows.length)
+    throw new Error('INITIAL_ROSTER_ALREADY_IMPORTED')
+  for(const entry of entries){
+    await db.query(`INSERT INTO regular27.students(student_key,name,student_phone,guardian_phone,preexisting)
+      VALUES ($1,$2,$3,$4,true)`,[entry.studentKey,entry.name,entry.studentPhone,entry.guardianPhone])
+  }
+  await db.query('UPDATE regular27.intake SET roster_imported_at=now(),roster_file=$1,master_gid=$2,january_gid=$3 WHERE singleton',
+    [target.spreadsheetId,target.masterGid,target.monthGid])
+  return {imported:entries.length,missingStudentPhone:entries.filter(e=>!e.studentPhone).length}
 }
 
 type Job=RosterEntry & {attempts:number}

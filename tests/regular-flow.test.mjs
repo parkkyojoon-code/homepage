@@ -43,6 +43,30 @@ test('disabled, foreign origin and malformed requests do not touch the ledger',a
   }
 })
 
+test('첫 수강월이 시트 날짜인 1월 7명만 처음 한 번 가져오고, 잘못된 월이 섞이면 전부 보류한다',async t=>{
+  const db=new PGlite()
+  t.after(()=>db.close())
+  await db.exec(readFileSync(new URL('../db/regular/001_initial.sql',import.meta.url),'utf8'))
+  const f=seeded()
+  for (const row of f.all.slice(1)) row[4]=46388
+  const seed=()=>seedJanuary(db,f.api,target)
+  for(const invalid of [46387.9999,46419,0,'46388',' 46388 ','2027년 2월','',null,true]){
+    f.all[7][4]=invalid
+    await assert.rejects(seed(),/INVALID_INITIAL_ROSTER/)
+  }
+  f.all[7][4]=46388
+  f.month.push(['R27-008','추가 행'])
+  await assert.rejects(seed(),/INVALID_INITIAL_ROSTER/)
+  f.month.pop()
+  assert.equal((await db.query('SELECT count(*)::int n FROM regular27.students')).rows[0].n,0)
+  assert.deepEqual(await seed(),{imported:7,missingStudentPhone:1})
+  f.all[1][4]='2027년 1월'
+  f.all[7][4]=46418.9999
+  await assert.rejects(seed(),/ALREADY_IMPORTED/)
+  assert.equal((await db.query('SELECT count(*)::int n FROM regular27.students WHERE preexisting')).rows[0].n,7)
+  assert.equal(f.writes.length,0)
+})
+
 test('first signups use an isolated roster; no hidden duplicate after lost reply or worker restart',async t=>{
   const db=new PGlite()
   t.after(()=>db.close())

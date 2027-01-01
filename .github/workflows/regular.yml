@@ -33,6 +33,7 @@ on:
       - 'scripts/regular-billing.cjs'
       - 'scripts/regular-lms.cjs'
       - 'scripts/regular-discord.cjs'
+      - 'scripts/regular-discord-setup.cjs'
       - 'scripts/regular-followup.cjs'
       - 'lib/daechion/ready-message.ts'
       - 'workers/regular/**'

@@ -74,6 +74,26 @@ test('reuses a matching existing master only, leaving staff columns and the prev
   assert.equal(f.writes[0].find(x => x.appendCells)?.appendCells?.sheetId, target.monthGid)
 })
 
+test('재시도 시 첫 수강월이 같은 시트 날짜만 인정하고 다른 월이나 숫자 문자열은 덮어쓰지 않는다', async () => {
+  const f = fixture()
+  f.info[1].title = '2027년 2월'
+  const publish = () => f.publish({month:'2027-02'})
+  f.flags.lostReply = true
+  await assert.rejects(publish(), {message:'REGULAR_ROSTER_WRITE_UNCONFIRMED'})
+  f.flags.lostReply = false
+  for (const valid of ['2027년 2월', 46419, 46446.9999]) {
+    f.all[1][4] = valid
+    assert.equal(await publish(), 'synced')
+  }
+  for (const invalid of ['2027년 1월', '46419', 46418.9999, 46447, '']) {
+    f.all[1][4] = invalid
+    assert.equal(await publish(), 'review')
+  }
+  assert.equal(f.writes.length, 1)
+  assert.equal(f.all.length, 2)
+  assert.equal(f.month.length, 2)
+})
+
 test('a lost response never publishes a second copy; an altered or missing monthly row is held', async () => {
   const f = fixture()
   f.flags.lostReply = true

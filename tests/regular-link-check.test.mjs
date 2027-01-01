@@ -1,10 +1,25 @@
 import assert from 'node:assert/strict'
 import { it } from 'node:test'
 import { settings } from '../workers/regular/link-check/config.cjs'
-import { allowed } from '../workers/regular/link-check/server.cjs'
+import { allowed, prepareWebEnvironment } from '../workers/regular/link-check/server.cjs'
 import { operate } from '../workers/regular/link-check/operator.cjs'
 
 const env={RAILWAY_SERVICE_NAME:'regular27-link-check',RAILWAY_PUBLIC_DOMAIN:'example-check.up.railway.app'}
+it('검수 웹에서 알림톡·문자·봇 발송 설정을 제거하고 로그인 복귀와 재발급 요청만 유지한다',()=>{
+  const login={REGULAR27_DISCORD_CLIENT_ID:'fixture-app',REGULAR27_DISCORD_CLIENT_SECRET:'fixture-secret',
+    REGULAR27_WELCOME_GUIDE_REVIEWED:'true',REGULAR27_WELCOME_NOTION_URL:'https://example.test/guide',
+    REGULAR27_CARD_URL:'https://example.test/card'}
+  const fields=['SOLAPI_API_KEY','SOLAPI_API_SECRET','SOLAPI_SENDER','SOLAPI_FUTURE_KEY',
+    'REGULAR27_ALIMTALK_PF_ID','REGULAR27_ALIMTALK_ONLINE_TEMPLATE_ID','REGULAR27_ALIMTALK_OFFLINE_TEMPLATE_ID',
+    'REGULAR27_ALIMTALK_REISSUE_TEMPLATE_ID','REGULAR27_ALIMTALK_FUTURE_KEY','regular27_alimtalk_test',
+    'REGULAR27_DISCORD_BOT_TOKEN','REGULAR27_QA_PHONE','PGPASSWORD','DATABASE_URL','DAECHION_API_KEY']
+  const web={...env,...login,...Object.fromEntries(fields.map(key=>[key,'fixture'])),REGULAR27_DISCORD_LOGIN_ONLY:'false'}
+  prepareWebEnvironment(web)
+  assert.deepEqual(web,{...env,...login,...settings(env)})
+  assert.equal(web.REGULAR27_DISCORD_LOGIN_ONLY,'true')
+  assert.equal(web.REGULAR27_DISCORD_REISSUE_ENABLED,'true')
+})
+
 it('검수 웹은 고정된 소켓과 공개 경로만 사용한다',()=>{
   assert.throws(()=>settings({...env,RAILWAY_SERVICE_NAME:'homepage'}))
   assert.throws(()=>settings({...env,RAILWAY_PUBLIC_DOMAIN:'pkjmath.com'}))

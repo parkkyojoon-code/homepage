@@ -124,6 +124,46 @@ describe('정규반 디스코드 입장과 개인관리방',()=>{
     return cfg
   }
 
+  it('디스코드 작업자는 연결 토큰이나 초대 코드 조회 권한 없이 발급·대기·입장 처리를 마친다',async()=>{
+    await connect(await onsite())
+    const claims=[]
+    const limited={async query(sql,values){
+      const result=await db.query(sql,values)
+      if (result.rows[0]?.student_key) claims.push(Object.keys(result.rows[0]).sort())
+      return result
+    }}
+    await db.exec('BEGIN')
+    try {
+      await db.exec(`
+        CREATE ROLE qa_discord_worker NOLOGIN;
+        GRANT USAGE ON SCHEMA regular27 TO qa_discord_worker;
+        GRANT SELECT (registration_id,student_key,class_id,class_label)
+          ON regular27.discord_eligible TO qa_discord_worker;
+        GRANT SELECT (id,section) ON regular27.registrations TO qa_discord_worker;
+        GRANT SELECT (registration_id,discord_id,bound_at,state,guild_id,role_id,category_id,
+          invite_until,invite_requested,role_started,room_started,room_id,next_try,failures,lease,lease_until),
+          UPDATE (state,issue,guild_id,role_id,category_id,invite_code,invite_until,invite_requested,
+          role_started,room_started,room_id,ready_at,next_try,failures,lease,lease_until)
+          ON regular27.discord_links TO qa_discord_worker;
+        SET LOCAL ROLE qa_discord_worker`)
+      const step=()=>runNextDiscord(limited,config,()=>bot,scope)
+      assert.equal(await step(),'invite')
+      await due()
+      assert.equal(await step(),'invite')
+      assert.equal(bot.invites,1)
+      await due()
+      bot.status='member'
+      assert.equal(await step(),'ready')
+      assert.deepEqual([bot.roles,bot.rooms],[1,1])
+      const allowed=['registration_id','discord_id','state','guild_id','role_id','category_id','invite_requested',
+        'role_started','room_started','room_id','failures','student_key','class_id','class_label','section',
+        'active_invite','recent'].sort()
+      assert.deepEqual(claims,[allowed,allowed,allowed])
+    } finally {
+      await db.exec('ROLLBACK')
+    }
+  })
+
   it('현장 등록 당시의 캠퍼스로 역할과 방을 결정하고 이후 판매 반 변경은 따라가지 않는다',async()=>{
     const cfg=campusConfig()
     const reg=await onsite()

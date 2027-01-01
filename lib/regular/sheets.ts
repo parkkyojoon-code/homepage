@@ -153,6 +153,15 @@ function append(marker: Marker, cells: unknown[]) {
 }
 const clean = (value: Row[number]) => String(value ?? '').trim().normalize('NFC').replace(/\s+/g, ' ')
 const mobile = (value: Row[number]) => clean(value).replace(/[ .()-]/g, '').replace(/^\+?8210/, '010').replace(/^10(?=\d{8}$)/, '010')
+// UNFORMATTED_VALUE returns a Sheets date as days since 1899-12-30. Compare
+// calendar boundaries directly so fractional days cannot round into another month.
+function matchesRosterMonth(value: Row[number], month: string) {
+  if (typeof value !== 'number') return typeof value === 'string' && clean(value) === monthTitle(month)
+  const [year, monthNumber] = month.split('-').map(Number)
+  const start = (index: number) => (Date.UTC(year, index, 1) - Date.UTC(1899, 11, 30)) / 86400000
+  return value >= start(monthNumber - 1) && value < start(monthNumber)
+}
+
 // Seed only the seven January identities. No card responses, addresses or financial claims.
 export async function januaryRoster(api:SheetsApi, target:RosterTarget) {
   if (!targetSchema.safeParse(target).success) throw new Error('INVALID_INITIAL_ROSTER')
@@ -167,7 +176,7 @@ export async function januaryRoster(api:SheetsApi, target:RosterTarget) {
     const person=master.find(r=>r[0]===studentKey)
     const registered=monthly.find(r=>r[0]===studentKey)
     if(!person||!registered||!clean(person[1])||clean(registered[1])!==clean(person[1])||
-      clean(person[1]).length>80||clean(person[4])!=='2027년 1월')throw new Error('INVALID_INITIAL_ROSTER')
+      clean(person[1]).length>80||!matchesRosterMonth(person[4],'2027-01'))throw new Error('INVALID_INITIAL_ROSTER')
     const studentPhone=mobile(person[2])||null, guardianPhone=mobile(person[3])||null
     if(!studentPhone&&!guardianPhone)throw new Error('INVALID_INITIAL_ROSTER')
     for(const n of new Set([studentPhone,guardianPhone])) {
@@ -191,6 +200,7 @@ function decide(data: Snapshot, t: RosterTarget, e: RosterEntry) {
   if (people.length > 1 || months.length > 1) return 'review'
   const person = people[0]
   if (person && (person[0] !== e.studentKey || clean(person[1]) !== clean(e.studentName) ||
+      !matchesRosterMonth(person[4], e.month) ||
       mobile(person[2]) !== e.studentPhone || (e.guardianPhone && mobile(person[3]) !== e.guardianPhone))) return 'review'
   const contacts = new Set([e.studentPhone, e.guardianPhone, person && mobile(person[3])].filter(Boolean))
   for (const r of data.master) {

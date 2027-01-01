@@ -79,7 +79,9 @@ async function claim(db:DB,scope:DiscordScope) {
     ORDER BY d.next_try,d.registration_id LIMIT 1 FOR UPDATE OF d SKIP LOCKED)
     UPDATE regular27.discord_links d SET lease=$5,lease_until=now()+interval '3 minutes'
     FROM candidate c WHERE d.registration_id=c.registration_id
-    RETURNING d.*,c.student_key,c.class_id,c.class_label,c.section,
+    RETURNING d.registration_id,d.discord_id,d.state,d.guild_id,d.role_id,d.category_id,
+      d.invite_requested,d.role_started,d.room_started,d.room_id,d.failures,
+      c.student_key,c.class_id,c.class_label,c.section,
       d.invite_until>now() AS active_invite,d.bound_at>now()-interval '24 hours' AS recent`,
     ['registrationId' in scope?scope.registrationId:null,'studentKey' in scope?scope.studentKey:null,
       'discordId' in scope?scope.discordId:null,'from' in scope?scope.from:null,lease])
@@ -150,11 +152,11 @@ async function provision(job:Job,cfg:DiscordSettings,makeProvider:Provider):Prom
           expiry<=Date.now() || expiry>Date.now()+900000) throw new DiscordProviderError('invite')
       await save(`invite_code=$5,invite_until=$6,issue=NULL,failures=0,
         next_try=now()+interval '20 seconds'`,[invite.code,invite.expiresAt],true)
+    } else if (row.active_invite) {
+      // Leave an existing invite untouched. Its code is write-only for this worker.
+      await save(`state='invite',issue=NULL,failures=0,next_try=now()+interval '30 seconds'`,[],true)
     } else {
-      await save(`state='invite',issue=NULL,failures=0,
-        invite_code=CASE WHEN invite_until>now() THEN invite_code END,
-        invite_until=CASE WHEN invite_until>now() THEN invite_until END,
-        next_try=CASE WHEN invite_until>now() THEN now()+interval '30 seconds' END`,[],true)
+      await save(`state='invite',issue=NULL,failures=0,invite_code=NULL,invite_until=NULL,next_try=NULL`,[],true)
     }
     return 'invite'
   }
