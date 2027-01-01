@@ -146,7 +146,7 @@ export async function saveOperon(db: LedgerClient, version: string | null, offer
   if ((current?.offer.revision ?? null) !== version) throw stale()
   if (current?.offer.webPublished) throw new OperonError('먼저 비공개로 전환해 주세요.', 409)
   const next = restore(offer)
-  if (publish !== offer.webPublished || (publish && (!current || current.tenantId !== next.tenantId ||
+  if (offer.hiddenFromRevision || publish !== offer.webPublished || (publish && (!current || current.tenantId !== next.tenantId ||
     !isDeepStrictEqual(next.settings, current.settings))))
     throw new OperonError('변경된 설정을 비공개로 저장한 뒤 공개해 주세요.', 409)
   const result = await db.query(
@@ -156,10 +156,13 @@ export async function saveOperon(db: LedgerClient, version: string | null, offer
 }
 
 // Hiding a class must remain possible during an LMS outage.
-export async function hideOperon(db: LedgerClient, version: string) {
+export async function hideOperon(db: LedgerClient, version: string, allowHiddenStaff = false) {
+  // Only this transition can authorize the last published settings for
+  // staff-only intake. Any subsequent save replaces the full JSON with a draft.
   const result = await db.query(
     "UPDATE regular27.intake SET offer=offer || $1::jsonb WHERE singleton AND offer->>'productId'=$2 AND offer->>'revision'=$3 AND offer->>'webPublished'='true' RETURNING singleton",
-    [JSON.stringify({ webPublished: false, revision: randomUUID() }), operonId, version])
+    [JSON.stringify({ webPublished: false, revision: randomUUID(),
+      ...(allowHiddenStaff && {hiddenFromRevision: version}) }), operonId, version])
   if (result.rows.length !== 1) throw stale()
 }
 

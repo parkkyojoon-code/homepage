@@ -29,7 +29,7 @@ describe('정규반 최초 등록 명단 작업자',()=>{
   },when)
   let dbName, f
   before(async()=>{
-    for(const file of ['001_initial.sql','002_billing.sql','003_lms.sql','004_discord.sql','005_welcome.sql','006_recovery.sql','007_admin_edits.sql'])
+    for(const file of ['001_initial.sql','002_billing.sql','003_lms.sql','004_discord.sql','005_welcome.sql','006_recovery.sql','007_admin_edits.sql','008_manual_lms.sql','009_external_paid.sql'])
       await db.exec(readFileSync(new URL('../db/regular/'+file,import.meta.url),'utf8'))
     dbName=(await rows('SELECT current_database() AS name'))[0].name
   })

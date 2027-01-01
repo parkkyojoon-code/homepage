@@ -20,7 +20,7 @@ const {runNextWelcome} = require('../../../.regular-build/lib/regular/welcome.js
 const {syncCards} = require('../../../.regular-build/lib/regular/cards.js')
 const dbName = 'regular27_qa'
 const origin = 'https://regular.example.test'
-const migrations = ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits']
+const migrations = ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits','008_manual_lms','009_external_paid']
 let phase = 'boot'
 
 function getOnly(file,token) {

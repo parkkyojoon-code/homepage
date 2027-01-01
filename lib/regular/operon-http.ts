@@ -64,7 +64,7 @@ export async function operonAdmin(request:Request, ports:SalePorts, lectures=fal
     if (request.method === 'PATCH') {
       const input=z.strictObject({version}).safeParse(body.data)
       if (!input.success) return error('저장된 설정을 다시 확인해 주세요.')
-      await ports.run(db=>hideOperon(db,input.data.version))
+      await ports.run(db=>hideOperon(db,input.data.version,ports.allowHiddenStaff))
     } else {
       const input = saveInput.safeParse(body.data)
       if (!input.success) return error('저장할 수업 설정을 확인해 주세요.')

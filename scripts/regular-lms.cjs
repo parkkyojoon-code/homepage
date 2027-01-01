@@ -50,7 +50,7 @@ async function monitored(access, action) {
   try {
     const result = await Promise.race([quarantine,action()])
     if (!access.isAvailable() || fatal(result)) throw Error(restart)
-    if (!['empty','pending','done','review','stale'].includes(result)) throw Error('INVALID_RESULT')
+    if (!['empty','pending','done','manual','review','stale'].includes(result)) throw Error('INVALID_RESULT')
     return result
   } catch (error) {
     if (!access.isAvailable() || fatal(error)) throw Error(restart)
@@ -80,7 +80,7 @@ async function run(args, env, deps = {}) {
   const ports = {tenantId:cfg.tenantId,api,access,payment:{accountId,read}}
   const ready = await checked(async (db,imported) => {
     await db.query('SELECT phase,account,bill_id,paid_at FROM regular27.bills LIMIT 0')
-    await db.query('SELECT registration_id,state FROM regular27.lms_jobs LIMIT 0')
+    await db.query('SELECT registration_id,state,manual_access FROM regular27.lms_jobs LIMIT 0')
     await db.query('SELECT registration_id,lecture_id,state FROM regular27.lms_grants LIMIT 0')
     await db.query('SELECT tenant_id,seed_fingerprint,state_ciphertext,revision,updated_at FROM daechion_automation.browser_sessions LIMIT 0')
     return imported

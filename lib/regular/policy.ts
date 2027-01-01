@@ -41,6 +41,7 @@ export function parseStudent(raw: unknown): RegularStudent {
 const reference = singleLine.trim().min(1).max(200)
 const evidence = z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('roster'), reference }),
+    z.strictObject({ kind: z.literal('external'), reference }),
     z.strictObject({
       kind: z.literal('receipt'), reference, amount: won,
       paidOn: z.iso.date().regex(/^[1-9]/),
@@ -49,6 +50,7 @@ const evidence = z.discriminatedUnion('kind', [
 const checkedBy = singleLine.trim().min(1).max(40)
 const onsiteSchema = z.strictObject({
   student: studentSchema, classId: id, checkedBy, evidence, noticePhone: phone.optional(),
+  manualAccess: z.boolean().optional(),
 })
 export type OnsiteRegistration = z.output<typeof onsiteSchema>
 export type OnsiteEvidence = OnsiteRegistration['evidence']
@@ -80,6 +82,7 @@ const offerSchema = z.strictObject({
   productId: id, year: z.number().int().min(1000).max(9999),
   revision: id, visible: z.literal(true),
   webPublished: z.boolean().optional(),
+  hiddenFromRevision: z.uuidv4().optional(),
   onlineTuition: won, offlineTuition: won, textbookFee: won,
   sections: z.array(sectionSchema).min(1),
 })

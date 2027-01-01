@@ -20,6 +20,7 @@ function handle(request:Request) {
     recovery:discord.recovery,
     rosterSheet:discord.sheetId,
     enabled:process.env.REGULAR27_ADMIN_ENABLED==='true',
+    allowHiddenStaff:process.env.REGULAR27_STAFF_HIDDEN_ENABLED==='true',
     origin:process.env.REGULAR27_ORIGIN??'',
     authed:isAdminAuthed,
     run:withAutomationClient,

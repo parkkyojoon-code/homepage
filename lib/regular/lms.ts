@@ -39,7 +39,7 @@ const scopeSchema=z.union([
 type Scope=z.infer<typeof scopeSchema>
 type Issue=keyof typeof lmsIssues
 type Row=Record<string,unknown>
-type Outcome='empty'|'pending'|'done'|'review'|'stale'
+type Outcome='empty'|'pending'|'done'|'manual'|'review'|'stale'
 class Halt extends Error {
   constructor(readonly issue:Issue,readonly retry=false) { super(issue) }
 }
@@ -112,7 +112,7 @@ async function checkEvidence(row:Row,payment:PaymentProvider) {
     const proof=row.evidence as {kind?:string;reference?:string}|null
     if ((row.mode!=='offline' && row.mode!=='online') || (row.section as {mode?:string})?.mode!==row.mode ||
         row.bill_id || !row.checked_by || !proof?.reference ||
-        !['roster','receipt'].includes(proof.kind ?? '')) throw new Halt('payment')
+        !['roster','receipt','external'].includes(proof.kind ?? '')) throw new Halt('payment')
     return
   }
   // After an audited edit the LMS follows the corrected identity. The original
@@ -192,11 +192,14 @@ async function runJob(db:LedgerClient,ports:Ports,work:Claim) {
     await update(extend)
   }
   await checkEvidence(row,payment)
-  const {tenantId,targets}=pinnedTargets(row.section)
+  const {tenantId,targets:configured}=pinnedTargets(row.section)
   if (tenantId!==ports.tenantId || tenantId!==job.tenant_id) throw new Halt('tenant')
+  const manual=job.manual_access===true
+  if(manual && row.source!=='onsite') throw new Halt('payment')
+  const targets=manual ? [] : configured
   const {rows:grants}=await db.query(`SELECT lecture_id,first_lesson_id,state,lesson_ids
     FROM regular27.lms_grants WHERE registration_id=$1`,[args[0]])
-  if (!targets.length || grants.length!==targets.length) throw new Halt('course')
+  if (!configured.length || grants.length!==targets.length) throw new Halt('course')
   for (const target of targets) {
     const grant=grants.find(g=>Number(g.lecture_id)===target.lectureId)
     if (!grant || (grant.first_lesson_id===null ? null : Number(grant.first_lesson_id))!==target.firstLessonId)
@@ -211,6 +214,9 @@ async function runJob(db:LedgerClient,ports:Ports,work:Claim) {
   const catalog=async()=>{
     const me=await api.me().catch(()=>{throw new Halt('auth',true)})
     if (String(me.tenantId)!==tenantId) throw new Halt('tenant')
+    // Account-only approval still requires a verified tenant. Do not look up
+    // courses, refresh an administrator session, enroll, or change permissions.
+    if (manual) return []
     return api.lectures().catch(()=>{throw new Halt('catalog',true)})
   }
   const courses=await catalog()
@@ -222,11 +228,13 @@ async function runJob(db:LedgerClient,ports:Ports,work:Claim) {
     // The picker accepts a set, while the database fence compares JSON arrays.
     return {lectureId,firstLessonId,ids:(grant.lesson_ids as number[]|null) ?? ids,state:String(grant.state)}
   })
-  if (!access.isAvailable()) throw new Halt('auth',true)
-  try {
-    if (!(await access.refreshSession()).refreshed) throw new Halt('auth',true)
-  } catch (error) {
-    throw new Halt(error instanceof Error && error.message==='CONTENT_SESSION_BUSY'?'busy':'auth',true)
+  if (!manual) {
+    if (!access.isAvailable()) throw new Halt('auth',true)
+    try {
+      if (!(await access.refreshSession()).refreshed) throw new Halt('auth',true)
+    } catch (error) {
+      throw new Halt(error instanceof Error && error.message==='CONTENT_SESSION_BUSY'?'busy':'auth',true)
+    }
   }
   const contact=parseStudent({name:row.name,studentPhone:row.student_phone,guardianPhone:row.guardian_phone})
   const input:StudentInput={name:contact.name,studentPhone:contact.studentPhone,
@@ -264,6 +272,10 @@ async function runJob(db:LedgerClient,ports:Ports,work:Claim) {
   })
 
   const studentId=profile.id
+  if (manual) {
+    await recheck()
+    return 'manual' as const
+  }
   for (const {lectureId,firstLessonId,ids,state} of plans) {
     if (state==='done') continue
     const common={lectureId,studentId,studentName:profile.name,studentPhone:input.studentPhone}
@@ -323,6 +335,7 @@ async function runJob(db:LedgerClient,ports:Ports,work:Claim) {
   const {rows:[count]}=await db.query(`SELECT count(*)::int AS n FROM regular27.lms_grants
     WHERE registration_id=$1 AND state='done'`,[args[0]])
   if (count.n!==plans.length) throw new Halt('unconfirmed')
+  return 'done' as const
 }
 
 // The caller owns one dedicated database connection for this entire invocation.
@@ -330,9 +343,9 @@ export async function runNextLms(db:LedgerClient,ports:Ports,scope:Scope):Promis
   const work=await claim(db,scopeSchema.parse(scope))
   if (!work) return 'empty'
   let issue:Issue|null=null
-  let status:'done'|'pending'|'review'='done'
+  let status:'done'|'manual'|'pending'|'review'
   try {
-    await runJob(db,ports,work)
+    status=await runJob(db,ports,work)
   } catch (error) {
     if (error instanceof UnlockFailure) throw error
     if (error instanceof Stale) return 'stale'
@@ -341,7 +354,7 @@ export async function runNextLms(db:LedgerClient,ports:Ports,scope:Scope):Promis
   }
   try {
     await work.update(`state=$3,issue=$4,lease=NULL,lease_until=NULL,
-      next_try=now()+interval '1 minute',finished_at=CASE WHEN $3='done' THEN now() END`,status,issue)
+      next_try=now()+interval '1 minute',finished_at=CASE WHEN $3 IN ('done','manual') THEN now() END`,status,issue)
     return status
   } catch (error) {
     if (error instanceof Stale) return 'stale'

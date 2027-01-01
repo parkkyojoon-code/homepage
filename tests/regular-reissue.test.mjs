@@ -122,7 +122,7 @@ describe('오페론 디스코드 연결 전 학생 본인 문자 재발급',()=>
     assert.deepEqual(messages,[])
   })
   before(async()=>{
-    for (const file of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits'])
+    for (const file of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits','008_manual_lms','009_external_paid'])
       await db.exec(readFileSync(new URL('../db/regular/'+file+'.sql',import.meta.url),'utf8'))
   })
   after(()=>db.close())

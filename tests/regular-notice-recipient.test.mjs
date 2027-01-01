@@ -43,7 +43,7 @@ describe('오페론 신청별 알림톡 수신 번호', () => {
     SET web_quote=jsonb_set(web_quote,'{noticePhone}',to_jsonb($1::text))`,[value])
 
   before(async () => {
-    for (const file of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits'])
+    for (const file of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits','008_manual_lms','009_external_paid'])
       await db.exec(readFileSync(new URL('../db/regular/'+file+'.sql',import.meta.url),'utf8'))
   })
   after(() => db.close())

@@ -46,6 +46,12 @@ export default function AdminDashboard() {
 
   const sections = [
     ...(regularEnabled ? [{
+      key: 'regular-add', icon: '🎓', label: '정규반 학생 추가',
+      desc: '외부 수납을 마친 학생의 대치온 등록과 디스코드 안내',
+      href: '/admin/regular/add', accent: '#70dfbe', accentDim: 'rgba(112,223,190,0.12)',
+      accentBorder: 'rgba(112,223,190,0.25)', badge: null, badgeLabel: null,
+      sub: '프로세스1 · 추가 청구 없이 등록',
+    }, {
       key: 'regular', icon: '📘', label: '정규반 최초 등록',
       desc: '현장 명단과 별도 수납 확인 · 월별 명단 반영',
       href: '/admin/regular', accent: '#67b3f5', accentDim: 'rgba(103,179,245,0.12)',
@@ -131,11 +137,13 @@ export default function AdminDashboard() {
           관리할 항목을 선택하세요
         </p>
 
-        {/* 관리 섹션 카드 3개 */}
+        {/* 관리 섹션 */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           {sections.map(sec => (
             <div
               key={sec.key}
+              role="link" tabIndex={0}
+              onKeyDown={e => { if (e.key === 'Enter') router.push(sec.href) }}
               onClick={() => router.push(sec.href)}
               style={{
                 background: 'rgba(255,255,255,0.04)',

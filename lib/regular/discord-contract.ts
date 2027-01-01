@@ -43,7 +43,7 @@ export interface DiscordView {
   cardUrl?:string
   status:'login'|'confirm'|'checking'|'invite'|'rules'|'creating'|'ready'|'review'
   classLabel:string
-  lms:'pending'|'running'|'review'|'done'|null
+  lms:'pending'|'running'|'review'|'done'|'manual'|null
   account?:{id:string;username:string}
   confirmation?:string
   inviteUrl?:string

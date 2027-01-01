@@ -1,5 +1,5 @@
 import type {LedgerClient} from '../daechion/ledger'
-import {adminBoard, confirmOnsite, IntakeError} from './ledger'
+import {adminBoard, adminClasses, confirmOnsite, IntakeError} from './ledger'
 import {RegularPolicyError} from './policy'
 import { z } from 'zod'
 import { DiscordFlowError } from './discord-contract'
@@ -10,6 +10,7 @@ import { editDetails, editRegistration, EditError } from './admin-edits'
 
 export interface AdminPorts {
   enabled:boolean
+  allowHiddenStaff?:boolean
   discordSheet?:string
   followup?:boolean
   recovery?:boolean
@@ -65,13 +66,19 @@ export async function regularAdmin(request:Request,ports:AdminPorts) {
   try {
     if(!ports.enabled) return error('정규반 등록을 준비 중입니다.',404)
     if(!await ports.authed()) return error('관리자 로그인이 필요합니다.',401)
-    const ids=new URL(request.url).searchParams.getAll('id')
+    const params=new URL(request.url).searchParams
+    const ids=params.getAll('id')
+    if(request.method==='GET' && params.has('view')){
+      if(ids.length || params.getAll('view').length!==1 || params.get('view')!=='classes')
+        return error('등록 조회 범위를 확인해 주세요.',400)
+      return json(await ports.run(db=>adminClasses(db,ports.allowHiddenStaff)))
+    }
     if(request.method==='GET' && ids.length){
       if(ids.length!==1)return error('한 건씩 조회해 주세요.',400)
       return json(await ports.run(db=>editDetails(db,ids[0])))
     }
     if(request.method==='GET') return json(await ports.run(async db=>{
-      const board=await adminBoard(db)
+      const board=await adminBoard(db,ports.allowHiddenStaff)
       if (!ports.discordSheet && !ports.followup) return board
       let registrations:Record<string,unknown>[]=board.registrations
       const flags:{discordUnavailable?:boolean;followupUnavailable?:boolean;recoveryUnavailable?:boolean}={}
@@ -102,7 +109,7 @@ export async function regularAdmin(request:Request,ports:AdminPorts) {
     const input=body.data
     const key=request.headers.get('Idempotency-Key')??''
     if(request.method==='PATCH')return json(await ports.run(c=>editRegistration(c,key,input)))
-    const result=await ports.run(c=>confirmOnsite(c,key,input))
+    const result=await ports.run(c=>confirmOnsite(c,key,input,Date.now(),ports.allowHiddenStaff))
     return json(result,result.duplicate?200:201)
   }catch(e){
     if(e instanceof EditError)return error(e.message,e.status)

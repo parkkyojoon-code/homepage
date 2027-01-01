@@ -11,6 +11,8 @@ import {runNextLms} from '../.regular-build/lib/regular/lms.js'
 import {rosterTargets,seedJanuary,syncOne} from '../.regular-build/lib/regular/worker.js'
 import {run as followup} from '../scripts/regular-followup.cjs'
 import {cardFixture} from '../workers/regular/qa/cards-fixture.cjs'
+import {runNextWelcome} from '../.regular-build/lib/regular/welcome.js'
+import {openDiscord} from '../.regular-build/lib/regular/discord-store.js'
 
 // Locally use an in-memory DB. The network-disabled CI container starts a
 // second, disposable database for this test. Never accept a connection URL.
@@ -29,7 +31,7 @@ async function database(t){
     db=new PGlite()
     t.after(()=>db.close())
   }
-  for(const name of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits']){
+  for(const name of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits','008_manual_lms','009_external_paid']){
     const sql=readFileSync(new URL('../db/regular/'+name+'.sql',import.meta.url),'utf8')
     if(db.exec)await db.exec(sql)
     else await db.query(sql)
@@ -264,5 +266,52 @@ test('오페론 첫 등록 통합 검수 · 온라인·홈페이지 현강·현�
   assert.deepEqual(sheets.months[2][1].slice(12,15),[onsite.studentPhone,799000,'2027-02-28'])
   assert.equal(await grant(third),'empty')
   assert.deepEqual([bills.length,profiles.length,accessed.length,sheets.all.length-1],[2,3,3,10])
+  assert.deepEqual([sheets.all.slice(0,8),sheets.month],original)
+
+  // A late start after external payment: no fabricated receipt or lesson,
+  // one new account, and the same Discord + card + welcome flow.
+  const person={name:'가상편입',studentPhone:'01000002004',guardianPhone:'01000003004'}
+  const add=await regularAdmin(new Request(origin+'/api/admin/regular?view=classes'),app)
+  const classes=await add.json()
+  assert.equal(classes.registrations,undefined)
+  assert.equal(classes.classes[0].campus,'대치')
+  const manualForm={student:person,noticePhone:person.guardianPhone,classId:classes.onlineClass.classId,
+    checkedBy:'관리자',evidence:{kind:'external',reference:'외부 수납 확인'},manualAccess:true}
+  const manualKey=randomUUID()
+  const {registration:newcomer}=await post(regularAdmin,manualForm,manualKey,201)
+  assert.equal((await post(regularAdmin,manualForm,manualKey,200)).duplicate,true)
+  await post(regularAdmin,manualForm,randomUUID(),409)
+  const fourth={registrationId:newcomer.id,studentKey:newcomer.studentKey}
+  assert.equal(await sendNextBill(db,ports.payment,fourth),'empty')
+  assert.equal(await grant(fourth),'manual')
+  assert.equal(await grant(fourth),'empty')
+  assert.deepEqual([profiles.length,enrolled.length,accessed.length,bills.length],[4,2,3,2])
+  assert.deepEqual(await one('SELECT paid_amount,paid_on,external_paid FROM regular27.registrations WHERE id=$1',
+    [newcomer.id]),{paid_amount:null,paid_on:null,external_paid:true})
+  assert.equal(await publish(),'synced')
+  const recorded=sheets.months[2].find(r=>r[0]===newcomer.studentKey)
+  assert.equal(recorded[6],'확인')
+  assert.deepEqual(recorded.slice(12,15),[person.guardianPhone,'',''])
+  const messages=[]
+  const welcome=()=>runNextWelcome(db,{async send(msg){
+    messages.push(msg)
+    return {accepted:true,messageId:'external-qa'}
+  }},{origin,sheetId:target.spreadsheetId,notionUrl:'https://example.notion.site/guide-0123456789abcdef0123456789abcdef'},
+  fourth,async()=>new Response(null,{status:204,headers:{'X-Regular-Welcome':'ready-v1'}}))
+  assert.equal(await welcome(),'accepted')
+  assert.equal(await welcome(),'empty')
+  assert.equal(messages.length,1)
+  assert.equal(messages[0].phone,person.guardianPhone)
+  assert.equal(messages[0].kind,'online')
+  const link=await openDiscord(db,messages[0].token)
+  assert.equal(link.view.lms,'manual')
+  cards.submit(person,'온라인',true)
+  assert.equal((await checkCards()).cards,'checked')
+  const enrolledRow=(await board()).registrations.find(row=>row.id===newcomer.id)
+  assert.equal(enrolledRow.paid,true)
+  assert.equal(enrolledRow.lms.status,'manual')
+  assert.equal(enrolledRow.lms.manualAccess,true)
+  assert.equal(enrolledRow.card.status,'submitted')
+  assert.equal(enrolledRow.welcome.status,'accepted')
   assert.deepEqual([sheets.all.slice(0,8),sheets.month],original)
 })

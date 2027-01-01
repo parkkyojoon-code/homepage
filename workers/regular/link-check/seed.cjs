@@ -10,7 +10,7 @@ const {parseStudent}=require('../../../.regular-build/lib/regular/policy.js')
 const sheetId='isolated-regular27-sms-check-only'
 const dbName='regular27_link_check'
 const studentKey='R27-990027'
-const migrations=['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits']
+const migrations=['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits','008_manual_lms','009_external_paid']
 
 // Reject even unrelated application schemas or tables. Do not drop, truncate,
 // import production records or repair a partially initialized database here.

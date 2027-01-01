@@ -76,6 +76,8 @@ test('지정 실행은 공유 세션과 읽기 전용 결제 조회로 접수 �
   }
   assert.deepEqual(await run(one,loop,deps),{lms:'done'})
   assert.equal(calls,1)
+  deps.runNext=async()=> 'manual'
+  assert.deepEqual(await run(one,loop,deps),{lms:'manual'})
 })
 
 test('장애 후 대기 시간을 늘리고 정상 복귀 후 종료 요청을 따른다',async t=>{

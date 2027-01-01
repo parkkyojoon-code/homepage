@@ -40,7 +40,9 @@ function activeOffer(raw:unknown) {
   return offer
 }
 const summary = `SELECT r.id, r.student_key AS "studentKey", s.name AS "studentName", r.month,
-  r.class_label AS "classLabel", r.source, (r.paid_amount IS NOT NULL) AS paid, j.state AS "rosterState",
+  r.class_label AS "classLabel", r.source,
+  (r.paid_amount IS NOT NULL OR coalesce(r.evidence->>'kind'='external',false)) AS paid,
+  j.state AS "rosterState", (to_jsonb(l)->>'manual_access'='true') AS manual_access,
   (j.state='pending' AND (j.next_try<=now()-interval '15 minutes' OR j.attempts>=5)) AS "rosterDelayed",
   CASE WHEN l.registration_id IS NOT NULL THEN (SELECT jsonb_build_object(
     'status',l.state,'issue',l.issue,'studentId',l.student_id::text,
@@ -50,23 +52,35 @@ const summary = `SELECT r.id, r.student_key AS "studentKey", s.name AS "studentN
   JOIN regular27.roster_jobs j ON j.registration_id=r.id
   LEFT JOIN regular27.lms_jobs l ON l.registration_id=r.id WHERE r.state='confirmed'`
 
-function displayRegistration({lms,...row}:Record<string,unknown>) {
+function displayRegistration({lms,manual_access,...row}:Record<string,unknown>) {
   if (!lms) return row
   const info=lms as {issue:keyof typeof lmsIssues|null}
-  return {...row,lms:{...info,issue:info.issue ? lmsIssues[info.issue] : null}}
+  return {...row,lms:{...info,...(manual_access===true && {manualAccess:true}),issue:info.issue ? lmsIssues[info.issue] : null}}
 }
 
-export async function adminBoard(c:Client) {
+function staffEnabled(offer:RegularOffer,allowHiddenStaff:boolean) {
+  if(offer.productId!==operonId)return offer.webPublished!==false
+  return offer.webPublished===true ||
+    (allowHiddenStaff && offer.webPublished===false && !!offer.hiddenFromRevision &&
+      offer.hiddenFromRevision!==offer.revision)
+}
+
+export async function adminClasses(c:Client,allowHiddenStaff=false) {
   const settings=await config(c)
   const offer = settings.offer ? activeOffer(settings.offer) : null
-  const classes=offer && offer.webPublished !== false ? offer.sections.filter(s=>s.mode==='offline'&&s.enabled).map(s=>({
-    classId:choiceKey(offer,s), label:label(s),
-  })) : []
-  const registrations=(await c.query(summary+' ORDER BY r.confirmed_at DESC, r.id')).rows.map(displayRegistration)
-  const online=offer?.productId===operonId && offer.webPublished!==false
+  if(!offer || !staffEnabled(offer,allowHiddenStaff))return {classes:[]}
+  const classes=offer.sections.flatMap(s=>s.mode==='offline' && s.enabled ? [{
+    classId:choiceKey(offer,s), label:label(s), campus:s.campus, schedule:s.schedule,
+  }] : [])
+  const online=offer.productId===operonId
     ? offer.sections.find(s=>s.mode==='online' && s.enabled) : null
-  return {classes,...(online && offer && {onlineClass:{classId:choiceKey(offer,online),label:label(online)}}),
-    registrations,billing:await billingBoard(c)}
+  return {classes,...(online && {onlineClass:{classId:choiceKey(offer,online),label:label(online)}})}
+}
+
+export async function adminBoard(c:Client,allowHiddenStaff=false) {
+  const choices=await adminClasses(c,allowHiddenStaff)
+  const registrations=(await c.query(summary+' ORDER BY r.confirmed_at DESC, r.id')).rows.map(displayRegistration)
+  return {...choices,registrations,billing:await billingBoard(c)}
 }
 
 async function saveRequest(c:Client, key:string, fingerprint:string, id:string, source:string) {
@@ -110,7 +124,7 @@ async function studentSlot(c:Client, student:RegularStudent) {
 async function rosterJob(c:Client,id:string) {
   await c.query('INSERT INTO regular27.roster_jobs(registration_id) VALUES($1)',[id])
 }
-export async function confirmOnsite(c:Client,key:string,raw:unknown,now=Date.now()) {
+export async function confirmOnsite(c:Client,key:string,raw:unknown,now=Date.now(),allowHiddenStaff=false) {
   const intake=parseOnsite(raw)
   const fingerprint=digest(['onsite',intake])
   return transaction(c,async()=>{
@@ -118,8 +132,10 @@ export async function confirmOnsite(c:Client,key:string,raw:unknown,now=Date.now
     const prior=await replay(c,key,fingerprint)
     if(prior) return {registration:displayRegistration((await c.query(summary+' AND r.id=$1',[prior])).rows[0]),duplicate:true}
     const offer=activeOffer(cfg.offer)
+    if((intake.manualAccess || intake.evidence.kind==='external') && offer.productId!==operonId)
+      throw new IntakeError('CLASS_CHANGED')
     const section=offer.sections.find(s=>s.enabled && (s.mode==='offline'||offer.productId===operonId) && choiceKey(offer,s)===intake.classId)
-    if(offer.webPublished===false || !section)throw new IntakeError('CLASS_CHANGED')
+    if(!staffEnabled(offer,allowHiddenStaff) || !section)throw new IntakeError('CLASS_CHANGED')
     const tuition=section.mode==='offline'?offer.offlineTuition:offer.onlineTuition
     const receipt=intake.evidence.kind==='receipt' ? intake.evidence : null
     const confirmedAt = new Date(now).toISOString()
@@ -149,7 +165,7 @@ export async function confirmOnsite(c:Client,key:string,raw:unknown,now=Date.now
     if(intake.noticePhone)await c.query('UPDATE regular27.registrations SET notice_phone=$2 WHERE id=$1',[id,intake.noticePhone])
     await saveRequest(c,key,fingerprint,id,'onsite')
     await rosterJob(c,id)
-    if(offer.productId===operonId) await enqueueLms(c,id,section)
+    if(offer.productId===operonId) await enqueueLms(c,id,section,intake.manualAccess===true)
     return {registration:displayRegistration((await c.query(summary+' AND r.id=$1',[id])).rows[0]),duplicate:false}
   })
 }

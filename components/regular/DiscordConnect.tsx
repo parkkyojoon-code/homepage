@@ -17,7 +17,7 @@ type RequestBody =
 
 const steps = ['계정 확인', '서버 입장', '개인관리방']
 const stage = { login: 0, confirm: 0, checking: 1, invite: 1, rules: 1, creating: 2, ready: 3, review: -1 }
-const lms = { pending: '등록 대기', running: '등록 중', review: '학원 확인 필요', done: '등록 완료' }
+const lms = { pending: '등록 대기', running: '등록 중', review: '학원 확인 필요', done: '등록 완료', manual: '계정 연결 완료 · 수강 권한은 학원에서 별도 설정' }
 const reopen = '가장 최근에 받은 수강 안내 또는 링크 재발급 알림톡에서 학생 전용 링크를 다시 열어 주세요.'
 
 const cardStatus = { waiting: '조회 대기', missing: '미제출', review: '대조 필요', submitted: '제출 확인' }
@@ -326,8 +326,8 @@ export default function DiscordConnect({ recoveryEnabled = false, reissueEnabled
             <a className={s.primary} href={view.roomUrl} target="_blank" rel="noopener noreferrer">
               개인관리방 열기 <ArrowUpRight size={18} aria-hidden />
             </a>}
-          {!loginOnly && view.lms && view.lms !== 'done' && <p className={s.note}>대치온 등록 전에도 디스코드는 연결할 수 있습니다.</p>}
-          {!loginOnly && view.lms === 'done' && <p className={s.note}>대치온에 학생 번호로 로그인해 주세요. 기존 계정은 기존 비밀번호를 사용하고, 새 계정은 학생 번호 끝 4자리로 로그인한 뒤 비밀번호를 변경해 주세요.</p>}
+          {!loginOnly && view.lms && view.lms !== 'done' && view.lms !== 'manual' && <p className={s.note}>대치온 등록 전에도 디스코드는 연결할 수 있습니다.</p>}
+          {!loginOnly && (view.lms === 'done' || view.lms === 'manual') && <p className={s.note}>대치온에 학생 번호로 로그인해 주세요. 기존 계정은 기존 비밀번호를 사용하고, 새 계정은 학생 번호 끝 4자리로 로그인한 뒤 비밀번호를 변경해 주세요.</p>}
           {!loginOnly && <StudentGuide card={error ? undefined : view.card} cardUrl={view.cardUrl} notionUrl={view.notionUrl} />}
           <div className={d.refresh}>
             <span>{error ? '최근 상태를 확인하지 못했습니다.' : '마지막 확인 ' + updated}</span>

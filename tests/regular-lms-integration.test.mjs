@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { PGlite } from '@electric-sql/pglite'
-import { operonStudent } from '../.regular-build/lib/regular/operon-http.js'
-import { makeOperon } from '../.regular-build/lib/regular/operon.js'
+import { operonAdmin, operonStudent } from '../.regular-build/lib/regular/operon-http.js'
+import { makeOperon, readOperon, saveOperon } from '../.regular-build/lib/regular/operon.js'
 import { adminBoard, confirmOnsite } from '../.regular-build/lib/regular/ledger.js'
 import { editRegistration } from '../.regular-build/lib/regular/admin-edits.js'
 import { sendNextBill, pollNextPayment } from '../.regular-build/lib/regular/billing.js'
@@ -106,7 +106,7 @@ describe('오페론 최초 수강 확정과 대치온 연결', () => {
   let offer, fixture
   before(async () => {
     for (const file of ['001_initial.sql', '002_billing.sql', '003_lms.sql',
-      '004_discord.sql', '005_welcome.sql', '006_recovery.sql', '007_admin_edits.sql'])
+      '004_discord.sql', '005_welcome.sql', '006_recovery.sql', '007_admin_edits.sql','008_manual_lms.sql','009_external_paid.sql'])
       await db.exec(readFileSync(new URL('../db/regular/' + file, import.meta.url), 'utf8'))
   })
   after(async () => db.close())
@@ -155,22 +155,149 @@ describe('오페론 최초 수강 확정과 대치온 연결', () => {
     assert.equal(registration.paid, false)
     return { studentKey: registration.studentKey, registrationId: registration.id }
   }
-  async function directOnline(evidence, noticePhone) {
+  async function directOnline(evidence, noticePhone, manualAccess) {
     const { onlineClass } = await adminBoard(db)
     const request = new Request(origin + '/api/admin/regular', {
       method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() },
-      body: JSON.stringify({ student, classId: onlineClass.classId, evidence, noticePhone, checkedBy: '검수 담당자' }),
+      body: JSON.stringify({ student, classId: onlineClass.classId, evidence, noticePhone, manualAccess, checkedBy: '검수 담당자' }),
     })
     const response = await regularAdmin(request, { enabled: true, origin, authed: async () => true, run: fn => fn(db) })
     assert.equal(response.status, 201)
     const { registration: row } = await response.json()
     assert.equal(row.source, 'onsite')
-    assert.equal(row.paid, evidence.kind === 'receipt')
+    assert.equal(row.paid, evidence.kind !== 'roster')
     const scope = { studentKey: row.studentKey, registrationId: row.id }
     assert.equal(await sendNextBill(db, fixture.ports.payment, scope), 'empty')
     assert.equal(await pollNextPayment(db, fixture.ports.payment, scope), 'empty')
     return scope
   }
+
+  it('간편 등록 수업 조회는 인증 후 캠퍼스와 반만 반환하고 학생·결제 정보는 반환하지 않는다', async () => {
+    await onsite()
+    const get = (view, authed = true) => regularAdmin(new Request(origin + '/api/admin/regular?' + view),
+      { enabled: true, origin, authed: async () => authed, run: fn => fn(db) })
+    assert.equal((await get('view=classes', false)).status, 401)
+    assert.equal((await get('view=classes&id=' + randomUUID())).status, 400)
+    assert.equal((await get('view=other')).status, 400)
+    const response = await get('view=classes')
+    assert.equal(response.status, 200)
+    const body = await response.json()
+    assert.deepEqual(Object.keys(body).sort(), ['classes', 'onlineClass'])
+    const { classes, onlineClass } = await adminBoard(db)
+    assert.deepEqual(body, { classes, onlineClass })
+    assert.equal(body.classes[0].campus, '검수관')
+    assert.equal(body.classes[0].schedule, '토요일 오전')
+    assert.ok(!JSON.stringify(body).includes(student.name))
+  })
+
+  it('학생 신청과 잘못된 형식에는 관리자용 수동 설정을 적용할 수 없다', async () => {
+    await post({ action: 'quote', classId: 'online', version: offer.revision, student, manualAccess: true }, 400)
+    const { onlineClass } = await adminBoard(db)
+    await assert.rejects(confirmOnsite(db, randomUUID(), { student, classId: onlineClass.classId,
+      checkedBy: '검수', evidence: { kind: 'roster', reference: '검수' }, manualAccess: 'false' }),
+    { code: 'INVALID_ONSITE' })
+    assert.deepEqual((await adminBoard(db)).registrations, [])
+    noGrants()
+  })
+
+  for (const allowHiddenStaff of [false, true]) {
+    it('공개 검증을 거쳐 숨긴 수업은 명시적으로 허용했을 때만 관리자 등록 가능 · ' + allowHiddenStaff, async () => {
+      const api = { enabled: true, origin, authed: async () => true, run: fn => fn(db) }
+      const request = (path, method, payload) => new Request(origin + path, { method,
+        headers: { Origin: origin, 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() },
+        body: JSON.stringify(payload) })
+      const browse = async flag => (await regularAdmin(new Request(origin + '/api/admin/regular?view=classes'),
+        { ...api, allowHiddenStaff: flag })).json()
+      const add = async (flag, choice) => regularAdmin(request('/api/admin/regular', 'POST', {
+        student, classId: choice.classId, evidence: { kind: 'external', reference: '확인' }, checkedBy: '담당자',
+      }), { ...api, allowHiddenStaff: flag })
+      const prior = await browse(true)
+      const result = await operonAdmin(request('/api/admin/regular/operon', 'PATCH', { version: offer.revision }),
+        { ...api, allowHiddenStaff, publicEnabled: true, intakeEnabled: true })
+      assert.equal(result.status, 200)
+      const hidden = (await readOperon(db)).current.offer
+      assert.equal(hidden.webPublished, false)
+      assert.equal(hidden.hiddenFromRevision, allowHiddenStaff ? offer.revision : undefined)
+      const publicResult = await operonStudent(new Request(origin + '/api/regular/operon'),
+        { ...api, publicEnabled: true, intakeEnabled: true, allowHiddenStaff })
+      assert.equal(publicResult.status, 404)
+      assert.deepEqual(await browse(false), { classes: [] })
+      assert.equal((await add(true, prior.onlineClass)).status, 409)
+      const choices = await browse(true)
+      if (allowHiddenStaff) {
+        assert.equal(choices.classes.length, 1)
+        assert.ok(choices.onlineClass)
+        assert.equal((await add(false, choices.onlineClass)).status, 409)
+        assert.equal((await add(true, choices.onlineClass)).status, 201)
+        assert.equal(await run(), 'done')
+        assert.deepEqual(fixture.effects.first.map(g => g.weeklyLectureId), [211])
+      } else {
+        assert.deepEqual(choices, { classes: [] })
+        assert.equal(await run(), 'empty')
+      }
+      const fresh = makeOperon(settings, catalog, false)
+      await assert.rejects(saveOperon(db, hidden.revision, { ...fresh, hiddenFromRevision: offer.revision }, false))
+      await saveOperon(db, hidden.revision, fresh, false)
+      assert.deepEqual(await browse(true), { classes: [] })
+      assert.equal((await add(true, choices.onlineClass ?? prior.onlineClass)).status, 409)
+      assert.deepEqual(fixture.effects.sent, [])
+    })
+  }
+
+  it('수동 설정 현강생은 기존 계정만 연결하고 재접수·수납 수정 뒤에도 강의와 자료실을 변경하지 않는다', async () => {
+    const { classes } = await adminBoard(db)
+    const key = randomUUID()
+    const input = { student, classId: classes[0].classId, manualAccess: true, noticePhone: student.studentPhone,
+      evidence: { kind: 'external', reference: '현장 수납 확인' }, checkedBy: '검수 담당자' }
+    const { registration: first } = await confirmOnsite(db, key, input)
+    assert.equal(first.paid, true)
+    assert.equal(first.lms.manualAccess, true)
+    assert.equal(first.lms.total, 0)
+    assert.equal((await confirmOnsite(db, key, input)).duplicate, true)
+    await assert.rejects(confirmOnsite(db, key, { ...input, manualAccess: false }), { code: 'REPLAY_CONFLICT' })
+    fixture.profiles.push(profile)
+    fixture.ports.api.lectures = assert.fail
+    fixture.ports.access.refreshSession = assert.fail
+    assert.equal(await run(), 'manual')
+    await editRegistration(db, randomUUID(), {
+      id: first.id, version: 0, student, noticePhone: student.studentPhone, checkedBy: '검수 담당자',
+      reason: '외부 수납 금액 확인', acknowledged: true,
+      evidence: { kind: 'receipt', reference: '외부 거래', amount: 800000, paidOn: '2026-01-01' },
+    })
+    assert.equal(await run(), 'empty')
+    assert.deepEqual((await registration()).lms, { status: 'manual', manualAccess: true, issue: null,
+      completed: 0, total: 0, studentId: String(profile.id) })
+    assert.equal((await db.query('SELECT * FROM regular27.lms_grants')).rows.length, 0)
+    await assert.rejects(db.query("UPDATE regular27.lms_jobs SET state='done'"))
+    noGrants()
+  })
+
+  for (const conflict of ['tenant', 'identity', 'grant']) {
+    it('수동 권한 학생도 학원·계정·작업의 충돌이 있으면 계정 생성을 중지한다 · ' + conflict, async () => {
+      const scope = await directOnline({ kind: 'external', reference: '별도 수납' }, student.studentPhone, true)
+      if (conflict === 'tenant') fixture.ports.api.me = async () => ({ tenantId: 'different' })
+      if (conflict === 'identity') fixture.profiles.push({ ...profile, name: '다른 학생' })
+      if (conflict === 'grant') await db.query(
+        'INSERT INTO regular27.lms_grants(registration_id,lecture_id,first_lesson_id) VALUES($1,101,211)', [scope.registrationId])
+      assert.equal(await run(), 'review')
+      assert.equal((await registration()).lms.manualAccess, true)
+      assert.equal(await run(), 'empty')
+      noGrants()
+    })
+  }
+
+  it('수동 학생 생성 직후 응답이 끊기면 재시도에서 기존 계정을 찾아 연결하고 권한은 바꾸지 않는다', async () => {
+    const scope = await directOnline({ kind: 'external', reference: '별도 수납' }, student.studentPhone, true)
+    const create = fixture.ports.api.createStudent
+    fixture.ports.api.createStudent = async input => { await create(input); throw Error('lost') }
+    assert.equal(await run(scope), 'pending')
+    await retryDue()
+    assert.equal(await run(scope), 'manual')
+    assert.equal(await run(scope), 'empty')
+    const { created, first, enrolled, all } = fixture.effects
+    assert.deepEqual(created, [student])
+    assert.deepEqual([first, enrolled, all], [[], [], []])
+  })
 
   it('온라인 신규 등록은 고정된 첫 차시만 열고, 다른 청구 번호로 학생을 찾거나 다시 등록하지 않는다', async () => {
     const scope = await web()
@@ -541,7 +668,7 @@ describe('오페론 최초 수강 확정과 대치온 연결', () => {
       await db.query('UPDATE regular27.intake SET roster_file=$1', [sheetId])
     })
 
-    for (const [path, classId, viaWeb, phone, retry, evidence] of [
+    for (const [path, classId, viaWeb, phone, retry, evidence, manual] of [
       ['홈페이지 온라인 결제', 'online', true, student.guardianPhone, false],
       ['홈페이지 현강 결제와 첫 안내 실패 시 학생 요청에 따른 재발급', 'sat', true, '01000004444', true],
       ['현장 명단 확정', 'sat', false, student.studentPhone, false],
@@ -549,12 +676,14 @@ describe('오페론 최초 수강 확정과 대치온 연결', () => {
         { kind: 'roster', reference: '온라인 검수 명단 1행' }],
       ['별도 수납으로 온라인 직접 등록', 'online', false, student.guardianPhone, false,
         { kind: 'receipt', reference: '온라인 수납 검수', amount: 439000, paidOn: new Date().toISOString().slice(0, 10) }],
+      ['외부 수납 학생의 대치온 계정만 생성', 'online', false, student.guardianPhone, false,
+        { kind: 'external', reference: '외부 수납 확인' }, true],
     ]) {
       it(path + ' 후 학생카드를 늦게 제출해도 한 번만 등록하고 같은 학생의 상태를 갱신한다', async () => {
         const online = classId === 'online'
         const mode = online ? 'online' : 'offline'
         const section = config.classes[classId]
-        const scope = viaWeb ? await web(classId, true, phone) : evidence ? await directOnline(evidence, phone) : await onsite()
+        const scope = viaWeb ? await web(classId, true, phone) : evidence ? await directOnline(evidence, phone, manual) : await onsite()
         const { effects } = fixture
         const messages = []
         const provider = { async send(message) {
@@ -573,7 +702,7 @@ describe('오페론 최초 수강 확정과 대치온 연결', () => {
         assert.equal(await welcome(), delivery)
         assert.equal(await welcome(), 'empty')
         assert.equal(messages[0].classLabel, section.label)
-        assert.equal(await run(), 'done')
+        assert.equal(await run(), manual ? 'manual' : 'done')
         assert.equal(await card(false), 'checked')
         if (retry) {
           await requestDiscordReissue(db, ports, { name: student.name, studentPhone: student.studentPhone })
@@ -607,7 +736,7 @@ describe('오페론 최초 수강 확정과 대치온 연결', () => {
         assert.equal(await discord(), 'ready')
         const ready = await status()
         assert.equal(ready.roomUrl, 'https://discord.com/channels/' + config.guildId + '/' + id(11))
-        assert.equal(ready.lms, 'done')
+        assert.equal(ready.lms, manual ? 'manual' : 'done')
         assert.equal(ready.card.status, 'missing')
         assert.equal(await card(true), 'checked')
         const updated = await status()
@@ -623,7 +752,7 @@ describe('오페론 최초 수강 확정과 대치온 연결', () => {
         assert.deepEqual(effects.created, [student])
         assert.deepEqual(effects.enrolled.map(g => g.lectureId), online ? [] : [101, 102])
         // The first-lesson adapter verifies the common library with this one pinned lesson.
-        assert.deepEqual(effects.first, online
+        assert.deepEqual(effects.first, online && !manual
           ? [{ lectureId: 101, studentId: profile.id, weeklyLectureId: 211, studentPhone: student.studentPhone }] : [])
         assert.deepEqual(effects.all.map(g => g.weeklyLectureIds), online ? [] : [[211, 212], [221, 222]])
         const response = await regularAdmin(new Request(origin), { ...ports, discordSheet: sheetId, authed: async () => true })
@@ -631,7 +760,7 @@ describe('오페론 최초 수강 확정과 대치온 연결', () => {
         assert.equal(registrations.length, 1)
         const [row] = registrations
         assert.equal(row.id, scope.registrationId)
-        assert.equal(row.paid, viaWeb || evidence?.kind === 'receipt')
+        assert.equal(row.paid, viaWeb || evidence?.kind === 'receipt' || evidence?.kind === 'external')
         assert.equal(row.lms.studentId, String(profile.id))
         assert.equal(row.welcome.status, delivery)
         assert.equal(row.welcome.recipientLast4, phone.slice(-4))

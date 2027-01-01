@@ -1,5 +1,6 @@
 export type Student = { name: string; studentPhone: string; guardianPhone: string | null }
 export type Evidence = { kind: 'roster'; reference: string } |
+  { kind: 'external'; reference: string } |
   { kind: 'receipt'; reference: string; amount: number; paidOn: string }
 
 export interface RecordDetail {
@@ -15,7 +16,7 @@ export interface RecordDetail {
 export type Recipient = 'student' | 'guardian' | 'other'
 export const emptyFields = {
   name: '', studentPhone: '', guardianPhone: '', recipient: 'student' as Recipient, other: '',
-  checkedBy: '', reference: '', paidOn: '', amount: '', paid: false,
+  checkedBy: '', reference: '', paidOn: '', amount: '', paid: false, external: false,
 }
 export type Fields = typeof emptyFields
 const clean = (v: string) => v.replace(/[ -]/g, '')
@@ -30,6 +31,7 @@ export function fieldsForEdit({ student, noticePhone, evidence }: RecordDetail):
     guardianPhone: student.guardianPhone ? displayPhone(student.guardianPhone) : '',
     recipient, other: recipient === 'other' ? displayPhone(noticePhone) : '',
     reference: evidence?.reference ?? '',
+    ...(evidence?.kind === 'external' && { paid: true, external: true }),
     ...(evidence?.kind === 'receipt' && { paid: true, amount: String(evidence.amount), paidOn: evidence.paidOn }),
   }
 }
@@ -55,6 +57,7 @@ export function readFields(draft: Fields, direct: boolean) {
   if (!direct) return contact
   const reference = draft.reference.trim()
   if (!reference) return '확인 근거를 입력해 주세요.'
+  if (draft.paid && draft.external) return { ...contact, evidence: { kind: 'external' as const, reference } }
   const amount = Number(draft.amount)
   if (draft.paid && (!draft.paidOn || !Number.isInteger(amount) || amount < 1 || amount > 2147483647))
     return '수납일과 실제 수납액을 확인해 주세요.'
@@ -79,7 +82,8 @@ export function editRequest(record: RecordDetail, draft: Fields, input: string) 
   ]
   if (record.source === 'onsite' && evidence) {
     const receipt = (e: Evidence | null) => e?.kind === 'receipt' ?
-      '수납 확인 · ' + e.paidOn + ' · ' + e.amount.toLocaleString('ko-KR') + '원' : '수납 미확인'
+      '수납 확인 · ' + e.paidOn + ' · ' + e.amount.toLocaleString('ko-KR') + '원' :
+      e?.kind === 'external' ? '외부 수납 확인' : '수납 미확인'
     difference.push(['수납 상태', receipt(previous), receipt(evidence)], ['확인 근거', previous?.reference ?? '', evidence.reference])
   }
   const rows = difference.filter(([,before,after]) => before !== after)

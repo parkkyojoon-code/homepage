@@ -164,7 +164,8 @@ export default function EditRegistration({ row, dismiss }: {
         <form key="draft" autoComplete="off" onSubmit={prepare}>
           {record.source === 'web' ? <p>홈페이지 결제 금액, 청구 번호와 수납 내역은 이곳에서 수정할 수 없습니다.</p> :
             record.checkedBy && <p>이전 확인 담당자 · {record.checkedBy}</p>}
-          <RegistrationFields draft={draft} direct={record.source === 'onsite'} update={patch => setDraft({ ...draft, ...patch })} />
+          <RegistrationFields draft={draft} direct={record.source === 'onsite'} allowExternal={record.evidence?.kind === 'external'}
+            update={patch => setDraft({ ...draft, ...patch })} />
           <label>수정 사유
             <textarea rows={2} required maxLength={200} value={reason} placeholder="변경 이유를 200자 이내로 입력해 주세요" onChange={e => setReason(e.target.value)} />
           </label>

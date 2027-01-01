@@ -8,6 +8,8 @@ import type { DiscordView } from '@/lib/regular/discord-contract'
 import { watchVisibleStatus } from '@/lib/regular/visible-status'
 
 import RegistrationFields from './RegistrationFields'
+import AccessChoice from './AccessChoice'
+import { accessScope } from './quick-registration'
 import EditRegistration from './EditRegistration'
 import { displayPhone, emptyFields, readFields, type Student, type Evidence } from './registration-form'
 
@@ -16,10 +18,11 @@ interface ClassOption {
   label: string
 }
 
-const lmsStatus = { pending: '처리 대기', running: '처리 중', review: '확인 필요', done: '등록 완료' }
+const lmsStatus = { pending: '처리 대기', running: '처리 중', review: '확인 필요', done: '등록 완료', manual: '계정 확인 완료 · 권한 수동 설정' }
 
 interface LmsProgress {
   status: keyof typeof lmsStatus
+  manualAccess?: boolean
   issue: string | null
   completed: number
   total: number
@@ -27,6 +30,7 @@ interface LmsProgress {
 }
 
 function lmsSummary(lms: LmsProgress) {
+  if (lms.manualAccess && lms.status !== 'manual') return `대치온 계정 ${lmsStatus[lms.status]} · 권한 수동 설정`
   const progress = lms.total > 0 ? ` · ${lms.completed}/${lms.total}` : ''
   return `대치온 ${lmsStatus[lms.status]}${progress}`
 }
@@ -98,6 +102,7 @@ const registrationFilters: Record<string, (row: Registration) => boolean> = {
   '배송지 보완': row => row.card?.shipping === 'incomplete',
   '알림톡 발송 대기': row => row.welcome?.status === 'waiting',
   '전용 링크 수동 전달': row => row.welcome?.status === 'manual',
+  '차시 권한 수동 설정': row => !!row.lms?.manualAccess || row.lms?.status === 'manual',
   '입장 대기': row => ['issued', 'invite', 'rules'].includes(row.discord?.status ?? ''),
 }
 
@@ -134,6 +139,7 @@ const courses = (board: Board) => board.onlineClass ? [board.onlineClass, ...boa
 
 interface Confirmation {
   key: string
+  manualAccess: boolean
   checkedBy: string
   course: ClassOption
   student: Student
@@ -145,7 +151,7 @@ const endpoint = '/api/admin/regular'
 const disabledMessage = '정규반 등록 기능이 아직 열리지 않았습니다.'
 const sheetStatus = { pending: '반영 대기', synced: '반영 완료', review: '확인 필요' }
 const monthLabel = (month: string) => `${month.slice(0, 4)}년 ${Number(month.slice(5))}월`
-const initial = { course: '', courseLabel: '', ...emptyFields }
+const initial = { course: '', courseLabel: '', manualAccess: false, ...emptyFields }
 
 // Keep the one-time URL out of the registration list and discard it when the dialog closes.
 function DiscordLinkDialog({ row, dismiss }: { row: Registration; dismiss: () => void }) {
@@ -389,7 +395,7 @@ export default function RegularAdminPage() {
     if (!('evidence' in result) || !result.evidence) return setError('수강 확정 근거를 확인해 주세요.')
     cancelRead()
     setError('')
-    setConfirmation({ key: crypto.randomUUID(), course, student: result.student,
+    setConfirmation({ key: crypto.randomUUID(), course, student: result.student, manualAccess: draft.manualAccess,
       evidence: result.evidence, checkedBy: result.checkedBy, noticePhone: result.noticePhone })
   }
 
@@ -403,7 +409,8 @@ export default function RegularAdminPage() {
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
-        body: JSON.stringify({ student, classId: course.classId, checkedBy, evidence, noticePhone }),
+        body: JSON.stringify({ student, classId: course.classId, checkedBy, evidence, noticePhone,
+          ...(confirmation.manualAccess && { manualAccess: true }) }),
         signal: AbortSignal.timeout(30000),
       })
       if (res.status === 401) return router.replace('/admin')
@@ -448,6 +455,7 @@ export default function RegularAdminPage() {
     <main>
       <nav>
         <Link href="/admin/dashboard"><ArrowLeft size={16} aria-hidden /> 대시보드</Link>
+        <Link href="/admin/regular/add">정규반 학생 추가</Link>
         <Link href="/admin/regular/operon">오페론 상품 설정</Link>
         <button type="button" disabled={paused || refreshing} onClick={refresh}>
           <RefreshCw size={14} aria-hidden /> 목록 새로고침
@@ -536,9 +544,7 @@ export default function RegularAdminPage() {
               </dl>
               <p className="scope">
                 {confirmation.evidence.kind === 'roster' && '수납 미확인 상태에서도 수강을 확정합니다. '}
-                {board.onlineClass?.classId === confirmation.course.classId
-                  ? '온라인은 첫 차시와 공통 자료실만 개방합니다.'
-                  : '현강은 지정한 정규 강의의 전체 차시와 공통 자료실을 개방합니다.'}
+                {accessScope(board.onlineClass?.classId === confirmation.course.classId, confirmation.manualAccess)}
                 {' '}결제선생 청구서는 발송하지 않습니다.
               </p>
               {error && <p role="alert">{error}</p>}
@@ -550,7 +556,7 @@ export default function RegularAdminPage() {
               </div>
             </>
           ) : !options.length && draft === initial ? (
-            <p role="status">등록 가능한 수업이 없습니다. 수업 설정에서 반과 공개 상태를 확인해 주세요.</p>
+            <p role="status">등록 가능한 수업이 없습니다. 수업 설정과 관리자 등록 허용 여부를 확인해 주세요.</p>
           ) : (
             <form onSubmit={review} autoComplete="off">
               <label>수강 반
@@ -562,14 +568,11 @@ export default function RegularAdminPage() {
                   {options.map(c => <option key={c.classId} value={c.classId}>{c.label}</option>)}
                 </select>
                 {!options.length
-                  ? <span role="status">등록 가능한 수업이 없습니다. 수업 설정에서 반과 공개 상태를 확인해 주세요.</span>
+                  ? <span role="status">등록 가능한 수업이 없습니다. 수업 설정과 관리자 등록 허용 여부를 확인해 주세요.</span>
                   : !draft.course && draft.courseLabel && <span role="status">반 정보가 변경되었습니다. 수강 반을 다시 선택해 주세요.</span>}
               </label>
-              {draft.course && <p className="scope">
-                {board.onlineClass?.classId === draft.course
-                  ? '온라인은 첫 차시와 공통 자료실만 개방합니다. 이후 차시는 별도로 관리해 주세요.'
-                  : '현강은 지정한 정규 강의의 전체 차시와 공통 자료실을 개방합니다.'}
-              </p>}
+              {draft.course && <AccessChoice online={board.onlineClass?.classId === draft.course}
+                manual={draft.manualAccess} change={manualAccess => setDraft({ ...draft, manualAccess })} />}
               <RegistrationFields draft={draft} update={patch => setDraft({ ...draft, ...patch })} direct />
               {error && <p role="alert">{error}</p>}
               <button className="primary" type="submit" disabled={!options.length}>등록 내용 확인</button>
@@ -712,6 +715,7 @@ export default function RegularAdminPage() {
         [data-card=review], [data-welcome=review], [data-sheet=review], [data-lms=review], [data-discord=review] { color: #ffa7a0; font-weight: 700; }
         [data-card=submitted], [data-welcome=accepted], [data-sheet=synced], [data-lms=done], [data-discord=ready] { color: #72e9ac; }
         [data-welcome=sending], [data-lms=running], [data-discord=creating], [data-discord=checking] { color: #9cbfff; }
+        [data-lms=manual] { color: #ffcf85; }
         [data-card=missing], [data-shipping=incomplete], [data-discord=expired], [data-discord=rules], [data-discord=invite], [data-discord=invite_expired] { color: #ffcf85; }
         .filters { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 16px 4px; }
         .filters button { padding: 8px 11px; font-size: 13px; color: #c8d4e5; }

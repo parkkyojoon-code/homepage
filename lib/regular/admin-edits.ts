@@ -106,7 +106,7 @@ export async function editRegistration(db:LedgerClient,key:string,raw:unknown,no
     const before=row.sync==='synced'?{
       id,studentKey:row.student_key,studentName:row.student.name,studentPhone:row.student.studentPhone,
       guardianPhone:row.student.guardianPhone,month:row.month,classLabel:row.class_label,mode:row.mode,
-      source:row.source,paid:row.paid_amount!==null,tuition:row.tuition,managedLms:!!lms,
+      source:row.source,paid:row.paid_amount!==null||row.evidence?.kind==='external',tuition:row.tuition,managedLms:!!lms,
       noticePhone:row.sheet_phone,paidAmount:row.paid_amount,paidOn:row.paid_date,
     }:row.previous_entry
     await db.query(`UPDATE regular27.roster_jobs SET state='pending',attempts=0,next_try=now(),

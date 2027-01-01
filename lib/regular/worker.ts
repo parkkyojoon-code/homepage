@@ -86,7 +86,7 @@ export async function syncOne(db:LedgerClient,api:SheetsApi,targets:Targets) {
     )
     SELECT r.id,r.student_key AS "studentKey",s.name AS "studentName",s.student_phone AS "studentPhone",
       s.guardian_phone AS "guardianPhone",r.month,r.class_label AS "classLabel",r.source,r.mode,
-      (r.paid_amount IS NOT NULL) AS paid,r.tuition,c.attempts,c.previous_entry AS "previousEntry",
+      (r.paid_amount IS NOT NULL OR r.external_paid) AS paid,r.tuition,c.attempts,c.previous_entry AS "previousEntry",
       r.notice_phone AS "noticePhone",r.paid_amount AS "paidAmount",r.paid_on::text AS "paidOn",
       EXISTS(SELECT 1 FROM regular27.lms_jobs l WHERE l.registration_id=r.id) AS "managedLms"
     FROM claimed c JOIN regular27.registrations r ON r.id=c.registration_id

@@ -40,7 +40,15 @@ export function pinnedTargets(raw:unknown) {
 
 // Called only in the transaction accepting a new confirmation. Network calls
 // belong to the separate worker, never the payment or on-site transaction.
-export async function enqueueLms(db:LedgerClient, registrationId:string, section:unknown) {
+export async function enqueueLms(db:LedgerClient, registrationId:string, section:unknown, manualAccess=false) {
+  if(manualAccess){
+    // Persist an account-only job with no grant rows. Even an older worker
+    // that sees this job will stop at the missing grants before any enrollment.
+    const {tenantId}=pinnedTargets(section)
+    await db.query('INSERT INTO regular27.lms_jobs(registration_id,tenant_id,manual_access) VALUES($1,$2,true)',
+      [registrationId,tenantId])
+    return
+  }
   let mapping
   try {mapping = pinnedTargets(section)} catch {
     // Don't lose a real receipt if an old, incomplete course setting was used.

@@ -1,5 +1,11 @@
 # 2027년 오페론 디스코드 연결
 
+## 디스코드만 수동 개설하는 경우
+
+학생 본인이 서버에 입장하고 규칙에 동의하면 채널과 역할 관리 권한이 있는 운영진이 **SYSTEM → ❓질문방**에서 `!관리방개설 @학생 홍길동 온라인`을 한 번 입력한다. 학생은 직접 멘션하고 마지막에 해당 반을 적는다. 공지방에 입력하지 않는다. [수동 명령 설치 및 사용 조건](https://github.com/parkkyojoon-code/discord_mathematical_essay/blob/codex/regular27-communications/regular27/README.md)을 먼저 확인한다.
+
+수동 개설은 디스코드 전용 관리번호 M27을 이용한다. 홈페이지 수강 등록과 알림톡·대치온·명단 연동을 실행하지 않는다. 같은 디스코드 계정은 양쪽에서 중복 연결할 수 없다. 홈페이지에서 이미 수강 신청 또는 링크 발급을 진행 중인 학생에게는 기존 링크를 사용한다.
+
 ## 실장님과 학생이 사용하는 순서
 
 1. **홈페이지 관리자 → 정규반 최초 등록 → 최근 등록 내역**에서 학생의 관리번호와 반을 확인한다. 홈페이지에서 첫 결제가 확인됐거나 실장님이 온라인 또는 현강을 직접 확정한 학생에게만 링크 발급 버튼이 보인다. 1월 기존 7명이나 학생카드 응답만으로는 발급할 수 없다.
@@ -49,7 +55,7 @@
 
 운영 배포 전까지 웹과 봇의 실행 스위치는 꺼 둔다. 실제 회원과 채널을 변경하지 않고 오프라인 검사를 먼저 실행할 수 있다.
 
-1. 저장소 루트에서 `npm ci`, `npm run build:regular-worker`, `npm run test:regular`를 실행한다. [최초 등록 준비](./regular-intake.md)에 따라 정규반 001~003이 설치된 DB에는 `node scripts/regular.cjs migrate-discord <DB명>`으로 004를 추가하고 005~007을 순서대로 적용한다. 새 DB에는 `migrate`가 007까지 설치한다. 이전 명단은 자동 전환하지 않는다.
+1. 저장소 루트에서 `npm ci`, `npm run build:regular-worker`, `npm run test:regular`를 실행한다. [최초 등록 준비](./regular-intake.md)에 따라 정규반 001~003이 설치된 DB에는 `node scripts/regular.cjs migrate-discord <DB명>`으로 004를 추가하고 005~009를 순서대로 적용한다. 새 DB에는 `migrate`가 009까지 설치한다. 이전 명단은 자동 전환하지 않는다.
 2. 학원에서 관리하는 [Discord 앱](https://discord.com/developers/applications)에 정확한 웹 주소 뒤에 `/api/regular/discord/callback`을 붙인 리디렉션 주소를 등록한다. 예를 들어 운영 주소는 `https://pkjmath.com/api/regular/discord/callback`이다. 검수 주소는 별도로 등록한다. [인증 코드 방식과 PKCE](https://docs.discord.com/developers/topics/oauth2)를 사용하고 요청 범위는 `identify` 하나다. 로그인 앱을 서버에 설치하거나 서버 자동 입장을 요청하지 않는다.
 3. 웹에는 `REGULAR27_ORIGIN`, `REGULAR27_ADMIN_ENABLED`, `REGULAR27_SHEET_ID`, `DAECHION_DATABASE_URL` 및 `REGULAR27_DISCORD_CLIENT_ID`, `REGULAR27_DISCORD_CLIENT_SECRET`을 설정한다. HTTPS 주소의 마지막 슬래시는 생략한다. 웹 접근 기록과 프록시에서 콜백의 쿼리 문자열, 요청 본문, 쿠키와 인증 헤더, 초대 코드, 학생 링크를 남기지 않게 점검한다. 웹의 디스코드 기능은 `REGULAR27_DISCORD_ENABLED=true`일 때만 동작한다.
 4. 수리논술 서버에 이미 설치된 봇 하나를 정한다. 봇 토큰은 전용 작업자의 `REGULAR27_DISCORD_BOT_TOKEN`에만 비공개 참조로 연결한다. 웹에는 복사하지 않는다. 서버 관리자가 봇의 채널 관리, 역할 관리, 조회·기록 읽기·전송, 입장 채널 초대 권한과 [역할 순서](https://docs.discord.com/developers/topics/permissions#permission-hierarchy)를 확인한다. 기존 앱의 개발자 계정을 사용할 수 없고 서버의 기존 봇도 사용할 수 없다면 서버 관리 권한이 있는 사람이 새 봇을 설치해야 한다.

@@ -66,6 +66,8 @@ test('006 운영 명단 권한만 확장하며 권한이 다르면 007의 스키
   assert.equal((await db.query("SELECT has_column_privilege('regular27_roster','regular27.registrations','paid_on','SELECT') AS readable")).rows[0].readable,false)
   await db.exec('REVOKE SELECT(web_quote) ON regular27.registrations FROM regular27_roster')
   assert.deepEqual(await migrate(db,'migrate-admin-edits'),{schema:'regular27'})
+  assert.deepEqual(await migrate(db,'migrate-manual-lms'),{schema:'regular27'})
+  assert.deepEqual(await migrate(db,'migrate-external-paid'),{schema:'regular27'})
   assert.equal(await oid(),initial)
   assert.deepEqual((await db.query('SELECT id,edit_version,notice_phone FROM regular27.registrations')).rows,
     [{id:entry.id,edit_version:0,notice_phone:null}])
@@ -76,6 +78,8 @@ test('006 운영 명단 권한만 확장하며 권한이 다르면 007의 스키
   await db.query('SELECT notice_phone,paid_on FROM regular27.registrations LIMIT 0')
   await db.query('UPDATE regular27.roster_jobs SET previous_entry=NULL WHERE false')
   await assert.rejects(db.query('SELECT web_quote FROM regular27.registrations'),{code:'42501'})
+  await assert.rejects(db.query('SELECT evidence FROM regular27.registrations'),{code:'42501'})
+  assert.equal((await db.query('SELECT external_paid FROM regular27.registrations')).rows[0].external_paid,false)
   await assert.rejects(db.query('SELECT * FROM regular27.admin_edits'),{code:'42501'})
 })
 

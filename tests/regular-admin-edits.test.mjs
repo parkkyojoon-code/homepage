@@ -38,7 +38,7 @@ describe('실장님 직접 등록과 확인 후 수정',()=>{
   const rosterJob=async()=> (await rows('SELECT * FROM regular27.roster_jobs'))[0]
 
   before(async()=>{
-    for(const name of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits'])
+    for(const name of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits','008_manual_lms','009_external_paid'])
       await db.exec(readFileSync(new URL('../db/regular/'+name+'.sql',import.meta.url),'utf8'))
   })
   after(()=>db.close())

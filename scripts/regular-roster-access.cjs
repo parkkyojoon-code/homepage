@@ -12,10 +12,11 @@ const originalReads={
   roster_jobs:'registration_id,state,next_try,attempts,lease',
 }
 const originalWrites='state,next_try,attempts,lease,synced_at'
-const reads={...originalReads,
+const editReads={...originalReads,
   registrations:originalReads.registrations+',notice_phone,paid_on',
   roster_jobs:originalReads.roster_jobs+',previous_entry',
 }
+const reads={...editReads,registrations:editReads.registrations+',external_paid'}
 const writes=originalWrites+',previous_entry'
 
 function guard(ok,reason='UNEXPECTED_ACCESS'){
@@ -119,7 +120,15 @@ async function upgradeRosterAccess(db){
   await db.query('GRANT SELECT(notice_phone,paid_on) ON regular27.registrations TO regular27_roster')
   await db.query(`GRANT SELECT(previous_entry),UPDATE(previous_entry)
     ON regular27.roster_jobs TO regular27_roster`)
+  guard(await checkColumns(db,editReads,writes)===oid)
+}
+
+async function upgradeExternalPaid(db){
+  const {rows}=await db.query("SELECT 1 FROM pg_roles WHERE rolname='regular27_roster'")
+  if(!rows.length)return
+  const oid=await checkColumns(db,editReads,writes)
+  await db.query('GRANT SELECT(external_paid) ON regular27.registrations TO regular27_roster')
   guard(await checkColumns(db,reads,writes)===oid)
 }
 
-module.exports={install,assertScope,upgradeRosterAccess}
+module.exports={install,assertScope,upgradeRosterAccess,upgradeExternalPaid}

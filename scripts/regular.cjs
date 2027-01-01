@@ -11,6 +11,7 @@ const {seedJanuary,rosterTargets,syncOne,requeueReview,checkRoster,missingRoster
 const updates={
   'migrate-billing':'002_billing.sql','migrate-lms':'003_lms.sql','migrate-discord':'004_discord.sql',
   'migrate-welcome':'005_welcome.sql','migrate-recovery':'006_recovery.sql','migrate-admin-edits':'007_admin_edits.sql',
+  'migrate-manual-lms':'008_manual_lms.sql','migrate-external-paid':'009_external_paid.sql',
 }
 
 // One operation per connection. A stop finishes the current Sheets write and
@@ -89,6 +90,8 @@ async function run(args,env,deps={}) {
         // extend the previous worker's exact set of column permissions.
         if(command==='migrate-admin-edits')
           await require('./regular-roster-access.cjs').upgradeRosterAccess(db)
+        if(command==='migrate-external-paid')
+          await require('./regular-roster-access.cjs').upgradeExternalPaid(db)
         await db.query('COMMIT')
       }catch(e){await db.query('ROLLBACK');throw e}
       return {schema:'regular27'}
