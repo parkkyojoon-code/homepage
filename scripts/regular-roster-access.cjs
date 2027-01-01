@@ -4,14 +4,19 @@ const {automationTransaction}=require('../.regular-build/lib/daechion/automation
 
 // One allowlist for both GRANT and the effective permission check. A new column
 // in any of these tables must stay private by default.
-const reads={
+const originalReads={
   intake:'singleton,roster_imported_at,roster_file,master_gid,january_gid',
   students:'student_key,name,student_phone,guardian_phone',
   registrations:'id,student_key,month,class_label,source,mode,paid_amount,tuition,state',
   lms_jobs:'registration_id',
   roster_jobs:'registration_id,state,next_try,attempts,lease',
 }
-const writes='state,next_try,attempts,lease,synced_at'
+const originalWrites='state,next_try,attempts,lease,synced_at'
+const reads={...originalReads,
+  registrations:originalReads.registrations+',notice_phone,paid_on',
+  roster_jobs:originalReads.roster_jobs+',previous_entry',
+}
+const writes=originalWrites+',previous_entry'
 
 function guard(ok,reason='UNEXPECTED_ACCESS'){
   if(!ok)throw Error(reason)
@@ -22,6 +27,11 @@ async function requireSeed(db){
     to_regclass('regular27.intake') IS NOT NULL AND
     to_regclass('regular27.discord_pauses') IS NOT NULL AND
     to_regclass('regular27.discord_reissues') IS NOT NULL AND
+    to_regclass('regular27.admin_edits') IS NOT NULL AND
+    (SELECT count(*)=2 FROM pg_attribute WHERE attrelid=to_regclass('regular27.registrations')
+      AND attname IN ('notice_phone','edit_version') AND NOT attisdropped) AND
+    EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('regular27.roster_jobs')
+      AND attname='previous_entry' AND atttypid='jsonb'::regtype AND NOT attisdropped) AND
     to_regclass('regular27.confirmed_enrollments') IS NOT NULL AS ready`)
   guard(schema.ready,'SCHEMA_INCOMPLETE')
   const {rows}=await db.query(`SELECT 1 FROM regular27.intake WHERE singleton
@@ -52,7 +62,7 @@ async function install(db,password){
   })
 }
 
-async function assertScope(db){
+async function checkColumns(db,allowedReads,allowedWrites){
   const {rows:[role]}=await db.query(`SELECT r.oid FROM pg_roles r
     WHERE rolname='regular27_roster' AND rolcanlogin AND NOT rolinherit AND rolconnlimit=5
       AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
@@ -82,17 +92,34 @@ async function assertScope(db){
     FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
     WHERE t.relkind IN ('r','p','v','m','f') AND n.nspname NOT IN ('pg_catalog','information_schema')
       AND n.nspname !~ '^pg_' AND has_schema_privilege($1::oid,n.oid,'USAGE')`,[role.oid])
-  const expected=new Map(Object.entries(reads))
+  const expected=new Map(Object.entries(allowedReads))
   for(const {namespace,name,broad,readable,writable} of rows){
     guard(!broad)
     if(!readable.length&&!writable.length)continue
     guard(namespace==='regular27'&&expected.has(name))
     guard(readable.sort().join(',')===expected.get(name).split(',').sort().join(','))
-    guard(writable.sort().join(',')===(name==='roster_jobs'?writes.split(',').sort().join(','):''))
+    guard(writable.sort().join(',')===(name==='roster_jobs'?allowedWrites.split(',').sort().join(','):''))
     expected.delete(name)
   }
   guard(expected.size===0)
   await requireSeed(db)
+  return role.oid
 }
 
-module.exports={install,assertScope}
+async function assertScope(db){
+  await checkColumns(db,reads,writes)
+}
+
+// Called inside the 007 transaction. Never create/reset a login, repair other
+// grants or silently adopt an existing role solely because its name matches.
+async function upgradeRosterAccess(db){
+  const {rows}=await db.query("SELECT 1 FROM pg_roles WHERE rolname='regular27_roster'")
+  if(!rows.length)return
+  const oid=await checkColumns(db,originalReads,originalWrites)
+  await db.query('GRANT SELECT(notice_phone,paid_on) ON regular27.registrations TO regular27_roster')
+  await db.query(`GRANT SELECT(previous_entry),UPDATE(previous_entry)
+    ON regular27.roster_jobs TO regular27_roster`)
+  guard(await checkColumns(db,reads,writes)===oid)
+}
+
+module.exports={install,assertScope,upgradeRosterAccess}

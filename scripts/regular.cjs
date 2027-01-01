@@ -8,6 +8,11 @@ const {googleSheetsApi}=require('../.regular-build/lib/daechion/google-sheets.js
 const {parseOffer}=require('../.regular-build/lib/regular/policy.js')
 const {seedJanuary,rosterTargets,syncOne,requeueReview,checkRoster,missingRosterMonths}=require('../.regular-build/lib/regular/worker.js')
 
+const updates={
+  'migrate-billing':'002_billing.sql','migrate-lms':'003_lms.sql','migrate-discord':'004_discord.sql',
+  'migrate-welcome':'005_welcome.sql','migrate-recovery':'006_recovery.sql','migrate-admin-edits':'007_admin_edits.sql',
+}
+
 // One operation per connection. A stop finishes the current Sheets write and
 // its DB acknowledgement but never starts draining the rest of the queue.
 async function rosterLoop(checked,api,targets,deps) {
@@ -49,7 +54,7 @@ async function rosterLoop(checked,api,targets,deps) {
 async function run(args,env,deps={}) {
   const [command, dbName, ...extra]=args
   const sheets=['seed-january','sync-one','check','worker'].includes(command)
-  if((!sheets&&!['migrate','migrate-billing','migrate-lms','migrate-discord','migrate-welcome','migrate-recovery','set-offer','recheck'].includes(command))||
+  if((!sheets&&!['migrate','set-offer','recheck'].includes(command)&&!Object.hasOwn(updates,command))||
       !dbName?.trim()||extra.length!==(command==='recheck'?1:0))
     throw Error('INVALID_COMMAND')
   const checked=fn=>(deps.withClient??withAutomationClient)(async db=>{
@@ -75,11 +80,15 @@ async function run(args,env,deps={}) {
   return checked(async db=>{
     if(command==='recheck')return requeueReview(db,extra[0])
     if(command.startsWith('migrate')){
-      const updates={'migrate-billing':'002_billing.sql','migrate-lms':'003_lms.sql','migrate-discord':'004_discord.sql','migrate-welcome':'005_welcome.sql','migrate-recovery':'006_recovery.sql'}
       const files=command==='migrate'?['001_initial.sql',...Object.values(updates)]:[updates[command]]
       await db.query('BEGIN')
       try{
+        await db.query("SET LOCAL lock_timeout='5s'")
         for(const file of files)await db.query(readFileSync(path.resolve(__dirname,'../db/regular',file),'utf8'))
+        // A fresh schema has no roster login. Only an explicit upgrade may
+        // extend the previous worker's exact set of column permissions.
+        if(command==='migrate-admin-edits')
+          await require('./regular-roster-access.cjs').upgradeRosterAccess(db)
         await db.query('COMMIT')
       }catch(e){await db.query('ROLLBACK');throw e}
       return {schema:'regular27'}
@@ -107,6 +116,7 @@ if(require.main===module){
   .then(r=>console.log(JSON.stringify(r)))
   .catch(e=>{
     const safe=['INVALID_COMMAND','SHEETS_DISABLED','LOOP_DISABLED','DATABASE_MISMATCH','INVALID_OFFER','OFFER_CHANGED',
+      'UNEXPECTED_ACCESS','SCHEMA_INCOMPLETE',
       'SHEETS_CREDENTIALS_REQUIRED','DAECHION_DATABASE_NOT_CONFIGURED','ROSTER_LAYOUT_MISMATCH',
       'ROSTER_FILE_MISMATCH','INVALID_STUDENT_KEY','INVALID_ROSTER_TARGETS','INVALID_INITIAL_ROSTER','INITIAL_ROSTER_ALREADY_IMPORTED','REGULAR_ROSTER_READ_UNCONFIRMED']
     console.error(safe.includes(e.message)?e.message:'REGULAR_OPERATION_FAILED')

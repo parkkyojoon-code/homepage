@@ -28,7 +28,7 @@ describe('학생 본인 문자와 디스코드 로그인',()=>{
   const db=new PGlite()
   let ports,registration,token,calls,account,scope
   before(async()=>{
-    for (const file of ['001_initial.sql','002_billing.sql','003_lms.sql','004_discord.sql','005_welcome.sql'])
+    for (const file of ['001_initial.sql','002_billing.sql','003_lms.sql','004_discord.sql','005_welcome.sql','006_recovery.sql','007_admin_edits.sql'])
       await db.exec(readFileSync(new URL('../db/regular/'+file,import.meta.url),'utf8'))
   })
   after(async()=>db.close())

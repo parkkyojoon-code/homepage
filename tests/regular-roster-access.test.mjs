@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {randomBytes} from 'node:crypto'
+import {readFileSync} from 'node:fs'
 import {PGlite} from '@electric-sql/pglite'
 import {fixture,target,entry,otherId} from '../.regular-build/tests/regular-fixture.js'
 import {install as prepareJanuary} from '../scripts/regular-discord-setup.cjs'
@@ -20,6 +21,63 @@ function fresh(t){
   }
 }
 const exists=async db=>(await db.query("SELECT 1 FROM pg_roles WHERE rolname='regular27_roster'")).rows.length>0
+
+async function migrate(db,command,dbName){
+  const name=dbName??(await db.query('SELECT current_database() AS name')).rows[0].name
+  return run([command,name],{},{withClient:fn=>fn(db)})
+}
+
+test('최초 전체 설치는 관리자 수정 기록까지 준비하고 명단 계정을 임의로 만들지 않는다',async t=>{
+  const db=fresh(t)
+  await assert.rejects(migrate(db,'migrate','other_database'),/DATABASE_MISMATCH/)
+  assert.deepEqual(await migrate(db,'migrate'),{schema:'regular27'})
+  assert.equal(await exists(db),false)
+  assert.deepEqual((await db.query('SELECT * FROM regular27.admin_edits')).rows,[])
+  await db.query('SELECT notice_phone,edit_version FROM regular27.registrations LIMIT 0')
+  await db.query('SELECT previous_entry FROM regular27.roster_jobs LIMIT 0')
+})
+
+test('006 운영 명단 권한만 확장하며 권한이 다르면 007의 스키마 변경도 취소한다',async t=>{
+  const db=fresh(t)
+  for(const name of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery'])
+    await db.exec(readFileSync(new URL('../db/regular/'+name+'.sql',import.meta.url),'utf8'))
+  await assert.rejects(install(db,password()),/SCHEMA_INCOMPLETE/)
+  await db.exec(`UPDATE regular27.intake SET roster_imported_at=now(),roster_file='qa_sheet',master_gid=0,january_gid=42;
+    INSERT INTO regular27.students(student_key,name,student_phone) VALUES ('R27-008','검수 학생','01000001008');
+    INSERT INTO regular27.registrations(id,student_key,class_id,class_label,month,mode,source,
+      state,tuition,textbook_fee,section,evidence,checked_by,confirmed_at)
+      VALUES ('${entry.id}','R27-008','qa','대치','2027-01','offline','onsite','confirmed',800000,0,'{}',
+        '{"kind":"roster","reference":"qa"}','qa','2027-01-10T01:00:00Z');
+    INSERT INTO regular27.roster_jobs(registration_id,state) VALUES ('${entry.id}','pending');
+    CREATE ROLE regular27_roster LOGIN NOINHERIT CONNECTION LIMIT 5;
+    GRANT USAGE ON SCHEMA regular27 TO regular27_roster;
+    GRANT SELECT(singleton,roster_imported_at,roster_file,master_gid,january_gid) ON regular27.intake TO regular27_roster;
+    GRANT SELECT(student_key,name,student_phone,guardian_phone) ON regular27.students TO regular27_roster;
+    GRANT SELECT(id,student_key,month,class_label,source,mode,paid_amount,tuition,state)
+      ON regular27.registrations TO regular27_roster;
+    GRANT SELECT(registration_id) ON regular27.lms_jobs TO regular27_roster;
+    GRANT SELECT(registration_id,state,next_try,attempts,lease),UPDATE(state,next_try,attempts,lease,synced_at)
+      ON regular27.roster_jobs TO regular27_roster;
+    GRANT SELECT(web_quote) ON regular27.registrations TO regular27_roster`)
+  const oid=async()=>(await db.query("SELECT oid FROM pg_roles WHERE rolname='regular27_roster'")).rows[0].oid
+  const initial=await oid()
+  await assert.rejects(migrate(db,'migrate-admin-edits'),/UNEXPECTED_ACCESS/)
+  assert.equal((await db.query("SELECT to_regclass('regular27.admin_edits') AS edits")).rows[0].edits,null)
+  assert.equal((await db.query("SELECT has_column_privilege('regular27_roster','regular27.registrations','paid_on','SELECT') AS readable")).rows[0].readable,false)
+  await db.exec('REVOKE SELECT(web_quote) ON regular27.registrations FROM regular27_roster')
+  assert.deepEqual(await migrate(db,'migrate-admin-edits'),{schema:'regular27'})
+  assert.equal(await oid(),initial)
+  assert.deepEqual((await db.query('SELECT id,edit_version,notice_phone FROM regular27.registrations')).rows,
+    [{id:entry.id,edit_version:0,notice_phone:null}])
+  await db.exec('SET SESSION AUTHORIZATION regular27_roster')
+  await assertScope(db)
+  assert.deepEqual((await db.query('SELECT state,previous_entry FROM regular27.roster_jobs')).rows,
+    [{state:'pending',previous_entry:null}])
+  await db.query('SELECT notice_phone,paid_on FROM regular27.registrations LIMIT 0')
+  await db.query('UPDATE regular27.roster_jobs SET previous_entry=NULL WHERE false')
+  await assert.rejects(db.query('SELECT web_quote FROM regular27.registrations'),{code:'42501'})
+  await assert.rejects(db.query('SELECT * FROM regular27.admin_edits'),{code:'42501'})
+})
 
 test('1월 명단을 다시 쓰지 않고 명단 전용 권한으로 점검·단건·재개·반복을 실행한다',async t=>{
   const db=fresh(t)
@@ -42,6 +100,8 @@ test('1월 명단을 다시 쓰지 않고 명단 전용 권한으로 점검·단
   // SET ROLE alone would retain the administrator as session_user.
   await db.exec('SET SESSION AUTHORIZATION regular27_roster')
   await assertScope(db)
+  await db.query('SELECT notice_phone,paid_on FROM regular27.registrations LIMIT 0')
+  await db.query('UPDATE regular27.roster_jobs SET previous_entry=previous_entry WHERE false')
   const f=fixture()
   for(const s of entries){
     f.all.push([s.studentKey,s.name,s.studentPhone,'','2027년 1월','명단 확인'])
@@ -67,6 +127,8 @@ test('1월 명단을 다시 쓰지 않고 명단 전용 권한으로 점검·단
 
   for(const sql of [
     'SELECT offer FROM regular27.intake','SELECT web_quote FROM regular27.registrations',
+    'SELECT edit_version FROM regular27.registrations','SELECT * FROM regular27.admin_edits',
+    'UPDATE regular27.registrations SET notice_phone=NULL','UPDATE regular27.registrations SET paid_on=NULL',
     'SELECT evidence FROM regular27.registrations','SELECT bill_id FROM regular27.bills',
     'SELECT token_hash FROM regular27.discord_links','SELECT * FROM regular27.welcome_messages',
     'SELECT * FROM regular27.lms_jobs','SELECT synced_at FROM regular27.roster_jobs',
@@ -99,6 +161,11 @@ test('열 권한 회수·추가·위임 및 역할 상속 변경을 탐지한다
   for(const change of [
     'REVOKE SELECT(student_phone) ON regular27.students FROM regular27_roster',
     'REVOKE UPDATE(synced_at) ON regular27.roster_jobs FROM regular27_roster',
+    'REVOKE SELECT(notice_phone) ON regular27.registrations FROM regular27_roster',
+    'REVOKE SELECT(paid_on) ON regular27.registrations FROM regular27_roster',
+    'REVOKE SELECT(previous_entry) ON regular27.roster_jobs FROM regular27_roster',
+    'REVOKE UPDATE(previous_entry) ON regular27.roster_jobs FROM regular27_roster',
+    'GRANT SELECT ON regular27.admin_edits TO regular27_roster',
     'GRANT SELECT(checked_by) ON regular27.registrations TO regular27_roster',
     'GRANT SELECT(name) ON regular27.students TO regular27_roster WITH GRANT OPTION',
     'GRANT UPDATE(name) ON regular27.students TO regular27_roster',

@@ -40,7 +40,7 @@ test('최초 설치는 1월 대조용 7명만 보존하고 재실행 시 기존 
   assert.ok(initial[0].roster_imported_at)
   assert.deepEqual(initial,[{roster_file:target.spreadsheetId,master_gid:0,january_gid:42,
     roster_imported_at:initial[0].roster_imported_at,next_number:8,offer:null}])
-  for(const table of ['registrations','bills','roster_jobs','lms_jobs','discord_links','welcome_messages','discord_reissues']) {
+  for(const table of ['registrations','bills','roster_jobs','lms_jobs','discord_links','welcome_messages','discord_reissues','admin_edits']) {
     assert.deepEqual((await db.query('SELECT 1 FROM regular27.'+table)).rows,[],table)
   }
   await assert.rejects(install(db,entries.map(e=>({...e,name:'다른 '+e.name})),{...target,monthGid:43},password()),/EXISTING/)
@@ -98,7 +98,8 @@ test('설치된 작업자는 빈 큐를 점검하되 학생·결제·세션·초
     has_column_privilege('regular27.discord_links','discord_id','UPDATE') AS bind_user`)
   assert.deepEqual(permissions,{can_create:false,full_update:false,room_write:true,invite_write:true,bind_user:false})
   for(const [table,columns] of Object.entries({
-    students:['name','student_phone','guardian_phone'],bills:['bill_id'],registrations:['web_quote','evidence'],
+    students:['name','student_phone','guardian_phone'],bills:['bill_id'],registrations:['web_quote','evidence','notice_phone','edit_version','paid_on'],
+    roster_jobs:['previous_entry'],
     discord_links:['token_hash','invite_code'],discord_sessions:['session_hash'],discord_reissues:['token_hash'],
     welcome_messages:['message_id'],card_checks:['status'],
   })) {
@@ -106,4 +107,5 @@ test('설치된 작업자는 빈 큐를 점검하되 학생·결제·세션·초
       await assert.rejects(db.query('SELECT '+column+' FROM regular27.'+table+' LIMIT 0'),{code:'42501'},table+'.'+column)
     }
   }
+  await assert.rejects(db.query('SELECT * FROM regular27.admin_edits LIMIT 0'),{code:'42501'})
 })

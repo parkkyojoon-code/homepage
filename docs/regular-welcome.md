@@ -4,7 +4,7 @@
 
 **홈페이지 관리자 → 정규반 최초 등록 → 최근 등록 내역**에서 학생을 찾는다. 홈페이지 첫 수납이 확인된 온라인·현강 학생과 담당자가 현장 명단 또는 별도 수납 근거로 확정한 학생만 대상이다. 기존 1월 명단 7명, 프로세스2와 다음 달 수납에는 이 알림톡을 보내지 않는다.
 
-홈페이지에서 신청할 때 학생·보호자·직접 입력 중 선택한 번호로 첫 안내와 재발급 알림톡이 간다. 청구서 수신 번호와 별개다. 현장 확정 건과 선택 기록이 없는 이전 신청은 학생 번호를 사용한다. **관리자 화면에는 알림톡 수신 번호 끝 4자리만 표시된다.** 수신자가 학생과 다르면 전용 링크를 학생에게만 전달하도록 안내한다.
+홈페이지에서 신청할 때 학생·보호자·직접 입력 중 선택한 번호로 첫 안내와 재발급 알림톡이 간다. 청구서 수신 번호와 별개다. 직접 등록도 수신 번호를 선택한다. 선택 기록이 없는 이전 신청은 학생 번호를 사용한다. 목록에는 수신 번호 끝 4자리만 표시하고 한 건의 수정 화면에서 전체 번호를 확인한다. 수신자가 학생과 다르면 전용 링크를 학생에게만 전달하도록 안내한다.
 
 화면이 보이는 동안 1분마다 목록을 새로 읽고, 다른 탭에서 돌아왔을 때도 갱신한다. 등록 확인·저장·전용 링크 발급 중에는 자동 조회를 멈춘다. 갱신 후에도 입력한 이름과 연락처, 선택한 필터는 유지된다. 선택한 반이 사라지거나 표시명이 바뀌면 반을 다시 선택한다. ‘이전 목록’ 안내가 보이면 마지막 갱신 시각을 확인한 뒤 목록 새로고침을 누른다.
 
@@ -58,7 +58,7 @@ GitHub의 `cards-qa`는 네트워크를 끈 컨테이너 안에서 임시 Postgr
 
 개발 브랜치 전용 서비스 `regular27-cards-check`에서 저장소 루트를 유지하고 `RAILWAY_DOCKERFILE_PATH=workers/regular/qa/Dockerfile`로 지정한다. 시작 명령을 덮어쓰지 않고 재시작 정책은 Never, 복제본은 1개로 설정한다. 도메인, 볼륨, 운영 DB, 관리자 비밀번호, 발송 키는 연결하지 않는다.
 
-기본 실행은 임시 PostgreSQL에 001~006을 적용한다. 가상 명단 7명은 발송에서 제외한다. 현장 명단 확정과 온라인 모의 결제 후 각각 한 번씩 첫 안내를 생성한다. 검수용 발송기가 받은 두 링크를 서로 다른 세션으로 열어 학생과 관리자에게 같은 카드·배송지·대치온 상태가 보이는지 확인한다. 모의 조회 장애와 복구도 검사한다. 로그에 `mockWelcome=2`, `studentSessions=2`, `duplicateSends=0`이 표시된다. `source`가 `synthetic`이면 외부 연결은 모두 모의 검사다. 이때 재발급을 두 번 요청하고 `mockReissue=1`도 확인한다. 작업이 끝나면 DB도 함께 종료된다.
+기본 실행은 임시 PostgreSQL에 001~007을 적용한다. 가상 명단 7명은 발송에서 제외한다. 현장 명단 확정과 온라인 모의 결제 후 각각 한 번씩 첫 안내를 생성한다. 검수용 발송기가 받은 두 링크를 서로 다른 세션으로 열어 학생과 관리자에게 같은 카드·배송지·대치온 상태가 보이는지 확인한다. 모의 조회 장애와 복구도 검사한다. 로그에 `mockWelcome=2`, `studentSessions=2`, `duplicateSends=0`이 표시된다. `source`가 `synthetic`이면 외부 연결은 모두 모의 검사다. 이때 재발급을 두 번 요청하고 `mockReissue=1`도 확인한다. 작업이 끝나면 DB도 함께 종료된다.
 
 실제 응답 탭 대조가 필요한 경우에만 비공개 변수 `REGULAR27_QA_CARD_READ`를 한시적으로 사용한다. JSON의 `config`는 아래 학생카드 설정 객체, `roster`는 명단 파일 ID, `token`은 Google Sheets 읽기 전용 단기 접근 토큰, `until`은 만료 시각(Unix 밀리초)이다. 서비스 계정 원본 키를 넣지 않는다. 로그에서 `source`가 `read-only`인지 확인하고 임시 변수를 해제한다. 운영용 반복 조회 설정과 분리한다.
 
@@ -66,7 +66,7 @@ GitHub의 `cards-qa`는 네트워크를 끈 컨테이너 안에서 임시 Postgr
 
 기본 상태에서는 발송, Google 조회와 반복 실행이 모두 꺼져 있다. [정규반 등록 준비](./regular-intake.md)와 [디스코드 설정](./regular-discord.md)을 먼저 확인한다.
 
-1. 신규 DB는 `node scripts/regular.cjs migrate <DB명>`으로 001~006을 한 번만 설치한다. 004까지 적용한 DB에는 `node scripts/regular.cjs migrate-welcome <DB명>`으로 005를 추가한다. [디스코드 연결 이어하기와 재발급](./regular-discord.md)은 이어서 `node scripts/regular.cjs migrate-recovery <DB명>`으로 006을 적용한다. 기존 테이블과 명단을 초기화하지 않는다.
+1. 신규 DB는 `node scripts/regular.cjs migrate <DB명>`으로 001~007을 한 번만 설치한다. 004까지 적용한 DB에는 `node scripts/regular.cjs migrate-welcome <DB명>`으로 005를 추가한다. [디스코드 연결 이어하기와 재발급](./regular-discord.md)은 이어서 `node scripts/regular.cjs migrate-recovery <DB명>`으로 006을 적용한 뒤 `node scripts/regular.cjs migrate-admin-edits <DB명>`으로 007을 적용한다. 기존 테이블과 명단을 초기화하지 않는다.
 2. 각 작업자에 `DAECHION_DATABASE_URL`, `REGULAR27_DATABASE_NAME`, `REGULAR27_SHEET_ID`를 설정한다. 마지막 값은 기존 1월 명단을 대조한 전체 명단 파일 ID다. 학생카드 응답 파일은 별도다.
 3. 웹은 기존 관리자 설정과 함께 `REGULAR27_FOLLOWUP_ENABLED=true`, `REGULAR27_CARD_URL`을 사용한다. 학생 전용 화면은 기존의 HTTPS 디스코드 연결을 사용한다. 웹과 알림톡 작업자에 같은 `REGULAR27_WELCOME_NOTION_URL`을 넣고 공통 안내를 확인한 뒤에만 `REGULAR27_WELCOME_GUIDE_REVIEWED=true`로 설정한다.
 4. 아래 `check`는 설정 형식·DB·명단 연결 정보만 확인한다. 실제 외부 인증이나 노션의 내용·공개 상태는 보장하지 않는다. 비밀값을 명령행·로그·저장소에 남기지 않는다.

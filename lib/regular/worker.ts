@@ -3,6 +3,7 @@ import {automationTransaction as transaction} from '../daechion/automation-store
 import type {LedgerClient} from '../daechion/ledger'
 import type {SheetsApi} from '../daechion/sheets-publisher'
 import {checkRosterHeaders,januaryRoster,publishRoster,type RosterEntry,type RosterTarget} from './sheets'
+import {publishDetails} from './roster-details'
 
 export async function seedJanuary(db:LedgerClient,api:SheetsApi,target:RosterTarget) {
   const entries=await januaryRoster(api,target)
@@ -26,7 +27,7 @@ export async function insertJanuary(db:LedgerClient,entries:Awaited<ReturnType<t
   return {imported:entries.length,missingStudentPhone:entries.filter(e=>!e.studentPhone).length}
 }
 
-type Job=RosterEntry & {attempts:number}
+type Job=RosterEntry & {attempts:number;previousEntry:RosterEntry|null;noticePhone:string|null}
 type Targets=Record<string,RosterTarget>
 export function rosterTargets(spreadsheetId:string, raw:string):Targets {
   let map:unknown
@@ -81,11 +82,12 @@ export async function syncOne(db:LedgerClient,api:SheetsApi,targets:Targets) {
       ORDER BY next_try,registration_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
     ), claimed AS (
       UPDATE regular27.roster_jobs j SET attempts=j.attempts+1,lease=$1,next_try=now()+interval '3 minutes'
-      FROM next_job n WHERE n.registration_id=j.registration_id RETURNING j.registration_id,j.attempts
+      FROM next_job n WHERE n.registration_id=j.registration_id RETURNING j.registration_id,j.attempts,j.previous_entry
     )
     SELECT r.id,r.student_key AS "studentKey",s.name AS "studentName",s.student_phone AS "studentPhone",
       s.guardian_phone AS "guardianPhone",r.month,r.class_label AS "classLabel",r.source,r.mode,
-      (r.paid_amount IS NOT NULL) AS paid,r.tuition,c.attempts,
+      (r.paid_amount IS NOT NULL) AS paid,r.tuition,c.attempts,c.previous_entry AS "previousEntry",
+      r.notice_phone AS "noticePhone",r.paid_amount AS "paidAmount",r.paid_on::text AS "paidOn",
       EXISTS(SELECT 1 FROM regular27.lms_jobs l WHERE l.registration_id=r.id) AS "managedLms"
     FROM claimed c JOIN regular27.registrations r ON r.id=c.registration_id
     JOIN regular27.students s ON s.student_key=r.student_key`,[lease,Object.keys(targets)])
@@ -93,11 +95,14 @@ export async function syncOne(db:LedgerClient,api:SheetsApi,targets:Targets) {
   let state:'pending'|'review'|'synced'
   try{
     const target=targets[job.month]
-    state=target ? await publishRoster(api,target,job) : 'review'
+    state=target ? await publishRoster(api,target,job,job.previousEntry) : 'review'
+    if(state==='synced' && job.noticePhone)
+      state=await publishDetails(api,target,job,job.previousEntry)
   }catch{
     state=job.attempts<5?'pending':'review'
   }
   const saved=await db.query(`UPDATE regular27.roster_jobs SET state=$3,lease=NULL,
+      previous_entry=CASE WHEN $3='synced' THEN NULL ELSE previous_entry END,
       synced_at=CASE WHEN $3='synced' THEN now() ELSE NULL END,
       next_try=now()+interval '1 minute'*least(attempts,5)
     WHERE registration_id=$1 AND lease=$2 AND state='pending' RETURNING state`,[job.id,lease,state])

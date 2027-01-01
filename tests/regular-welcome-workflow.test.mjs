@@ -42,7 +42,7 @@ describe('오페론 최초 안내와 학생카드', () => {
     }, config, scope, check)
   }
   before(async () => {
-    for (const file of ['001_initial.sql', '002_billing.sql', '003_lms.sql', '004_discord.sql', '005_welcome.sql'])
+    for (const file of ['001_initial.sql', '002_billing.sql', '003_lms.sql', '004_discord.sql', '005_welcome.sql', '006_recovery.sql', '007_admin_edits.sql'])
       await db.exec(readFileSync(new URL('../db/regular/' + file, import.meta.url), 'utf8'))
   })
   after(() => db.close())

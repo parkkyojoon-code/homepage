@@ -7,6 +7,10 @@ import { ArrowLeft, CheckCircle2, ChevronDown, RefreshCw } from 'lucide-react'
 import type { DiscordView } from '@/lib/regular/discord-contract'
 import { watchVisibleStatus } from '@/lib/regular/visible-status'
 
+import RegistrationFields from './RegistrationFields'
+import EditRegistration from './EditRegistration'
+import { displayPhone, emptyFields, readFields, type Student, type Evidence } from './registration-form'
+
 interface ClassOption {
   classId: string
   label: string
@@ -117,6 +121,7 @@ interface FirstBill {
 }
 
 interface Board {
+  onlineClass?: ClassOption | null
   classes: ClassOption[]
   registrations: Registration[]
   billing?: FirstBill[]
@@ -125,21 +130,22 @@ interface Board {
   recoveryUnavailable?: boolean
 }
 
+const courses = (board: Board) => board.onlineClass ? [board.onlineClass, ...board.classes] : board.classes
+
 interface Confirmation {
   key: string
   checkedBy: string
   course: ClassOption
-  student: { name: string; studentPhone: string; guardianPhone: string | null }
-  evidence: { kind: 'roster'; reference: string } |
-    { kind: 'receipt'; reference: string; amount: number; paidOn: string }
+  student: Student
+  noticePhone: string
+  evidence: Evidence
 }
 
 const endpoint = '/api/admin/regular'
 const disabledMessage = '정규반 등록 기능이 아직 열리지 않았습니다.'
 const sheetStatus = { pending: '반영 대기', synced: '반영 완료', review: '확인 필요' }
 const monthLabel = (month: string) => `${month.slice(0, 4)}년 ${Number(month.slice(5))}월`
-const displayPhone = (phone: string) => phone.replace(/^(010)(\d{4})(\d{4})$/, '$1-$2-$3')
-const initial = { course: '', courseLabel: '', name: '', studentPhone: '', guardianPhone: '', checkedBy: '', reference: '', paidOn: '', amount: '', paid: false }
+const initial = { course: '', courseLabel: '', ...emptyFields }
 
 // Keep the one-time URL out of the registration list and discard it when the dialog closes.
 function DiscordLinkDialog({ row, dismiss }: { row: Registration; dismiss: () => void }) {
@@ -264,6 +270,9 @@ export default function RegularAdminPage() {
   const [filter, setFilter] = useState('전체')
   const visible = board?.registrations.filter(registrationFilters[filter]) ?? []
   const [linkTarget, setLinkTarget] = useState<Registration | null>(null)
+  const [editing, setEditing] = useState<Registration | null>(null)
+  const [modified, setModified] = useState('')
+  const options = board ? courses(board) : []
   const [loadError, setLoadError] = useState('')
   const [updatedAt, setUpdatedAt] = useState('')
   const [refreshing, setRefreshing] = useState(false)
@@ -278,7 +287,7 @@ export default function RegularAdminPage() {
   const submitting = useRef(false)
   const [changingRecovery, setChangingRecovery] = useState(false)
   const [recoveryError, setRecoveryError] = useState('')
-  const paused = !!confirmation || saving || !!linkTarget || changingRecovery
+  const paused = !!confirmation || saving || !!linkTarget || !!editing || changingRecovery
   const savedId = saved?.id
 
   const cancelRead = useCallback(() => {
@@ -343,7 +352,7 @@ export default function RegularAdminPage() {
         return
       }
       setDraft(previous => {
-        if (!previous.course || next.classes.some(c => c.classId === previous.course && c.label === previous.courseLabel)) return previous
+        if (!previous.course || courses(next).some(c => c.classId === previous.course && c.label === previous.courseLabel)) return previous
         return { ...previous, course: '' }
       })
       setBoard(next)
@@ -373,27 +382,15 @@ export default function RegularAdminPage() {
 
   function review(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const course = board?.classes.find(item => item.classId === draft.course && item.label === draft.courseLabel)
-    const name = draft.name.trim().replace(/\s+/g, ' ')
-    const studentPhone = draft.studentPhone.replace(/[ -]/g, '')
-    const guardianPhone = draft.guardianPhone.replace(/[ -]/g, '') || null
-    const reference = draft.reference.trim()
-    const checkedBy = draft.checkedBy.trim()
-    if (!course) return setError('등록할 현강 반을 선택해 주세요.')
-    if (!name || !reference) return setError('학생 이름과 확인 근거를 입력해 주세요.')
-    if (!checkedBy) return setError('확인 담당자 이름을 입력해 주세요.')
-    if (!/^010\d{8}$/.test(studentPhone) || (guardianPhone && !/^010\d{8}$/.test(guardianPhone))) {
-      return setError('연락처는 010으로 시작하는 11자리 번호를 입력해 주세요.')
-    }
-    if (studentPhone === guardianPhone) return setError('학생과 보호자 번호가 같으면 보호자 연락처를 비워 주세요.')
+    const course = options.find(item => item.classId === draft.course && item.label === draft.courseLabel)
+    if (!course) return setError('등록할 온라인 수업 또는 현강 반을 선택해 주세요.')
+    const result = readFields(draft, true)
+    if (typeof result === 'string') return setError(result)
+    if (!('evidence' in result) || !result.evidence) return setError('수강 확정 근거를 확인해 주세요.')
     cancelRead()
     setError('')
-    setConfirmation({
-      key: crypto.randomUUID(), checkedBy, course, student: { name, studentPhone, guardianPhone },
-      evidence: draft.paid
-        ? { kind: 'receipt', reference, amount: Number(draft.amount), paidOn: draft.paidOn }
-        : { kind: 'roster', reference },
-    })
+    setConfirmation({ key: crypto.randomUUID(), course, student: result.student,
+      evidence: result.evidence, checkedBy: result.checkedBy, noticePhone: result.noticePhone })
   }
 
   async function confirm() {
@@ -401,12 +398,12 @@ export default function RegularAdminPage() {
     submitting.current = true
     setSaving(true)
     setError('')
-    const { key, checkedBy, student, course, evidence } = confirmation
+    const { key, checkedBy, student, noticePhone, course, evidence } = confirmation
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
-        body: JSON.stringify({ student, classId: course.classId, checkedBy, evidence }),
+        body: JSON.stringify({ student, classId: course.classId, checkedBy, evidence, noticePhone }),
         signal: AbortSignal.timeout(30000),
       })
       if (res.status === 401) return router.replace('/admin')
@@ -457,10 +454,10 @@ export default function RegularAdminPage() {
         </button>
       </nav>
       <h1>정규반 최초 등록</h1>
-      <p>현장에서 등록한 학생은 수강을 확정한 날짜가 속한 달의 명단에 기록합니다. 다음 달부터는 실장님이 직접 청구합니다.</p>
+      <p>관리자가 직접 등록한 학생은 수강을 확정한 날짜가 속한 달의 명단에 기록합니다. 다음 달부터는 실장님이 직접 청구합니다.</p>
 
       {board && updatedAt && <p className="updated">
-        목록 갱신 {updatedAt} (한국 시간) · {paused ? '등록 확인이나 링크 발급 중에는 자동 갱신을 잠시 멈춥니다.' : '이 화면을 보는 동안 1분마다 갱신합니다.'}
+        목록 갱신 {updatedAt} (한국 시간) · {paused ? '등록 확인·정보 수정·링크 발급 중에는 자동 갱신을 잠시 멈춥니다.' : '이 화면을 보는 동안 1분마다 갱신합니다.'}
       </p>}
       {loadError && <p role="alert">{loadError}{board && ' 이전 목록을 표시하고 있습니다.'}</p>}
       {!board && !loadError && <p role="status">수업과 등록 내역을 불러오는 중입니다.</p>}
@@ -505,8 +502,8 @@ export default function RegularAdminPage() {
           </div>
         </section>}
         <section aria-labelledby="onsite-title">
-          <h2 id="onsite-title">{savedRow ? '등록 결과' : confirmation ? '등록 내용 확인' : '현강 학생 등록'}</h2>
-          <p className="hint">현장 등록은 청구서를 보내지 않습니다. 대치온 등록과 첫 안내 알림톡 발송은 각각 자동 연동을 켠 경우에만 진행합니다. 디스코드 개인관리방은 학생이 계정을 연결하고 서버에 입장한 뒤 준비합니다.</p>
+          <h2 id="onsite-title">{savedRow ? '등록 결과' : confirmation ? '등록 내용 확인' : '학생 직접 등록'}</h2>
+          <p className="hint">직접 등록하면 청구서를 보내지 않습니다. 대치온 등록과 첫 안내 알림톡 발송은 각각 자동 연동을 켠 경우에만 진행합니다. 디스코드 개인관리방은 학생이 계정을 연결하고 서버에 입장한 뒤 준비합니다.</p>
           {saved && savedRow ? (
             <>
               <div role="status" className="result">
@@ -529,13 +526,21 @@ export default function RegularAdminPage() {
                 <dt>수강 반</dt><dd>{confirmation.course.label}</dd>
                 <dt>학생</dt><dd>{confirmation.student.name} · {displayPhone(confirmation.student.studentPhone)}</dd>
                 <dt>보호자 연락처</dt><dd>{confirmation.student.guardianPhone ? displayPhone(confirmation.student.guardianPhone) : '입력하지 않음'}</dd>
+                <dt>알림톡 수신 번호</dt><dd>{displayPhone(confirmation.noticePhone)}</dd>
                 <dt>확인 근거</dt><dd>{confirmation.evidence.reference}</dd>
                 <dt>확인 담당자</dt><dd>{confirmation.checkedBy}</dd>
                 <dt>수납 상태</dt>
                 <dd>{confirmation.evidence.kind === 'receipt'
                   ? `별도 수납 확인 · ${confirmation.evidence.paidOn} · ${confirmation.evidence.amount.toLocaleString('ko-KR')}원`
-                  : '현장 명단 확인 · 수납 미확인'}</dd>
+                  : '명단 확인 · 수납 미확인'}</dd>
               </dl>
+              <p className="scope">
+                {confirmation.evidence.kind === 'roster' && '수납 미확인 상태에서도 수강을 확정합니다. '}
+                {board.onlineClass?.classId === confirmation.course.classId
+                  ? '온라인은 첫 차시와 공통 자료실만 개방합니다.'
+                  : '현강은 지정한 정규 강의의 전체 차시와 공통 자료실을 개방합니다.'}
+                {' '}결제선생 청구서는 발송하지 않습니다.
+              </p>
               {error && <p role="alert">{error}</p>}
               <div className="actions">
                 <button type="button" disabled={saving || uncertain} onClick={() => { setConfirmation(null); setError('') }}>수정</button>
@@ -544,52 +549,36 @@ export default function RegularAdminPage() {
                 </button>
               </div>
             </>
-          ) : !board.classes.length && draft === initial ? (
-            <p role="status">등록 가능한 현강 반이 없습니다. 수업 설정에서 반과 공개 상태를 확인해 주세요.</p>
+          ) : !options.length && draft === initial ? (
+            <p role="status">등록 가능한 수업이 없습니다. 수업 설정에서 반과 공개 상태를 확인해 주세요.</p>
           ) : (
             <form onSubmit={review} autoComplete="off">
               <label>수강 반
                 <select required value={draft.course} onChange={e => {
-                  const course = board.classes.find(item => item.classId === e.target.value)
+                  const course = options.find(item => item.classId === e.target.value)
                   setDraft({ ...draft, course: course?.classId ?? '', courseLabel: course?.label ?? '' })
                 }}>
-                  <option value="">현강 반을 선택해 주세요</option>
-                  {board.classes.map(c => <option key={c.classId} value={c.classId}>{c.label}</option>)}
+                  <option value="">온라인 수업 또는 현강 반을 선택해 주세요</option>
+                  {options.map(c => <option key={c.classId} value={c.classId}>{c.label}</option>)}
                 </select>
-                {!board.classes.length
-                  ? <span role="status">등록 가능한 현강 반이 없습니다. 수업 설정에서 반과 공개 상태를 확인해 주세요.</span>
+                {!options.length
+                  ? <span role="status">등록 가능한 수업이 없습니다. 수업 설정에서 반과 공개 상태를 확인해 주세요.</span>
                   : !draft.course && draft.courseLabel && <span role="status">반 정보가 변경되었습니다. 수강 반을 다시 선택해 주세요.</span>}
               </label>
-              <div className="fields">
-                <label>학생 이름<input required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></label>
-                <label>학생 본인 번호<input required type="tel" placeholder="010-0000-0000" value={draft.studentPhone} onChange={e => setDraft({ ...draft, studentPhone: e.target.value })} /></label>
-                <label>보호자 번호 (선택)<input type="tel" placeholder="010-0000-0000" value={draft.guardianPhone} onChange={e => setDraft({ ...draft, guardianPhone: e.target.value })} /></label>
-              </div>
-              <fieldset>
-                <legend>수강 확정 근거</legend>
-                <div className="choices">
-                  <label><input type="radio" name="kind" checked={!draft.paid} onChange={() => setDraft({ ...draft, paid: false, reference: '', paidOn: '', amount: '' })} />현장 명단 확인</label>
-                  <label><input type="radio" name="kind" checked={draft.paid} onChange={() => setDraft({ ...draft, paid: true, reference: '' })} />별도 수납 확인</label>
-                </div>
-                <p>{draft.paid ? '실제로 수납한 날짜와 금액을 증빙 내역과 대조해 주세요.' : '명단으로 수강만 확정합니다. 수납 상태는 미확인으로 남습니다.'}</p>
-              </fieldset>
-              {draft.paid && <div className="fields">
-                <label>수납일<input type="date" required value={draft.paidOn} onChange={e => setDraft({ ...draft, paidOn: e.target.value })} /></label>
-                <label>실제 수납액 (원)<input type="number" inputMode="numeric" required min={1} max={2147483647} step={1} value={draft.amount} onChange={e => setDraft({ ...draft, amount: e.target.value })} /></label>
-              </div>}
-              <label>{draft.paid ? '수납 증빙 번호 또는 기록 위치' : '확인한 명단 이름과 위치'}
-                <input required maxLength={200} value={draft.reference} placeholder={draft.paid ? '영수증 번호 등' : '현장 명단의 날짜, 반, 행 번호 등'} onChange={e => setDraft({ ...draft, reference: e.target.value })} />
-              </label>
-              <label>확인 담당자
-                <input required maxLength={40} value={draft.checkedBy} placeholder="직접 확인한 담당자 본인의 이름" onChange={e => setDraft({ ...draft, checkedBy: e.target.value })} />
-              </label>
+              {draft.course && <p className="scope">
+                {board.onlineClass?.classId === draft.course
+                  ? '온라인은 첫 차시와 공통 자료실만 개방합니다. 이후 차시는 별도로 관리해 주세요.'
+                  : '현강은 지정한 정규 강의의 전체 차시와 공통 자료실을 개방합니다.'}
+              </p>}
+              <RegistrationFields draft={draft} update={patch => setDraft({ ...draft, ...patch })} direct />
               {error && <p role="alert">{error}</p>}
-              <button className="primary" type="submit" disabled={!board.classes.length}>등록 내용 확인</button>
+              <button className="primary" type="submit" disabled={!options.length}>등록 내용 확인</button>
             </form>
           )}
         </section>
         <section aria-labelledby="recent-title">
           <h2 id="recent-title">최근 등록 내역</h2>
+          {modified && <p role="status">{modified} 등록 정보를 저장했습니다. 시트 반영 상태를 확인해 주세요.</p>}
           {delayedRosters > 0 && <p data-sheet="review">명단 반영 지연 {delayedRosters}건 · 확인 필요 목록에서 해당 월을 확인해 주세요.</p>}
           {lmsReviews > 0 && <p data-lms="review">대치온 확인 필요 {lmsReviews}건</p>}
           {board.discordUnavailable && <p role="alert">디스코드 연결 상태를 조회하지 못했습니다. 설정과 명단 연결을 확인해 주세요.</p>}
@@ -613,7 +602,7 @@ export default function RegularAdminPage() {
                   <div className="student">
                     <strong>{item.studentName}</strong> <span>{item.studentKey}</span>
                     <div>{item.classLabel}</div>
-                    <p>{monthLabel(item.month)} · {item.source === 'web' ? '홈페이지' : '현장'}</p>
+                    <p>{monthLabel(item.month)} · {item.source === 'web' ? '홈페이지' : '직접 등록'}</p>
                     <details>
                       <summary>등록 번호와 처리 정보</summary>
                       <p>등록 번호 <code>{item.id}</code></p>
@@ -625,6 +614,11 @@ export default function RegularAdminPage() {
                       {item.welcome?.at && <p>첫 안내 알림톡 · {checkedTime(item.welcome.at)}</p>}
                       {item.recovery?.at && <p>최근 재발급 요청 · {checkedTime(item.recovery.at)}</p>}
                     </details>
+                    <button type="button" className="link-button" disabled={paused || !!loadError}
+                      aria-label={item.studentName + ' ' + item.studentKey + ' 등록 정보 수정'}
+                      onClick={() => { cancelRead(); setModified(''); setEditing(item) }}>
+                      등록 정보 수정
+                    </button>
                   </div>
                   <div>
                     <p>{item.paid ? '수납 확인' : '수납 미확인'}</p>
@@ -663,30 +657,30 @@ export default function RegularAdminPage() {
           </>}
         </section>
       </>}
+      {editing && <EditRegistration row={editing} dismiss={updated => {
+        if (updated) setModified(editing.studentKey)
+        setEditing(null)
+      }} />}
       {linkTarget && <DiscordLinkDialog row={linkTarget} dismiss={() => setLinkTarget(null)} />}
       <style jsx>{`
         main { max-width: 840px; margin: auto; padding: 34px 20px 80px; font-size: 15px; color-scheme: dark; word-break: keep-all; overflow-wrap: anywhere; }
-        nav, .actions, .choices, button, nav :global(a), .result { display: flex; align-items: center; gap: 8px; }
+        nav, .actions, button, nav :global(a), .result { display: flex; align-items: center; gap: 8px; }
         nav { justify-content: space-between; margin-bottom: 28px; flex-wrap: wrap; }
         nav :global(a) { color: #9cbfff; text-decoration: none; font-size: 14px; }
         h1 { font-size: 28px; font-weight: 800; letter-spacing: -.03em; }
         h2 { font-size: 20px; font-weight: 750; letter-spacing: -.02em; margin-bottom: 8px; }
         p, dt { color: #aab5c8; font-size: 14px; font-weight: 400; }
         section { margin-top: 24px; border: 1px solid #ffffff1f; background: #ffffff0a; border-radius: 18px; padding: 26px; }
+        .scope { color: #b7d1ff; padding: 12px; border-radius: 10px; background: #16356960; }
         .hint { margin-bottom: 22px; }
         .updated { margin-top: 8px; font-size: 13px; font-variant-numeric: tabular-nums; }
         label [role=status] { color: #ffcf85; }
-        label, legend { font-size: 14px; font-weight: 600; }
+        label { font-size: 14px; font-weight: 600; }
         label { display: grid; gap: 7px; min-width: 0; }
-        input, select, button { border: 1px solid #ffffff30; border-radius: 10px; background: #0b111c; color: #fff; font: inherit; }
-        input:not([type=radio]), select { padding: 11px 12px; width: 100%; min-width: 0; font-size: 16px; font-weight: 400; }
-        input:focus-visible, select:focus-visible, button:focus-visible { outline: 2px solid #76abff; outline-offset: 2px; }
+        select, button { border: 1px solid #ffffff30; border-radius: 10px; background: #0b111c; color: #fff; font: inherit; }
+        select { padding: 11px 12px; width: 100%; min-width: 0; font-size: 16px; font-weight: 400; }
+        select:focus-visible, button:focus-visible { outline: 2px solid #76abff; outline-offset: 2px; }
         form { display: grid; gap: 20px; }
-        .fields { display: grid; gap: 14px; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
-        fieldset { min-width: 0; border: 0; }
-        .choices { flex-wrap: wrap; gap: 8px 22px; margin: 8px 0; }
-        .choices label { display: flex; align-items: center; padding: 6px 0; cursor: pointer; }
-        input[type=radio] { width: 17px; height: 17px; accent-color: #4d8bf5; }
         button { cursor: pointer; padding: 10px 16px; font-weight: 650; justify-content: center; }
         nav button { padding: 8px 12px; font-size: 13px; background: transparent; }
         button:hover { border-color: #80acff; }
@@ -733,7 +727,6 @@ export default function RegularAdminPage() {
         @media (max-width: 640px) {
           main { padding: 22px 14px 50px; }
           section { padding: 19px 16px; }
-          .fields { grid-auto-flow: row; }
           .billing button { grid-template-columns: 1fr auto; text-align: left; }
           .counts { grid-row: 2; grid-column: 1 / -1; justify-content: flex-start; }
           li { grid-template-columns: 1fr auto; gap: 6px; }

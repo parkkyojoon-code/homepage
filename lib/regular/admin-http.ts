@@ -6,6 +6,7 @@ import { DiscordFlowError } from './discord-contract'
 import { issueDiscord, requireRoster, withDiscordBoard } from './discord-store'
 import { withFollowupBoard } from './followup'
 import { setRecoveryPaused, withRecoveryBoard } from './recovery-admin'
+import { editDetails, editRegistration, EditError } from './admin-edits'
 
 export interface AdminPorts {
   enabled:boolean
@@ -64,6 +65,11 @@ export async function regularAdmin(request:Request,ports:AdminPorts) {
   try {
     if(!ports.enabled) return error('정규반 등록을 준비 중입니다.',404)
     if(!await ports.authed()) return error('관리자 로그인이 필요합니다.',401)
+    const ids=new URL(request.url).searchParams.getAll('id')
+    if(request.method==='GET' && ids.length){
+      if(ids.length!==1)return error('한 건씩 조회해 주세요.',400)
+      return json(await ports.run(db=>editDetails(db,ids[0])))
+    }
     if(request.method==='GET') return json(await ports.run(async db=>{
       const board=await adminBoard(db)
       if (!ports.discordSheet && !ports.followup) return board
@@ -89,15 +95,17 @@ export async function regularAdmin(request:Request,ports:AdminPorts) {
       }
       return {...board,...flags,registrations}
     }))
-    if(request.method!=='POST')return error('지원하지 않는 요청입니다.',405)
+    if(request.method!=='POST' && request.method!=='PATCH')return error('지원하지 않는 요청입니다.',405)
     if(!sameSite(request,ports.origin))return error('요청 출처를 확인할 수 없습니다.',403)
     const body=await readRegularBody(request)
     if('failure' in body)return body.failure
     const input=body.data
     const key=request.headers.get('Idempotency-Key')??''
+    if(request.method==='PATCH')return json(await ports.run(c=>editRegistration(c,key,input)))
     const result=await ports.run(c=>confirmOnsite(c,key,input))
     return json(result,result.duplicate?200:201)
   }catch(e){
+    if(e instanceof EditError)return error(e.message,e.status)
     if(e instanceof RegularPolicyError)return error(e.message,e.code==='OFFER_UNAVAILABLE'?409:400)
     if(e instanceof IntakeError)return error(errors[e.code],e.code==='NOT_READY'?503:['INVALID_KEY','CHECK_DATE'].includes(e.code)?400:409)
     return error('등록 기록을 확인할 수 없습니다. 잠시 후 같은 요청으로 다시 확인해 주세요.',503)

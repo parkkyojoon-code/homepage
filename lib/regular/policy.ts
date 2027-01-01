@@ -39,26 +39,30 @@ export function parseStudent(raw: unknown): RegularStudent {
 }
 
 const reference = singleLine.trim().min(1).max(200)
-const onsiteSchema = z.strictObject({
-  student: studentSchema,
-  classId: id,
-  checkedBy: singleLine.trim().min(1).max(40),
-  evidence: z.discriminatedUnion('kind', [
+const evidence = z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('roster'), reference }),
     z.strictObject({
       kind: z.literal('receipt'), reference, amount: won,
       paidOn: z.iso.date().regex(/^[1-9]/),
     }),
-  ]),
+  ])
+const checkedBy = singleLine.trim().min(1).max(40)
+const onsiteSchema = z.strictObject({
+  student: studentSchema, classId: id, checkedBy, evidence, noticePhone: phone.optional(),
 })
 export type OnsiteRegistration = z.output<typeof onsiteSchema>
 export type OnsiteEvidence = OnsiteRegistration['evidence']
 
 // checkedBy is a record of who checked the evidence, never an access credential.
-// The caller authenticates the administrator and checks classId against the offline roster.
+// The caller authenticates the administrator and checks classId against the current offer.
 export function parseOnsite(raw: unknown): OnsiteRegistration {
   return checked(onsiteSchema, raw, 'INVALID_ONSITE')
 }
+
+export const editSchema = z.strictObject({
+  id:z.uuidv4(), version:z.number().int().nonnegative(), student:studentSchema,
+  noticePhone:phone, checkedBy, reason:reference, evidence:evidence.optional(), acknowledged:z.literal(true),
+})
 
 const lmsId = id.regex(/^[1-9]\d*$/).refine(value => Number.isSafeInteger(Number(value)))
 export const sectionSchema = z.discriminatedUnion('mode', [

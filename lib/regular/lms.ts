@@ -74,6 +74,12 @@ async function claim(db:LedgerClient,scope:Scope) {
       LEFT JOIN regular27.bills b ON b.registration_id=r.id
       WHERE r.id=$1 AND EXISTS(SELECT 1 FROM regular27.lms_jobs WHERE ${current})`,args)
     if (!row) throw new Stale()
+    if(row.source==='web' && row.edit_version){
+      const {rows}=await db.query(`SELECT 1 FROM regular27.admin_edits a WHERE a.registration_id=$1 AND a.version=$2
+        AND a.new_data->'student'=$3::jsonb`,[row.id,row.edit_version,JSON.stringify({
+        name:row.name,studentPhone:row.student_phone,guardianPhone:row.guardian_phone})])
+      if(!rows.length)throw new Halt('identity')
+    }
     return row
   }
   async function advance(lectureId:number,prior:string,state:string,ids:number[],studentId:number) {
@@ -104,11 +110,17 @@ async function checkEvidence(row:Row,payment:PaymentProvider) {
   if (row.state!=='confirmed' || row.preexisting || !row.has_request) throw new Halt('payment')
   if (row.source==='onsite') {
     const proof=row.evidence as {kind?:string;reference?:string}|null
-    if (row.mode!=='offline' || row.bill_id || !row.checked_by || !proof?.reference ||
+    if ((row.mode!=='offline' && row.mode!=='online') || (row.section as {mode?:string})?.mode!==row.mode ||
+        row.bill_id || !row.checked_by || !proof?.reference ||
         !['roster','receipt'].includes(proof.kind ?? '')) throw new Halt('payment')
     return
   }
-  const bill=frozenJob(row,String(row.bill_id))
+  // After an audited edit the LMS follows the corrected identity. The original
+  // quote and provider receipt still authorize the original price and course.
+  const original=(row.web_quote as {student?:{name:string;studentPhone:string;guardianPhone:string|null}})?.student
+  const evidence=row.edit_version && original ? {...row,name:original.name,student_phone:original.studentPhone,
+    guardian_phone:original.guardianPhone} : row
+  const bill=frozenJob(evidence,String(row.bill_id))
   if (row.source!=='web' || row.phase!=='paid' || !row.paid_at || row.account!==payment.accountId ||
       !bill || bill.amountWon!==row.paid_amount) throw new Halt('payment')
   const observation=await payment.read(bill.billId).catch(()=>{throw new Halt('payment_read',true)})

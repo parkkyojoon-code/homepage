@@ -26,7 +26,7 @@ function label(s: RegularSection) {
 }
 // The class option is valid only for this exact offer, including changed schedules.
 function choiceKey(offer:RegularOffer, section:RegularSection) {
-  return digest([offer.productId,offer.year,offer.revision,offer.offlineTuition,section])
+  return digest([offer.productId,offer.year,offer.revision,section.mode==='online'?offer.onlineTuition:offer.offlineTuition,section])
 }
 async function config(c: Client, lock=false) {
   const {rows:[row]} = await c.query('SELECT * FROM regular27.intake WHERE singleton' + (lock ? ' FOR UPDATE' : ''))
@@ -63,7 +63,10 @@ export async function adminBoard(c:Client) {
     classId:choiceKey(offer,s), label:label(s),
   })) : []
   const registrations=(await c.query(summary+' ORDER BY r.confirmed_at DESC, r.id')).rows.map(displayRegistration)
-  return {classes,registrations,billing:await billingBoard(c)}
+  const online=offer?.productId===operonId && offer.webPublished!==false
+    ? offer.sections.find(s=>s.mode==='online' && s.enabled) : null
+  return {classes,...(online && offer && {onlineClass:{classId:choiceKey(offer,online),label:label(online)}}),
+    registrations,billing:await billingBoard(c)}
 }
 
 async function saveRequest(c:Client, key:string, fingerprint:string, id:string, source:string) {
@@ -115,8 +118,9 @@ export async function confirmOnsite(c:Client,key:string,raw:unknown,now=Date.now
     const prior=await replay(c,key,fingerprint)
     if(prior) return {registration:displayRegistration((await c.query(summary+' AND r.id=$1',[prior])).rows[0]),duplicate:true}
     const offer=activeOffer(cfg.offer)
-    const section=offer.sections.find(s=>s.enabled && s.mode==='offline' && choiceKey(offer,s)===intake.classId)
-    if(offer.webPublished===false || !section || section.mode!=='offline')throw new IntakeError('CLASS_CHANGED')
+    const section=offer.sections.find(s=>s.enabled && (s.mode==='offline'||offer.productId===operonId) && choiceKey(offer,s)===intake.classId)
+    if(offer.webPublished===false || !section)throw new IntakeError('CLASS_CHANGED')
+    const tuition=section.mode==='offline'?offer.offlineTuition:offer.onlineTuition
     const receipt=intake.evidence.kind==='receipt' ? intake.evidence : null
     const confirmedAt = new Date(now).toISOString()
     const confirmedDay = dayKST(now)
@@ -129,19 +133,20 @@ export async function confirmOnsite(c:Client,key:string,raw:unknown,now=Date.now
       // Keep the original web quote and request for audit. Only a genuinely unclaimed
       // web request can convert to on-site. A reserved bill never expires into a retry.
       if(slot.waiting.class_id!==section.classId ||
-         slot.waiting.mode!=='offline') throw new IntakeError('IDENTITY_REVIEW')
+         slot.waiting.mode!==section.mode) throw new IntakeError('IDENTITY_REVIEW')
       const result=await c.query(`UPDATE regular27.registrations SET source='onsite',state='confirmed',
         textbook_fee=0,confirmed_at=$9,month=$10,evidence=$2,checked_by=$3,paid_amount=$4,paid_on=$5
         WHERE id=$1 AND source='web' AND state='waiting' AND section=$6::jsonb AND tuition=$7 AND web_quote->>'productId'=$8
           AND NOT EXISTS(SELECT 1 FROM regular27.bills WHERE registration_id=$1) RETURNING id`,
-        [id,...evidence,JSON.stringify(section),offer.offlineTuition,offer.productId,confirmedAt,rosterMonth])
+        [id,...evidence,JSON.stringify(section),tuition,offer.productId,confirmedAt,rosterMonth])
       if(!result.rows.length)throw new IntakeError('BILL_REVIEW')
     } else {
       await c.query(`INSERT INTO regular27.registrations(id,student_key,class_id,class_label,month,mode,
         source,state,tuition,textbook_fee,section,confirmed_at,evidence,checked_by,paid_amount,paid_on)
-        VALUES($1,$2,$3,$4,$5,'offline','onsite','confirmed',$6,0,$7,$12,$8,$9,$10,$11)`,
-        [id,slot.key,section.classId,label(section),rosterMonth,offer.offlineTuition,JSON.stringify(section),...evidence,confirmedAt])
+        VALUES($1,$2,$3,$4,$5,$13,'onsite','confirmed',$6,0,$7,$12,$8,$9,$10,$11)`,
+        [id,slot.key,section.classId,label(section),rosterMonth,tuition,JSON.stringify(section),...evidence,confirmedAt,section.mode])
     }
+    if(intake.noticePhone)await c.query('UPDATE regular27.registrations SET notice_phone=$2 WHERE id=$1',[id,intake.noticePhone])
     await saveRequest(c,key,fingerprint,id,'onsite')
     await rosterJob(c,id)
     if(offer.productId===operonId) await enqueueLms(c,id,section)

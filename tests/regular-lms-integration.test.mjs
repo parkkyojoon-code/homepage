@@ -6,6 +6,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { operonStudent } from '../.regular-build/lib/regular/operon-http.js'
 import { makeOperon } from '../.regular-build/lib/regular/operon.js'
 import { adminBoard, confirmOnsite } from '../.regular-build/lib/regular/ledger.js'
+import { editRegistration } from '../.regular-build/lib/regular/admin-edits.js'
 import { sendNextBill, pollNextPayment } from '../.regular-build/lib/regular/billing.js'
 import { runNextLms } from '../.regular-build/lib/regular/lms.js'
 import { regularAdmin } from '../.regular-build/lib/regular/admin-http.js'
@@ -104,7 +105,8 @@ describe('오페론 최초 수강 확정과 대치온 연결', () => {
   const db = new PGlite()
   let offer, fixture
   before(async () => {
-    for (const file of ['001_initial.sql', '002_billing.sql', '003_lms.sql'])
+    for (const file of ['001_initial.sql', '002_billing.sql', '003_lms.sql',
+      '004_discord.sql', '005_welcome.sql', '006_recovery.sql', '007_admin_edits.sql'])
       await db.exec(readFileSync(new URL('../db/regular/' + file, import.meta.url), 'utf8'))
   })
   after(async () => db.close())
@@ -153,6 +155,22 @@ describe('오페론 최초 수강 확정과 대치온 연결', () => {
     assert.equal(registration.paid, false)
     return { studentKey: registration.studentKey, registrationId: registration.id }
   }
+  async function directOnline(evidence, noticePhone) {
+    const { onlineClass } = await adminBoard(db)
+    const request = new Request(origin + '/api/admin/regular', {
+      method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() },
+      body: JSON.stringify({ student, classId: onlineClass.classId, evidence, noticePhone, checkedBy: '검수 담당자' }),
+    })
+    const response = await regularAdmin(request, { enabled: true, origin, authed: async () => true, run: fn => fn(db) })
+    assert.equal(response.status, 201)
+    const { registration: row } = await response.json()
+    assert.equal(row.source, 'onsite')
+    assert.equal(row.paid, evidence.kind === 'receipt')
+    const scope = { studentKey: row.studentKey, registrationId: row.id }
+    assert.equal(await sendNextBill(db, fixture.ports.payment, scope), 'empty')
+    assert.equal(await pollNextPayment(db, fixture.ports.payment, scope), 'empty')
+    return scope
+  }
 
   it('온라인 신규 등록은 고정된 첫 차시만 열고, 다른 청구 번호로 학생을 찾거나 다시 등록하지 않는다', async () => {
     const scope = await web()
@@ -170,6 +188,60 @@ describe('오페론 최초 수강 확정과 대치온 연결', () => {
     assert.ok(effects.reads.length > 1 && effects.reads.every(id => id === fixture.approval.billId))
     assert.deepEqual((await registration()).lms, { status: 'done', issue: null, completed: 1, total: 1, studentId: String(profile.id) })
   })
+
+  it('온라인 직접 등록에서 첫 차시 등록 후 공통 자료실 확인이 실패하면 완료나 재청구로 이어지지 않는다', async () => {
+    const scope = await directOnline({ kind: 'roster', reference: '온라인 검수 명단 2행' }, student.guardianPhone)
+    const { ports, effects } = fixture
+    const firstAccess = ports.access.ensureFirstLessonAccess
+    ports.access.ensureFirstLessonAccess = async job => {
+      await firstAccess(job)
+      throw Error('VERIFY_LIBRARY')
+    }
+    assert.equal(await run(scope), 'review')
+    assert.equal(await run(), 'empty')
+    assert.equal((await registration()).lms.completed, 0)
+    assert.deepEqual(effects.first.map(g => g.weeklyLectureId), [211])
+    assert.deepEqual([effects.enrolled, effects.all, effects.sent, effects.reads], [[], [], [], []])
+  })
+
+  for (const [scenario, mismatch] of [
+    ['승인 내역 일치', null],
+    ['승인 금액 변경', 'amount'],
+    ['수정 이력과 학생 정보 불일치', 'identity'],
+  ]) {
+    it('결제 후 관리자 연락처 정정 시 원래 견적을 유지하고 수납과 수정 이력을 다시 확인한다 · ' + scenario, async () => {
+      const scope = await web('online', true, student.guardianPhone)
+      const { effects, approval } = fixture
+      const quote = async () => (await db.query(
+        'SELECT web_quote FROM regular27.registrations WHERE id=$1', [scope.registrationId])).rows[0].web_quote
+      const original = await quote()
+      const corrected = { name: '정정 검수', studentPhone: '01000005555', guardianPhone: '01000006666' }
+      const edit = await editRegistration(db, randomUUID(), {
+        id: scope.registrationId, version: 0, student: corrected, noticePhone: corrected.guardianPhone,
+        checkedBy: '검수 담당자', reason: '학생과 보호자 연락처 재확인', acknowledged: true,
+      })
+      assert.deepEqual(edit, { ok: true, duplicate: false })
+      assert.deepEqual(original.student, student)
+      assert.equal(original.total, 439000)
+      const reads = effects.reads.length
+      if (mismatch === 'amount') approval.amountWon -= 1
+      if (mismatch === 'identity')
+        await db.query("UPDATE regular27.students SET student_phone='01000007777' WHERE student_key=$1", [scope.studentKey])
+      assert.equal(await run(scope), mismatch ? 'review' : 'done')
+      assert.equal(await run(scope), 'empty')
+      assert.deepEqual(await quote(), original)
+      assert.equal(effects.sent.length, 1)
+      if (mismatch !== 'identity') {
+        assert.ok(effects.reads.length > reads)
+        assert.ok(effects.reads.every(id => id === approval.billId))
+      }
+      if (mismatch) return noGrants()
+      assert.deepEqual(effects.created, [corrected])
+      assert.deepEqual(effects.first, [{ lectureId: 101, studentId: profile.id, weeklyLectureId: 211, studentPhone: corrected.studentPhone }])
+      assert.ok(!effects.phones.includes(student.studentPhone))
+      assert.deepEqual([effects.enrolled, effects.all], [[], []])
+    })
+  }
 
   for (const viaWeb of [true, false]) {
     it((viaWeb ? '홈페이지 현강 결제' : '현장 명단 확정') + ' 후 지정한 정규 강의의 전 차시만 열고 같은 학생의 기존 계정을 사용한다', async () => {
@@ -466,21 +538,23 @@ describe('오페론 최초 수강 확정과 대치온 연결', () => {
         online: { roleId: id(8), label: '온라인' }, sat: { roleId: id(9), label: '검수관 · 토요일 오전' },
       } }
     before(async () => {
-      for (const file of ['004_discord.sql', '005_welcome.sql', '006_recovery.sql'])
-        await db.exec(readFileSync(new URL('../db/regular/' + file, import.meta.url), 'utf8'))
       await db.query('UPDATE regular27.intake SET roster_file=$1', [sheetId])
     })
 
-    for (const [path, classId, viaWeb, phone, retry] of [
+    for (const [path, classId, viaWeb, phone, retry, evidence] of [
       ['홈페이지 온라인 결제', 'online', true, student.guardianPhone, false],
       ['홈페이지 현강 결제와 첫 안내 실패 시 학생 요청에 따른 재발급', 'sat', true, '01000004444', true],
       ['현장 명단 확정', 'sat', false, student.studentPhone, false],
+      ['명단으로 온라인 직접 등록', 'online', false, '01000004444', false,
+        { kind: 'roster', reference: '온라인 검수 명단 1행' }],
+      ['별도 수납으로 온라인 직접 등록', 'online', false, student.guardianPhone, false,
+        { kind: 'receipt', reference: '온라인 수납 검수', amount: 439000, paidOn: new Date().toISOString().slice(0, 10) }],
     ]) {
       it(path + ' 후 학생카드를 늦게 제출해도 한 번만 등록하고 같은 학생의 상태를 갱신한다', async () => {
         const online = classId === 'online'
         const mode = online ? 'online' : 'offline'
         const section = config.classes[classId]
-        const scope = viaWeb ? await web(classId, true, phone) : await onsite()
+        const scope = viaWeb ? await web(classId, true, phone) : evidence ? await directOnline(evidence, phone) : await onsite()
         const { effects } = fixture
         const messages = []
         const provider = { async send(message) {
@@ -545,16 +619,19 @@ describe('오페론 최초 수강 확정과 대치온 연결', () => {
         assert.deepEqual(writes, [['invite', user.id], ['role', user.id, section.roleId],
           ['room', user.id, 'regular27:' + scope.registrationId]])
         assert.deepEqual(effects.sent.map(b => b.amountWon), viaWeb ? [online ? 439000 : 839000] : [])
+        if (!viaWeb) assert.deepEqual(effects.reads, [])
         assert.deepEqual(effects.created, [student])
         assert.deepEqual(effects.enrolled.map(g => g.lectureId), online ? [] : [101, 102])
-        assert.deepEqual(effects.first.map(g => g.weeklyLectureId), online ? [211] : [])
+        // The first-lesson adapter verifies the common library with this one pinned lesson.
+        assert.deepEqual(effects.first, online
+          ? [{ lectureId: 101, studentId: profile.id, weeklyLectureId: 211, studentPhone: student.studentPhone }] : [])
         assert.deepEqual(effects.all.map(g => g.weeklyLectureIds), online ? [] : [[211, 212], [221, 222]])
         const response = await regularAdmin(new Request(origin), { ...ports, discordSheet: sheetId, authed: async () => true })
         const { registrations } = await response.json()
         assert.equal(registrations.length, 1)
         const [row] = registrations
         assert.equal(row.id, scope.registrationId)
-        assert.equal(row.paid, viaWeb)
+        assert.equal(row.paid, viaWeb || evidence?.kind === 'receipt')
         assert.equal(row.lms.studentId, String(profile.id))
         assert.equal(row.welcome.status, delivery)
         assert.equal(row.welcome.recipientLast4, phone.slice(-4))

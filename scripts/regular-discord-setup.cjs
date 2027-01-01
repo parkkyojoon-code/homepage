@@ -11,7 +11,7 @@ const {discordBot}=require('../.regular-build/lib/regular/discord-rest.js')
 const {readOperon}=require('../.regular-build/lib/regular/operon.js')
 const {saveInitialDraft,addDraftCampus,readDraft,summary}=require('./regular-operon-draft.cjs')
 
-const migrations=['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery']
+const migrations=['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits']
 const role='regular27_discord'
 const safe=new Set(['INVALID_TARGET','UNSAFE_SETUP','EXISTING_SCHEMA_OR_ROLE','INVALID_INITIAL_ROSTER',
   'DRAFT_MAPPING','DRAFT_NOT_EMPTY_OR_NOT_READY','DRAFT_MISMATCH','INVALID_DRAFT','DRAFT_EXPIRED','DRAFT_CAMPUS_EXISTS',
@@ -58,12 +58,15 @@ async function assertScope(db){
   const {rows:[s]}=await db.query(`SELECT
     to_regclass('regular27.discord_pauses') IS NOT NULL AND
     to_regclass('regular27.discord_reissues') IS NOT NULL AND
+    to_regclass('regular27.admin_edits') IS NOT NULL AND
     to_regclass('regular27.confirmed_enrollments') IS NOT NULL AS complete,
     has_column_privilege('regular27_discord','regular27.discord_links','state','UPDATE') AS permitted,
     has_column_privilege('regular27_discord','regular27.discord_links','invite_code','SELECT') OR
     has_column_privilege('regular27_discord','regular27.discord_links','token_hash','SELECT') OR
-    has_column_privilege('regular27_discord','regular27.registrations','web_quote','SELECT') OR
-    has_column_privilege('regular27_discord','regular27.registrations','state','UPDATE') OR
+    has_any_column_privilege('regular27_discord','regular27.registrations','INSERT,UPDATE,REFERENCES') OR
+    EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid=to_regclass('regular27.registrations')
+      AND a.attnum>0 AND NOT a.attisdropped AND a.attname NOT IN ('id','section')
+      AND has_column_privilege('regular27_discord',a.attrelid,a.attnum,'SELECT')) OR
     EXISTS (SELECT 1 FROM pg_class t JOIN pg_namespace n ON t.relnamespace=n.oid
       WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_%'
         AND t.relkind IN ('r','p','v','m','f') AND has_schema_privilege('regular27_discord',n.oid,'USAGE')

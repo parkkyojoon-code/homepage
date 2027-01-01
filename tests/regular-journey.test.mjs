@@ -29,7 +29,7 @@ async function database(t){
     db=new PGlite()
     t.after(()=>db.close())
   }
-  for(const name of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery']){
+  for(const name of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits']){
     const sql=readFileSync(new URL('../db/regular/'+name+'.sql',import.meta.url),'utf8')
     if(db.exec)await db.exec(sql)
     else await db.query(sql)
@@ -248,4 +248,21 @@ test('오페론 첫 등록 통합 검수 · 온라인·홈페이지 현강·현�
   assert.deepEqual([sheets.all.slice(0,8),sheets.month],original)
   assert.deepEqual(sheets.months.map(rows=>rows.length-1),[7,2,1,0,0,0,0,0,0,0,0,0])
   assert.deepEqual([bills.length,profiles.length,accessed.length,sheets.writes.length,sheets.all.length-1],[2,3,3,3,10])
+
+  // Repeat on native PostgreSQL in CI. A correction must not run the original
+  // onboarding jobs again or touch January's imported records.
+  const correction={id:third.registrationId,version:0,student:onsite,checkedBy:'QA',noticePhone:onsite.studentPhone,
+    evidence:{kind:'receipt',reference:'검수 영수증',amount:799000,paidOn:'2027-02-28'},reason:'현장 수납 확인',acknowledged:true}
+  const editKey=randomUUID()
+  const patch=()=>regularAdmin(new Request(origin+'/api/admin/regular',{method:'PATCH',headers:{origin,
+    'Content-Type':'application/json','Idempotency-Key':editKey},body:JSON.stringify(correction)}),app)
+  assert.equal((await patch()).status,200)
+  assert.equal((await (await patch()).json()).duplicate,true)
+  assert.equal(await publish(),'synced')
+  assert.equal(await publish(),'empty')
+  assert.equal(sheets.months[2][1][6],'확인')
+  assert.deepEqual(sheets.months[2][1].slice(12,15),[onsite.studentPhone,799000,'2027-02-28'])
+  assert.equal(await grant(third),'empty')
+  assert.deepEqual([bills.length,profiles.length,accessed.length,sheets.all.length-1],[2,3,3,10])
+  assert.deepEqual([sheets.all.slice(0,8),sheets.month],original)
 })

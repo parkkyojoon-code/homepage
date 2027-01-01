@@ -43,7 +43,7 @@ describe('오페론 신청별 알림톡 수신 번호', () => {
     SET web_quote=jsonb_set(web_quote,'{noticePhone}',to_jsonb($1::text))`,[value])
 
   before(async () => {
-    for (const file of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery'])
+    for (const file of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits'])
       await db.exec(readFileSync(new URL('../db/regular/'+file+'.sql',import.meta.url),'utf8'))
   })
   after(() => db.close())
@@ -187,7 +187,7 @@ describe('오페론 신청별 알림톡 수신 번호', () => {
   it('학생에게만 문자를 보내던 이전 작업자는 새 웹에서 발송 전 확인을 통과하지 못한다',async () => {
     await register(direct)
     await pay()
-    const oldGuide = createHash('sha256').update(JSON.stringify(['regular27-welcome-v1',
+    const oldGuide = createHash('sha256').update(JSON.stringify(['regular27-welcome-v2-alimtalk',
       settings.origin,settings.sheetId,settings.notionUrl])).digest('base64url')
     await assert.rejects(runNextWelcome(db,provider,settings,batch,(url,init)=>
       preflight(url,{...init,body:JSON.stringify({...JSON.parse(init.body),guide:oldGuide})})),/WELCOME_WEB_NOT_READY/)

@@ -72,7 +72,8 @@ test('first signups use an isolated roster; no hidden duplicate after lost reply
   t.after(()=>db.close())
   await db.exec(readFileSync(new URL('../db/regular/001_initial.sql',import.meta.url),'utf8'))
   await db.exec(readFileSync(new URL('../db/regular/002_billing.sql',import.meta.url),'utf8'))
-  await db.exec(readFileSync(new URL('../db/regular/003_lms.sql',import.meta.url),'utf8'))
+  for(const file of ['003_lms','004_discord','005_welcome','006_recovery','007_admin_edits'])
+    await db.exec(readFileSync(new URL('../db/regular/'+file+'.sql',import.meta.url),'utf8'))
   const ports={enabled:true,origin:url,authed:async()=>true,run:fn=>fn(db)}
   const f=seeded()
   const count=async table=>(await db.query('SELECT count(*)::int AS n FROM regular27.'+table)).rows[0].n

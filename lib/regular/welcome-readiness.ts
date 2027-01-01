@@ -9,7 +9,7 @@ const digest=(parts:string[])=>createHash('sha256').update(JSON.stringify(parts)
 export function guideVersion({origin,sheetId,notionUrl}:Target) {
   // A legacy worker would send to the student even if another recipient was
   // selected. Require both sides of a rolling deployment to know about it.
-  return digest(['regular27-welcome-v2-alimtalk',origin,sheetId,notionUrl])
+  return digest(['regular27-welcome-v3-admin-recipient',origin,sheetId,notionUrl])
 }
 
 export async function rosterVersion(db:LedgerClient,sheetId:string) {

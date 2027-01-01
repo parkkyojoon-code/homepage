@@ -51,7 +51,9 @@ describe('정규반 문자·디스코드 1인 검수 DB',()=>{
     assert.deepEqual(rows,[{registration_id:scope.registrationId,student_key:scope.studentKey,
       class_id:'linktest',class_label:'검수 전용 · 디스코드 연결',student_phone:contact.studentPhone,
       source:'onsite',paid_amount:null,roster_file:sheetId}])
-    for (const table of ['bills','discord_links','discord_sessions','welcome_messages','discord_reissues'])
+    assert.deepEqual((await db.query('SELECT notice_phone,edit_version FROM regular27.registrations')).rows,
+      [{notice_phone:null,edit_version:0}])
+    for (const table of ['bills','discord_links','discord_sessions','welcome_messages','discord_reissues','admin_edits'])
       assert.equal((await db.query('SELECT 1 FROM regular27.'+table)).rows.length,0)
   })
 })

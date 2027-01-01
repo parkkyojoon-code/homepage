@@ -31,7 +31,7 @@ describe('등록한 디스코드 계정으로 이어하기',()=>{
   const db=new PGlite()
   let ports,reg,account,calls,token,first
   before(async()=>{
-    for (const file of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery'])
+    for (const file of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits'])
       await db.exec(readFileSync(new URL('../db/regular/'+file+'.sql',import.meta.url),'utf8'))
   })
   after(()=>db.close())
