@@ -246,7 +246,7 @@ export default function DiscordConnect({ recoveryEnabled = false, reissueEnabled
   const confirmation = view?.confirmation
   return <main data-regular-discord className={s.page + ' ' + d.page}>
     <div className={d.wrap}>
-      <p className={d.brand}>박교준 수리논술 · 2027학년도 정규반</p>
+      <p className={d.brand}>박교준 수리논술 · 2027년 정규반</p>
       <h1>{loginOnly ? '디스코드 로그인 검수' : '디스코드 개인관리방'}</h1>
       {!loginOnly && current >= 0 && <ol className={d.steps} aria-label="연결 순서">
         {steps.map((name, i) => <li key={name} aria-current={i === current ? 'step' : undefined} data-done={i < current}>

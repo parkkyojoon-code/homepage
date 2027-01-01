@@ -7,6 +7,7 @@ const {januaryRoster}=require('../.regular-build/lib/regular/sheets.js')
 const {insertJanuary,rosterTargets}=require('../.regular-build/lib/regular/worker.js')
 const {automationTransaction}=require('../.regular-build/lib/daechion/automation-store.js')
 const {run}=require('./regular-discord.cjs')
+const {discordBot}=require('../.regular-build/lib/regular/discord-rest.js')
 const {readOperon}=require('../.regular-build/lib/regular/operon.js')
 const {saveInitialDraft,addDraftCampus,readDraft,summary}=require('./regular-operon-draft.cjs')
 
@@ -131,9 +132,26 @@ async function execute(env){
     const report=await run(['check',name],env,{withClient:fn=>fn(db)})
     const {current}=await readOperon(db)
     await db.query('COMMIT')
-    const server=await run(['inspect'],env)
+    // Use a single live channel inventory for both the installation report and
+    // the exact draft check. A draft may use only some configured campuses.
+    let snapshot
+    const makeProvider=cfg=>({
+      async inspectServer(ids){
+        if(!snapshot) snapshot=await discordBot(cfg,env.REGULAR27_DISCORD_BOT_TOKEN).inspectServer(ids)
+        return {...snapshot,categories:snapshot.categories.filter(c=>ids.includes(c.categoryId))}
+      },
+    })
+    const server=await run(['inspect'],env,{makeProvider})
+    let rooms
+    if(current && current.offer.webPublished===false){
+      const result=await run(['readiness',name],env,{
+        revision:current.offer.revision,withClient:fn=>fn(db),makeProvider,
+      })
+      rooms=result.classes.map(c=>c.remaining)
+    }
     return {...server,scope:'regular27-check',roster:true,schemaReady:true,
       activeClasses:report.classes.length,configured:report.configured,
+      ...(rooms?{draftRoomSlots:rooms,draftRoomsReady:rooms.every(n=>n!==null&&n>0)}:{}),
       ...(current?{published:current.offer.webPublished,...summary(current.settings)}:{})}
   }finally{await db.end()}
 }

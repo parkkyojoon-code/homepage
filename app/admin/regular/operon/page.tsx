@@ -5,7 +5,7 @@ import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { ArrowLeft, ExternalLink, Plus, RefreshCw, Trash2 } from 'lucide-react'
-import { operon, type OperonBoard, type OperonLecture, type OperonSettings } from '@/lib/regular/public'
+import { operon, type OperonBoard, type OperonLecture, type OperonRoomCheck, type OperonSettings } from '@/lib/regular/public'
 import styles from './operon.module.css'
 
 const endpoint = '/api/admin/regular/operon'
@@ -53,6 +53,8 @@ export default function OperonSettingsPage() {
   const [error, setError] = useState('')
   const [reload, setReload] = useState(0)
   const [showReview, setShowReview] = useState(false)
+  const [rooms, setRooms] = useState<OperonRoomCheck[]>([])
+  const [checking, setChecking] = useState(false)
   const [busy, setBusy] = useState(false)
   const saving = useRef(false)
 
@@ -119,8 +121,37 @@ export default function OperonSettingsPage() {
     value && draft.textbookFee ? won(value + draft.textbookFee) : '미입력')
   function edit(change: Partial<OperonSettings>) {
     setDraft(previous => previous && { ...previous, ...change })
+    setRooms([])
     setNotice('')
     setError('')
+  }
+
+  async function checkDiscord() {
+    if (!version || published || changed || saving.current) return
+    saving.current = true
+    setBusy(true)
+    setChecking(true)
+    setRooms([])
+    setError('')
+    setNotice('')
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'check-discord', version }),
+        signal: AbortSignal.timeout(20000),
+      })
+      if (response.status === 401) return router.replace('/admin')
+      const result = await response.json()
+      if (!response.ok) return setError(result?.error || '디스코드 연결을 확인하지 못했습니다.')
+      if (result.version !== version || !Array.isArray(result.rooms) || !result.rooms.length) throw Error()
+      setRooms(result.rooms)
+    } catch {
+      setError('디스코드 연결을 확인하지 못했습니다. 잠시 후 다시 점검해 주세요.')
+    } finally {
+      setChecking(false)
+      setBusy(false)
+      saving.current = false
+    }
   }
 
   async function save(action: 'save' | 'publish' | 'hide') {
@@ -134,6 +165,7 @@ export default function OperonSettingsPage() {
     }
     saving.current = true
     setBusy(true)
+    setRooms([])
     try {
       const response = await fetch(endpoint, {
         method: action === 'hide' ? 'PATCH' : 'PUT',
@@ -172,7 +204,7 @@ export default function OperonSettingsPage() {
       <header className={styles.product}>
         <Image src={operon.image} alt="" unoptimized width={96} height={96} />
         <div>
-          <p>2027학년도 · 프로세스1</p>
+          <p>2027년 · 프로세스1</p>
           <h1>{operon.name}</h1>
           <p>{operon.duration}</p>
         </div>
@@ -311,6 +343,30 @@ export default function OperonSettingsPage() {
             </div>
             {!board.publicEnabled ? <p className={styles.hint}>홈페이지 노출이 꺼져 있습니다. 공개 설정을 저장해도 학생에게 표시되지 않습니다.</p>
               : !board.intakeEnabled && <p className={styles.hint}>홈페이지 접수가 꺼져 있습니다. 상품을 공개해도 신청은 받지 않습니다.</p>}
+            {!published && version && !changed && (
+              <div className={styles.rooms}>
+                <button type="button" disabled={busy || showReview} onClick={() => void checkDiscord()}>
+                  {checking ? '디스코드 확인 중…' : '디스코드 연결 점검'}
+                </button>
+                {rooms.length > 0 && (
+                  <div aria-live="polite">
+                    <strong>개인관리방 여유 공간</strong>
+                    <ul>
+                      {rooms.map(row => (
+                        <li key={row.label}>
+                          <span>{row.label}</span>
+                          <b data-issue={!row.remaining}>{row.remaining === null ? '연결 없음'
+                            : row.remaining === 0 ? '공간 부족' : row.remaining + '개'}</b>
+                        </li>
+                      ))}
+                    </ul>
+                    {rooms.some(row => !row.remaining)
+                      ? <p className={styles.hint}>표시된 반의 캠퍼스 이름과 디스코드 설정을 확인한 뒤 다시 점검해 주세요.</p>
+                      : <p>같은 캠퍼스의 여러 반은 표시된 공간을 함께 사용합니다. 공개할 때 다시 확인합니다.</p>}
+                  </div>
+                )}
+              </div>
+            )}
             {notice && <p role="status">{notice}</p>}
             {error && <div role="alert">
               <p>{error}</p>
@@ -329,7 +385,9 @@ export default function OperonSettingsPage() {
                 <button className={styles.primary} type="submit" disabled={busy || !lectures}>비공개로 저장</button>
               </> : showReview ? <>
                 <p>결제 금액, 온라인 첫 차시(1~4주), 현강 정규 강의 목록을 확인하셨나요?</p>
-                <button className={styles.primary} type="button" disabled={busy} onClick={() => void save('publish')}>공개 설정 확정</button>
+                <button className={styles.primary} type="button" disabled={busy} onClick={() => void save('publish')}>
+                  {busy ? '대치온·디스코드 확인 중…' : '공개 설정 확정'}
+                </button>
                 <button type="button" disabled={busy} onClick={() => setShowReview(false)}>돌아가기</button>
               </> : (
                 <button type="button" disabled={busy || !lectures || !firstLesson || firstChanged} className={styles.primary} onClick={() => {

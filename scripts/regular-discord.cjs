@@ -1,15 +1,18 @@
 /* eslint-disable @typescript-eslint/no-require-imports -- Dedicated Node entrypoint. */
 const { setTimeout: sleep }=require('node:timers/promises')
+const { once: waitFor }=require('node:events')
+const { createServer }=require('node:http')
 const { z }=require('zod')
 const { withAutomationClient }=require('../.regular-build/lib/daechion/database.js')
 const { botSettings,discordClassKey,discordSettings,roomCategories,runNextDiscord }=require('../.regular-build/lib/regular/discord-worker.js')
 const { discordBot }=require('../.regular-build/lib/regular/discord-rest.js')
 const { requireRoster }=require('../.regular-build/lib/regular/discord-store.js')
+const { parseOffer }=require('../.regular-build/lib/regular/policy.js')
 
 function argumentsFor(args,env) {
   const [command,dbName,studentKey,registrationId,discordId]=args
   if (command==='inspect' && args.length===1) return {command}
-  if (!['check','preflight','one','worker'].includes(command) || args.length!==(command==='one'?5:2) ||
+  if (!['check','preflight','readiness','serve-check','one','worker'].includes(command) || args.length!==(command==='one'?5:2) ||
       !dbName || dbName!==env.REGULAR27_DATABASE_NAME || !env.REGULAR27_SHEET_ID)
     throw Error('INVALID_COMMAND')
   if (['one','worker'].includes(command) && env.REGULAR27_DISCORD_BOT_ENABLED!=='true') throw Error('BOT_DISABLED')
@@ -18,24 +21,73 @@ function argumentsFor(args,env) {
       !z.iso.datetime({offset:true}).safeParse(from).success)) throw Error('LOOP_DISABLED')
   if (command==='one' && (!/^R27-\d{3,10}$/.test(studentKey) || !z.uuidv4().safeParse(registrationId).success ||
       !/^[1-9]\d{16,19}$/.test(discordId))) throw Error('INVALID_COMMAND')
-  return {command,dbName,scope:command==='one'?{registrationId,studentKey,discordId}:{from}}
+  const serve=env.REGULAR27_DISCORD_READINESS_ENABLED==='true' && ['serve-check','worker'].includes(command)
+  if ((command==='serve-check'&&!serve) || (serve&&env.RAILWAY_PUBLIC_DOMAIN)) throw Error('READINESS_DISABLED')
+  return {command,dbName,serve,scope:command==='one'?{registrationId,studentKey,discordId}:{from}}
 }
+
+const inventory=z.object({
+  serverRemaining:z.int().min(0).max(500),
+  categories:z.array(z.object({categoryId:z.string(),remaining:z.int().min(0).max(50)})).max(50),
+})
 
 // Count shared capacity once, even if several classes use the same pool.
 async function inspectPools(config,make,targets) {
   const pools=targets.map(({key})=>roomCategories(config,config.classes[key]))
   const ids=[...new Set(pools.flat())]
-  const {serverRemaining,categories}=await make(botSettings(config)).inspectServer(ids)
+  const {serverRemaining,categories}=inventory.parse(await make(botSettings(config)).inspectServer(ids))
   const free=new Map(categories.map(c=>[c.categoryId,c.remaining]))
+  if (categories.length!==ids.length || ids.some(id=>!free.has(id))) throw Error('INVALID_INVENTORY')
   const remaining=pool=>Math.min(serverRemaining,pool.reduce((n,id)=>n+free.get(id),0))
   const classes=targets.map(({classId},i)=>({classId,remaining:remaining(pools[i])}))
   return {serverRemaining,remaining:remaining(ids),classes,hasSpace:classes.every(c=>c.remaining>0)}
 }
 
+function targetsFor(config,offer) {
+  return (offer?.sections ?? []).filter(c=>c.enabled).map(c=>{
+    const label=c.mode==='online'?'온라인':c.campus+' · '+c.schedule
+    return {classId:c.classId,label,key:discordClassKey(config,c,c.classId,label)}
+  })
+}
+
+// Strip every extra field, including Discord role/channel IDs, at the HTTP boundary.
+const version=z.uuidv4()
+const reportSchema=z.object({
+  revision:version,
+  classes:z.array(z.object({
+    classId:z.string().regex(/^[A-Za-z0-9_-]{1,100}$/),remaining:z.int().min(0).max(500).nullable(),
+  })).min(1).max(41),
+}).refine(r=>new Set(r.classes.map(c=>c.classId)).size===r.classes.length)
+
+function createReadinessServer(check) {
+  // Never queue arbitrary revisions or cache completed results across publish attempts.
+  let active
+  const server=createServer({maxHeaderSize:4096,requestTimeout:10000,headersTimeout:5000},async(req,res)=>{
+    res.setHeader('Cache-Control','no-store')
+    const fail=status=>{res.writeHead(status);res.end()}
+    if (req.url!=='/operon/readiness') return fail(404)
+    if (req.method!=='GET') return fail(405)
+    const revision=req.headers['x-operon-revision']
+    if (!version.safeParse(revision).success || req.headers['transfer-encoding'] ||
+        (req.headers['content-length']??'0')!=='0') return fail(400)
+    if (active && active.revision!==revision) return fail(503)
+    try {
+      if (!active) active={revision,result:Promise.resolve().then(()=>check(revision))
+        .then(value=>reportSchema.parse(value)).finally(()=>{active=undefined})}
+      const result=await active.result
+      if (result.revision!==revision) return fail(409)
+      res.setHeader('Content-Type','application/json')
+      res.end(JSON.stringify(result))
+    } catch(error) { fail(error?.message==='DRAFT_CHANGED'?409:503) }
+  })
+  server.maxConnections=16
+  return server
+}
+
 // No bot gateway, chat listener, Sheets writer, payment credentials or OAuth
 // client secret. Only confirmed Discord IDs can enter the queue.
 async function run(args,env,deps={}) {
-  const {command,dbName,scope}=argumentsFor(args,env)
+  const {command,dbName,scope,serve}=argumentsFor(args,env)
   const config=discordSettings(JSON.parse(env.REGULAR27_DISCORD_CONFIG || '{}'))
   const token=env.REGULAR27_DISCORD_BOT_TOKEN
   if (!token || /\s/.test(token)) throw Error('INVALID_BOT_CONFIG')
@@ -46,6 +98,21 @@ async function run(args,env,deps={}) {
     return fn(db)
   })
   const make=deps.makeProvider ?? (cfg=>discordBot(cfg,token))
+  async function readiness(revision) {
+    if (!version.safeParse(revision).success) throw Error('INVALID_COMMAND')
+    const targets=await checked(async db=>{
+      const {rows:[row]}=await db.query('SELECT offer FROM regular27.intake WHERE singleton')
+      const offer=row?.offer
+      if (offer?.productId!=='operon-2027'||offer.year!==2027||offer.webPublished!==false||
+          offer.revision!==revision) throw Error('DRAFT_CHANGED')
+      return targetsFor(config,parseOffer(offer))
+    })
+    const mapped=targets.filter(t=>t.key)
+    const available=mapped.length ? (await inspectPools(config,make,mapped)).classes : []
+    const free=new Map(available.map(c=>[c.classId,c.remaining]))
+    return reportSchema.parse({revision,classes:targets.map(({classId})=>({classId,remaining:free.get(classId)??null}))})
+  }
+  if (command==='readiness') return readiness(deps.revision)
   if (command==='inspect') {
     // No roster, database connection, invite, or student mutation. This does
     // not establish that the live offer's sections match these roles.
@@ -58,10 +125,7 @@ async function run(args,env,deps={}) {
       await db.query('SELECT registration_id,discord_id,room_id FROM regular27.discord_links LIMIT 0')
       await db.query('SELECT registration_id FROM regular27.discord_eligible LIMIT 0')
       const {rows:[row]}=await db.query('SELECT offer FROM regular27.intake WHERE singleton')
-      const targets=(row?.offer?.sections ?? []).filter(c=>c.enabled).map(c=>{
-        const label=c.mode==='online'?'온라인':c.campus+' · '+c.schedule
-        return {classId:c.classId,label,key:discordClassKey(config,c,c.classId,label)}
-      })
+      const targets=targetsFor(config,row?.offer)
       const classes=targets.map(({classId,label,key})=>({classId,label,mapped:!!key}))
       return {targets,report:{schema:'regular27',classes,configured:classes.length>0 && classes.every(c=>c.mapped)}}
     })
@@ -71,6 +135,23 @@ async function run(args,env,deps={}) {
   }
   const once=()=>checked(db=>deps.signal?.aborted ? 'empty' : runNextDiscord(db,config,make,scope))
   if (command==='one') return {discord:await once()}
+  if (!serve) return workerLoop(once,deps)
+  if (deps.signal?.aborted) return {stopped:true}
+  const server=createReadinessServer(readiness)
+  server.listen({host:'::',port:8791})
+  await waitFor(server,'listening')
+  try {
+    if (command==='worker') return await workerLoop(once,deps)
+    if (!deps.signal) await waitFor(server,'close')
+    else if (!deps.signal.aborted) await waitFor(deps.signal,'abort')
+    return {stopped:true}
+  } finally {
+    server.close()
+    server.closeAllConnections()
+  }
+}
+
+async function workerLoop(once,deps) {
   let backoff=5000
   while (!deps.signal?.aborted) {
     let delay
@@ -91,7 +172,7 @@ async function run(args,env,deps={}) {
   return {stopped:true}
 }
 
-module.exports={run}
+module.exports={run,createReadinessServer}
 if (require.main===module) {
   const controller=new AbortController()
   for (const signal of ['SIGINT','SIGTERM']) process.once(signal,()=>controller.abort())

@@ -6,4 +6,4 @@ export const dynamic = 'force-dynamic'
 
 function handle(request:Request) { return operonAdmin(request,salePorts()) }
 
-export {handle as GET,handle as PUT,handle as PATCH}
+export {handle as GET,handle as PUT,handle as PATCH,handle as POST}

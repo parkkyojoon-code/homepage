@@ -2,8 +2,11 @@ import { after, before, beforeEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import { PGlite } from '@electric-sql/pglite'
 import { operonAdmin, operonStudent } from '../.regular-build/lib/regular/operon-http.js'
+import { requestRoomCheck } from '../.regular-build/lib/regular/operon-readiness.js'
+import { createReadinessServer, run as discordRun } from '../scripts/regular-discord.cjs'
 import { paidOperonOnlineTarget } from '../.regular-build/lib/regular/operon.js'
 import { adminBoard, confirmOnsite, reserveFirstBill, verifyFirstPayment } from '../.regular-build/lib/regular/ledger.js'
 
@@ -24,6 +27,9 @@ const catalog = { tenantId: 'test-academy', lectures: [
 ] }
 const contact = { student: { name: '검수 학생', studentPhone: '01000001111', guardianPhone: null },
   payerPhone: '01000002222', classId: 'online' }
+const roomReport = (revision, seats = [90, 20, 20]) => ({
+  revision, classes: ['online','sat','sun'].map((classId,i)=>({ classId, remaining:seats[i] })),
+})
 const request = (path, method, input, headers) => new Request(origin + path, {
   method, headers: { Origin: origin, 'Content-Type': 'application/json', ...headers },
   body: input === undefined ? undefined : JSON.stringify(input),
@@ -53,6 +59,7 @@ describe('오페론 관리자 설정과 학생 신청 경로', () => {
       regular27.registrations, regular27.students;
       UPDATE regular27.intake SET offer=NULL, next_number=8, roster_imported_at=now();`)
     ports = { origin, enabled: true, publicEnabled: true, intakeEnabled: true,
+      discordCheck: async revision => roomReport(revision),
       authed: async () => true, run: fn => fn(db), catalog: async () => structuredClone(catalog) }
   })
   const admin = (method, body, expected = 200, options = {}) => verify(operonAdmin(
@@ -80,6 +87,132 @@ describe('오페론 관리자 설정과 학생 신청 경로', () => {
     (SELECT count(*)::int FROM regular27.bills) AS bills,
     (SELECT count(*)::int FROM regular27.roster_jobs) AS jobs`)).rows[0]
   const none = { students: 0, registrations: 0, requests: 0, bills: 0, jobs: 0 }
+
+  it('관리자에서 전용 작업자까지 같은 비공개 설정을 대조하고 실제 공개 요청 때 다시 조회한다', async t => {
+    const id=n=>'1000000000000000'+String(n).padStart(2,'0')
+    const config={
+      guildId:id(1),botId:id(2),entryChannelId:id(3),categoryId:id(4),
+      coachRoleId:id(5),ascenderRoleId:id(6),protectedUserIds:[id(7)],
+      classes:{
+        online:{label:'온라인',roleId:id(8),categoryId:id(4)},
+        main:{label:'가상관',match:'campus',roleId:id(9),categoryId:id(10)},
+      },
+    }
+    const name=(await db.query('SELECT current_database() AS name')).rows[0].name
+    const env={REGULAR27_DATABASE_NAME:name, REGULAR27_SHEET_ID:'fixture',
+      REGULAR27_DISCORD_CONFIG:JSON.stringify(config),REGULAR27_DISCORD_BOT_TOKEN:'private-bot-token'}
+    await db.query("UPDATE regular27.intake SET roster_file='fixture' WHERE singleton")
+    let available=5
+    let checks=0
+    const server=createReadinessServer(revision=>discordRun(['readiness',name],env,{
+      revision,withClient:fn=>fn(db),makeProvider:()=>({
+        async inspectServer(ids){
+          checks++
+          assert.deepEqual(ids,[id(4),id(10)])
+          return {serverRemaining:40,categories:[{categoryId:id(4),remaining:50},{categoryId:id(10),remaining:available}]}
+        },
+      }),
+    }))
+    server.listen(0,'127.0.0.1')
+    await once(server,'listening')
+    t.after(()=>{server.close();server.closeAllConnections()})
+    ports.discordCheck=revision=>requestRoomCheck(revision,(url,init)=>{
+      assert.equal(url,'http://regular27-discord.railway.internal:8791/operon/readiness')
+      assert.equal(init.redirect,'error')
+      assert.equal(init.cache,'no-store')
+      assert.equal(init.method,'GET')
+      assert.deepEqual(init.headers,{'X-Operon-Revision':revision})
+      assert.equal(init.body,undefined)
+      return fetch('http://127.0.0.1:'+server.address().port+new URL(url).pathname,init)
+    })
+    const other=structuredClone(settings)
+    other.classes[1].campus='새캠퍼스'
+    const first=await save(null,false,other)
+    const unmapped=await admin('POST',{action:'check-discord',version:first.version})
+    assert.equal(unmapped.rooms[2].remaining,null)
+    assert.match((await save(first.version,true,other,409)).error,/새캠퍼스/)
+    const revised=await save(first.version)
+    const review=await admin('POST',{action:'check-discord',version:revised.version})
+    assert.deepEqual(review.rooms.map(c=>c.remaining),[40,5,5])
+    available=0
+    assert.match((await save(revised.version,true,settings,409)).error,/자리/)
+    available=1
+    const published=await save(revised.version,true)
+    assert.equal(published.published,true)
+    assert.equal(checks,5)
+    assert.deepEqual(await counts(),none)
+    assert.doesNotMatch(JSON.stringify([review,published]),/private-bot-token|1000000000000000|roleId|categoryId/)
+  })
+
+  it('비공개 반별 점검은 관리자만 가능하며 저장된 반 이름과 여유 공간만 돌려준다', async () => {
+    const draft = await save()
+    const body = {action:'check-discord',version:draft.version}
+    let checks = 0
+    ports.discordCheck = async revision => {
+      checks++
+      const report = roomReport(revision,[120,0,null])
+      report.classes.reverse()
+      return report
+    }
+    ports.authed = async () => false
+    await admin('POST',body,401)
+    ports.authed = async () => true
+    await admin('POST',body,403,{headers:{Origin:'https://other.example.test'}})
+    await admin('POST',{...body,version:randomUUID()},409)
+    await admin('POST',{...body,classes:[]},400)
+    assert.equal(checks,0)
+    assert.deepEqual(await admin('POST',body),{version:draft.version,rooms:[
+      {label:'온라인',remaining:120},
+      {label:'가상관 · 토요반 오전',remaining:0},
+      {label:'가상관 · 일요반 오후',remaining:null},
+    ]})
+    assert.equal(checks,1)
+    assert.deepEqual(await admin('GET'),draft)
+    assert.deepEqual(await counts(),none)
+  })
+
+  it('점검 통과 뒤 연결이 끊기거나 방이 부족해지면 공개 시 재검사하고 비공개를 유지한다', async () => {
+    const draft = await save()
+    const body = {action:'check-discord',version:draft.version}
+    await admin('POST',body)
+    const blocked = status => save(draft.version,true,settings,status)
+    ports.discordCheck = async revision => roomReport(revision,[90,null,20])
+    assert.match((await blocked(409)).error,/토요반 오전.*연결/)
+    ports.discordCheck = async revision => roomReport(revision,[0,20,20])
+    assert.match((await blocked(409)).error,/온라인.*자리/)
+    ports.discordCheck = async () => { throw Error('sensitive upstream') }
+    assert.doesNotMatch((await blocked(503)).error,/sensitive/)
+    for (const wrong of [[],[{classId:'online',remaining:1}],roomReport(draft.version).classes.fill({classId:'sat',remaining:1}),
+      roomReport(draft.version,[20,-1,20]).classes,roomReport(draft.version,[20,1.5,20]).classes,
+      [...roomReport(draft.version).classes.slice(0,2),{classId:'other',remaining:2}]]) {
+      ports.discordCheck = async revision => ({revision,classes:wrong})
+      await blocked(503)
+    }
+    ports.discordCheck = async () => roomReport(randomUUID())
+    await blocked(409)
+    assert.deepEqual(await admin('GET'),draft)
+    await student(undefined,404)
+    assert.deepEqual(await counts(),none)
+    ports.discordCheck = async revision => roomReport(revision)
+    const live = await save(draft.version,true)
+    ports.discordCheck = async () => assert.fail('공개 후에는 디스코드 호출 금지')
+    await admin('POST',{...body,version:live.version},409)
+    await student(quote(live.version))
+    await admin('PATCH',{version:live.version})
+  })
+
+  it('디스코드 응답 도중 수정된 수업은 이전 점검 결과로 공개할 수 없다', async () => {
+    const draft=await save()
+    const edited={...settings,textbookFee:5400}
+    ports.discordCheck=async revision=>{
+      await save(draft.version,false,edited)
+      return roomReport(revision)
+    }
+    await save(draft.version,true,settings,409)
+    const board=await admin('GET')
+    assert.equal(board.published,false)
+    assert.deepEqual(board.settings,edited)
+  })
 
   it('권한·출처·형식 오류는 DB와 대치온에 도달하기 전에 차단한다', async () => {
     const calls = []

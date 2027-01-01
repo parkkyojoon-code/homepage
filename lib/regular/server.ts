@@ -1,6 +1,7 @@
 import { isAdminAuthed } from '../admin-auth'
 import { withAutomationClient } from '../daechion/database'
 import { getOperonCatalog } from './operon'
+import { requestRoomCheck } from './operon-readiness'
 import type { SalePorts } from './operon-http'
 
 export function salePorts():SalePorts {
@@ -12,5 +13,6 @@ export function salePorts():SalePorts {
     run:withAutomationClient,
     authed:isAdminAuthed,
     catalog:()=>getOperonCatalog(process.env),
+    discordCheck:requestRoomCheck,
   }
 }

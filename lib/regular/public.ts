@@ -47,6 +47,11 @@ export interface OperonLecture {
   lessons: { id: string; name: string }[]
 }
 
+export interface OperonRoomCheck {
+  label: string
+  remaining: number | null
+}
+
 export interface OperonBoard {
   version: string | null
   settings: OperonSettings | null

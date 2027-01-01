@@ -89,6 +89,13 @@
 .page [role=alert] { background: #ef54541a; color: #ffadb1; }
 .page [role=alert] p { color: inherit; }
 .page [role=alert] button { margin-top: 8px; }
+.rooms > button { width: 100%; }
+.rooms > div { margin-top: 12px; font-size: 14px; }
+.rooms ul { padding: 0; margin: 8px 0; list-style: none; max-height: 190px; overflow-y: auto; }
+.rooms li { display: flex; justify-content: space-between; gap: 8px; padding: 5px 0; }
+.rooms li span { min-width: 0; overflow-wrap: anywhere; }
+.rooms b { color: #83ebba; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.rooms b[data-issue=true] { color: #ffadb1; }
 .actions { gap: 12px; margin-top: 20px; }
 .actions a { justify-content: center; padding: 6px 0; }
 

@@ -3,12 +3,16 @@ import { readRegularBody, sameSite, type AdminPorts } from './admin-http'
 import { IntakeError, readReceiptStatus, registerWeb } from './ledger'
 import { quoteWeb, RegularPolicyError } from './policy'
 import { operonId, type OperonBoard, type PublicQuote } from './public'
+import { changedDraft, checkOperonRooms, requireOperonRooms } from './operon-readiness'
 import {
   OperonError, classLabel, hideOperon, makeOperon, operonSettings, readOperon, saveOperon, studentOffer,
   type Catalog, type OperonFlags, type StoredOperon,
 } from './operon'
 
-export type SalePorts = AdminPorts & OperonFlags & { catalog():Promise<Catalog> }
+export type SalePorts = AdminPorts & OperonFlags & {
+  catalog():Promise<Catalog>
+  discordCheck(revision:string):Promise<unknown>
+}
 const headers = { 'Cache-Control':'private, no-store', 'X-Robots-Tag':'noindex, nofollow' }
 const json = (body:unknown, status=200) => Response.json(body, {status,headers})
 const error = (message:string, status=400) => json({error:message},status)
@@ -44,10 +48,19 @@ export async function operonAdmin(request:Request, ports:SalePorts, lectures=fal
       if (lectures) return json({ lectures:(await ports.catalog()).lectures })
       return json(board(await ports.run(readOperon), ports))
     }
-    if (lectures || !['PUT','PATCH'].includes(request.method)) return error('지원하지 않는 요청입니다.',405)
+    if (lectures || !['PUT','PATCH','POST'].includes(request.method)) return error('지원하지 않는 요청입니다.',405)
     if (!sameSite(request,ports.origin)) return error('요청 출처를 확인해 주세요.',403)
     const body = await readRegularBody(request, 49152)
     if ('failure' in body) return body.failure
+    if (request.method === 'POST') {
+      const input=z.strictObject({action:z.literal('check-discord'),version}).safeParse(body.data)
+      if (!input.success) return error('저장된 수업 설정을 확인해 주세요.')
+      const draft=await ports.run(readOperon)
+      if (!draft.current || draft.current.offer.webPublished || draft.current.offer.revision!==input.data.version)
+        throw changedDraft()
+      const rooms=await checkOperonRooms(input.data.version,draft.current.offer,ports.discordCheck)
+      return json({version:input.data.version,rooms})
+    }
     if (request.method === 'PATCH') {
       const input=z.strictObject({version}).safeParse(body.data)
       if (!input.success) return error('저장된 설정을 다시 확인해 주세요.')
@@ -58,6 +71,10 @@ export async function operonAdmin(request:Request, ports:SalePorts, lectures=fal
       const settings = operonSettings(input.data.settings)
       // Re-read active LMS records even on publish. No database locks during network calls.
       const offer = makeOperon(settings,await ports.catalog(),input.data.published)
+      // A preview never authorizes publication. saveOperon then checks the
+      // unchanged draft contents and revision again in a conditional update.
+      if (input.data.published)
+        requireOperonRooms(await checkOperonRooms(input.data.version,offer,ports.discordCheck))
       await ports.run(db=>saveOperon(db,input.data.version,offer,input.data.published))
     }
     return json(board(await ports.run(readOperon),ports))
