@@ -40,6 +40,35 @@ function refreshFixture(overrides={}){
   return {page,context,browser:{newContext:async()=>context,close:async()=>{},...overrides.browser}}
 }
 
+test('refresh checkpoints distinguish login, page, server and storage failures without exposing page content',async()=>{
+  const safe=provider.sessionCheckpoint
+  for(const checkpoint of ['LOGIN_REQUIRED','REDIRECT','HTTP_401','HTTP_403','HTTP_5XX','LECTURE_HEADING','LECTURE_TAB','ADMIN_LINK','ADMIN_HREF','SESSION_SAVE']){
+    let saves=0
+    const fixture=refreshFixture({page:{
+      on(event,listener){
+        assert.equal(event,'response')
+        const status={HTTP_401:401,HTTP_403:403,HTTP_5XX:503}[checkpoint]??200
+        listener({url:()=>'https://api.daechion.com/private',status:()=>status})
+      },
+      locator:()=>({count:async()=>Number(checkpoint==='LOGIN_REQUIRED')}),
+      getByRole(role){
+        return {waitFor:async()=>{
+          if(({heading:'LECTURE_HEADING',tab:'LECTURE_TAB',link:'ADMIN_LINK'})[role]===checkpoint||
+            (role==='heading'&&(checkpoint.startsWith('HTTP')||checkpoint==='LOGIN_REQUIRED')))throw Error('private')
+        },getAttribute:async()=>checkpoint==='ADMIN_HREF'?'/private':'/crm/admin'}
+      },
+      ...(checkpoint==='REDIRECT'?{url:()=> 'https://parkkyojoon.daechion.com/private'}:{}),
+    }})
+    const sessions={run:work=>work({signal:new AbortController().signal,state:env.DAECHION_BROWSER_STORAGE_STATE,
+      assert:async()=>{},save:async()=>{saves++;throw Error('private')}})}
+    const access=provider.browserAccessProvider(env,api,{sessions,launch:async()=>fixture.browser})
+    await assert.rejects(access.refreshSession(),e=>safe(e)===checkpoint&&!JSON.stringify(e).includes('private'))
+    assert.equal(saves,Number(checkpoint==='SESSION_SAVE'))
+  }
+  assert.equal(safe({stage:'SESSION_REFRESH',checkpoint:'private'}),undefined)
+  assert.equal(safe({stage:'BROWSER_CONTEXT',checkpoint:'ADMIN_LINK'}),undefined)
+})
+
 test('the whole browser lifetime bounds hung lease/API checks, launch, context, routing, page creation, refresh and save',
   {timeout:5000},async()=>{
   for(const at of ['acquire','lease','api','launch','context','route','page','refresh','save','release']){
@@ -374,7 +403,7 @@ test('production BrowserServer launch/connect/close APIs terminate the owned Chr
 test('academy health ignores deleted courses and empty catalogs, is read-only and rejects missing admin identity',
   {skip:process.env.DAECHION_BROWSER_FIXTURE_TEST!=='true',timeout:20000},async()=>{
   const {chromium}=require('../workers/daechion/browser/node_modules/playwright')
-  for(const mode of ['empty','populated','login','wrong-route','button-only','wrong-admin']){
+  for(const mode of ['empty','populated','new-admin','login','wrong-route','button-only','wrong-admin','other-admin']){
     let saves=0,clicks=-1
     const launch=async options=>{
       const browser=await chromium.launch(options);let page
@@ -385,7 +414,8 @@ test('academy health ignores deleted courses and empty catalogs, is read-only an
             page=await context.newPage();page.setDefaultTimeout(300)
             const name=mode==='login'?'로그인':'강의 관리'
             const tab=['login','button-only'].includes(mode)?'':'<button role="tab">강의 목록</button>'
-            const admin=mode==='login'?'':`<a href="${mode==='wrong-admin'?'/student':'/crm/admin'}">관리자</a>`
+            const adminHref=({'wrong-admin':'/student','new-admin':'/crm/admin/ta-list/info','other-admin':'/crm/admin/other'})[mode]??'/crm/admin'
+            const admin=mode==='login'?'':`<a href="${adminHref}">관리자</a>`
             const html=`<!doctype html><meta charset="utf-8"><h2>${name}</h2>${tab}${admin}<p>진행 중 ${mode==='empty'?0:11}개</p>${mode==='button-only'?'<button>일괄 학생 추가</button>':''}<script>window.clicks=0;document.addEventListener('click',()=>window.clicks++)</script>`
             await page.route('**/*',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:html}))
             const goto=page.goto.bind(page)
@@ -397,7 +427,7 @@ test('academy health ignores deleted courses and empty catalogs, is read-only an
     const sessions={run:async run=>run({state:env.DAECHION_BROWSER_STORAGE_STATE,signal:new AbortController().signal,assert:async()=>{},save:async()=>{saves++}})}
     const independentApi={...api,lectures:async()=>{throw Error('Deleted QA course must not affect academy health')}}
     const access=provider.browserAccessProvider(env,independentApi,{launch,sessions})
-    if(['empty','populated'].includes(mode)){
+    if(['empty','populated','new-admin'].includes(mode)){
       assert.deepEqual(await access.refreshSession(mode==='empty'?undefined:6008507),{refreshed:true});assert.equal(saves,1)
     }else{
       await assert.rejects(access.refreshSession(),error=>error.stage==='SESSION_REFRESH');assert.equal(saves,0)

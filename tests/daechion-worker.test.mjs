@@ -1,8 +1,52 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import {mkdtemp,readFile,readdir,rm} from 'node:fs/promises'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {saveVerified,adminCheck} from '../workers/daechion/browser/auth.cjs'
 import worker from '../workers/daechion/billing.cjs'
 import apiCheck from '../scripts/daechion-api-check.cjs'
+
+test('admin checks keep the exact academy and role, and never log query parameters',async()=>{
+  const host='https://parkkyojoon.daechion.com'
+  for(const [href,path,count,ok] of [
+    ['/crm/admin','/crm/lectures',1,true],
+    ['/crm/admin/ta-list/info','/crm/lectures',1,true],
+    [host+'/crm/admin/ta-list/info','/crm/lectures',1,true],
+    ['/crm/admin/ta-list/info/other','/crm/lectures',1,false],
+    ['/crm/admin/ta-list','/crm/lectures',1,false],
+    ['/crm/admin/flags/api-keys','/crm/lectures',1,false],
+    ['http://parkkyojoon.daechion.com/crm/admin/ta-list/info','/crm/lectures',1,false],
+    ['https://other.invalid/crm/admin/ta-list/info','/crm/lectures',1,false],
+    [host+'/crm/admin/','/crm/lectures?tab=list#active',1,true],
+    ['/student','/crm/lectures',1,false],
+    ['https://other.invalid/crm/admin','/crm/lectures',1,false],
+    ['/crm/admin','/student',1,false],
+    ['/crm/admin','/crm/lectures',2,false],
+    ['/crm/admin','/crm/lectures',0,false],
+  ]){
+    const got=await adminCheck({url:()=>host+path,getByRole:role=>({
+      getAttribute:async()=>href+'?private=hidden',isVisible:async()=>true,count:async()=>role==='link'?count:1
+    })})
+    assert.equal(got.verified,ok)
+    assert.equal(JSON.stringify(got).includes('hidden'),false)
+  }
+})
+
+test('the login helper verifies disk persistence and preserves the last valid session on invalid input',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'auth-fixture-'))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  const first=JSON.stringify({cookies:[],origins:[{origin:'https://parkkyojoon.daechion.com',localStorage:[{name:'fixture',value:'synthetic-only'}]}]})
+  const saved=await saveVerified(dir,first)
+  assert.equal(await readFile(saved,'utf8'),first)
+  await assert.rejects(saveVerified(dir,'{}'),/CONTENT_BROWSER_AUTH_REQUIRED/)
+  assert.equal(await readFile(saved,'utf8'),first)
+  const replacement=first.replace('synthetic-only','synthetic-replacement')
+  await saveVerified(dir,replacement)
+  assert.equal(await readFile(saved,'utf8'),replacement)
+  assert.deepEqual(await readdir(dir),['admin.storage-state.json'])
+})
 
 test('single-application acceptance refuses unapproved targets and cannot fall back to the global loop',async()=>{
   const id='10000000-0000-4000-8000-000000000001'
@@ -52,12 +96,14 @@ test('session refresh failures are distinguished from business failures, redacte
 })
 
 test('session-only diagnostics expose only approved stage codes and never start financial work',async()=>{
-  for(const stage of ['SESSION_REFRESH','private cookie']){
+  for(const [stage,checkpoint] of [['SESSION_REFRESH'],['SESSION_REFRESH','LOGIN_REQUIRED'],
+    ['SESSION_REFRESH','private value'],['private cookie','LOGIN_REQUIRED']]){
     const output=[]
     await worker.main({argv:['--session-only','--once'],env:{DAECHION_BILLING_WORKER_ENABLED:'true',DAECHION_SESSION_MAINTENANCE_ENABLED:'true'},
-      makeRuntime:()=>({check:async()=>{},maintainSession:async()=>{throw Object.assign(Error('private key'),{stage})},
+      makeRuntime:()=>({check:async()=>{},maintainSession:async()=>{throw Object.assign(Error('private key'),{stage,checkpoint})},
         cycle:async()=>{throw Error('must not start')}}),write:value=>output.push(value)})
-    assert.deepEqual(output,[{sessionMaintenance:true,refreshed:false,sending:false,...(stage==='SESSION_REFRESH'?{failureStage:stage}:{})}])
+    assert.deepEqual(output,[{sessionMaintenance:true,refreshed:false,sending:false,...(stage==='SESSION_REFRESH'?{failureStage:stage}:{}),
+      ...(stage==='SESSION_REFRESH'&&checkpoint==='LOGIN_REQUIRED'?{checkpoint}:{})}])
     assert.equal(JSON.stringify(output).includes('private'),false)
   }
 })
