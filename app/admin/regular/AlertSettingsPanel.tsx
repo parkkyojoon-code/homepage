@@ -10,8 +10,8 @@ import { displayPhone } from './registration-form'
 const endpoint = '/api/admin/regular/alerts'
 type Draft = Pick<AlertSettings, 'version' | 'registrationPhone' | 'errorPhone'>
 const fields = [
-  { key:'registrationPhone', title:'실장님 · 신규 등록 완료', hint:'홈페이지 첫 결제가 확인되면 학생 이름, 캠퍼스와 학생·보호자 번호를 보냅니다.' },
-  { key:'errorPhone', title:'원장님 · 자동 처리 오류', hint:'등록 처리가 중단되면 학생과 확인이 필요한 단계를 알려 드립니다.' },
+  { key:'registrationPhone', title:'신규 등록 완료', hint:'홈페이지 첫 결제가 확인되면 학생 이름, 캠퍼스와 학생·보호자 번호를 보냅니다.' },
+  { key:'errorPhone', title:'자동 처리 오류', hint:'등록 처리가 중단되면 학생과 확인이 필요한 단계를 알려 드립니다.' },
 ] as const
 
 function status(number:string, ready:boolean, worker:AlertSettings['workerStatus']) {
@@ -125,7 +125,7 @@ export default function AlertSettingsPanel() {
         <p>모든 프로세스1 정규반에 적용됩니다. 번호를 비우고 저장하면 해당 알림만 꺼집니다. 일반 문자로 대체 발송하지 않습니다.</p>
         <div className="fields">
           {fields.map(({key,title,hint}) => <div key={key}>
-            <label>{title} 수신 번호
+            <label>{title} · 알림 받을 번호
               <input type="tel" autoComplete="off" placeholder="010-0000-0000" maxLength={15}
                 value={draft?.[key] ?? displayPhone(saved[key])} disabled={saving}
                 aria-describedby={key + '-hint'} onChange={event => edit(key,event.target.value)} />
