@@ -1,10 +1,18 @@
 import assert from 'node:assert/strict'
 import { it } from 'node:test'
 import { settings } from '../workers/regular/link-check/config.cjs'
-import { allowed, prepareWebEnvironment } from '../workers/regular/link-check/server.cjs'
+import { allowed, localRequest, prepareWebEnvironment } from '../workers/regular/link-check/server.cjs'
 import { operate } from '../workers/regular/link-check/operator.cjs'
 
 const env={RAILWAY_SERVICE_NAME:'regular27-link-check',RAILWAY_PUBLIC_DOMAIN:'example-check.up.railway.app'}
+it('자체 점검은 다른 호스트와 로그인 콜백, 관리자 경로로 요청을 보내지 않는다',async()=>{
+  const post=localRequest(env.RAILWAY_PUBLIC_DOMAIN,8080)
+  const origin='https://'+env.RAILWAY_PUBLIC_DOMAIN
+  for(const url of ['https://pkjmath.com/api/regular/discord',origin+'/api/regular/discord/callback',origin+'/admin'])
+    await assert.rejects(post(url,{method:'POST'}),/LINK_CHECK_PATH/)
+  await assert.rejects(post(origin+'/api/regular/discord',{method:'GET'}),/LINK_CHECK_PATH/)
+})
+
 it('검수 웹에서 알림톡·문자·봇 발송 설정을 제거하고 로그인 복귀와 재발급 요청만 유지한다',()=>{
   const login={REGULAR27_DISCORD_CLIENT_ID:'fixture-app',REGULAR27_DISCORD_CLIENT_SECRET:'fixture-secret',
     REGULAR27_WELCOME_GUIDE_REVIEWED:'true',REGULAR27_WELCOME_NOTION_URL:'https://example.test/guide',

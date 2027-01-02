@@ -22,6 +22,7 @@ local_pg pg_ctl -D "$data" -o "-h '' -k /tmp -c unix_socket_permissions=0700 -c 
   -l "$data/check.log" -w start >/dev/null
 trap 'local_pg pg_ctl -m fast -D "$data" -w stop >/dev/null' EXIT
 local_pg createdb "$PGDATABASE"
+env -i PATH="$PATH" NODE_ENV=production node /app/workers/regular/link-check/seed.cjs
 
 # The private CLI is deliberately never invoked at startup.
 node /app/workers/regular/link-check/server.cjs &

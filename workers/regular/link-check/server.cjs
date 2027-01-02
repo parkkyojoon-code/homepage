@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-require-imports -- Disposable Railway service. */
 'use strict'
-const {createServer}=require('node:http')
+const {createServer,request}=require('node:http')
 
 // Strip dispatch credentials in the web process before loading application
 // modules. The separate operator process retains its own environment.
@@ -23,6 +23,39 @@ function allowed(method,url) {
     /^\/_next\/static\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_.~-]+\.(?:js|css|woff2?)$/.test(path)
 }
 
+// Hit this process, never the previous deployment behind Railway's router.
+// Verify the public origin without DNS or redirects.
+function localRequest(host,port) {
+  const endpoint='https://'+host+'/api/regular/discord'
+  return (url,init)=>new Promise((resolve,reject)=>{
+    if ((url!==endpoint && url!==endpoint+'/reissue') || init.method!=='POST') throw Error('LINK_CHECK_PATH')
+    const req=request({host:'127.0.0.1',port,method:'POST',path:new URL(url).pathname,
+      headers:{...init.headers,host,'x-forwarded-proto':'https'},
+      signal:init.signal||AbortSignal.timeout(8000)},res=>{
+      const parts=[]
+      res.on('data',b=>parts.push(b))
+      res.on('error',reject)
+      res.on('end',()=>resolve(new Response(res.statusCode===204?null:Buffer.concat(parts),
+        {status:res.statusCode,headers:res.headers})))
+    })
+    req.on('error',reject)
+    req.end(init.body)
+  })
+}
+
+async function checkWeb(env) {
+  const {verifyWelcomeWeb}=require('../../../.regular-build/lib/regular/welcome-readiness.js')
+  const {welcomeSettings}=require('../../../.regular-build/lib/regular/welcome.js')
+  const {withAutomationClient}=require('../../../.regular-build/lib/daechion/database.js')
+  const target=welcomeSettings({sheetId:env.REGULAR27_SHEET_ID,origin:env.REGULAR27_ORIGIN,
+    notionUrl:env.REGULAR27_WELCOME_NOTION_URL})
+  const web=localRequest(env.RAILWAY_PUBLIC_DOMAIN,Number(env.PORT||8080))
+  await withAutomationClient(async db=>{
+    await verifyWelcomeWeb(db,target,web)
+    await verifyWelcomeWeb(db,target,web,true)
+  })
+}
+
 async function listen() {
   const host=process.env.RAILWAY_PUBLIC_DOMAIN
   const port=Number(process.env.PORT||8080)
@@ -43,6 +76,12 @@ async function listen() {
 }
 if (require.main===module) {
   prepareWebEnvironment(process.env)
-  listen().catch(()=>{console.error('LINK_CHECK_WEB_FAILED');process.exitCode=1})
+  listen().then(async server=>{
+    if (!server.listening) await require('node:events').once(server,'listening')
+    if (process.env.REGULAR27_WELCOME_GUIDE_REVIEWED==='true') {
+      await checkWeb(process.env)
+      console.log('LINK_CHECK_WELCOME_REISSUE_READY')
+    }
+  }).catch(()=>{console.error('LINK_CHECK_WEB_FAILED');process.exit(1)})
 }
-module.exports={allowed,prepareWebEnvironment,listen}
+module.exports={allowed,prepareWebEnvironment,listen,localRequest}

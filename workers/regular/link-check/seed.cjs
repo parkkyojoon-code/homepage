@@ -25,14 +25,17 @@ async function requireEmpty(db) {
   if (state?.empty!==true) throw Error('LINK_CHECK_NOT_EMPTY')
 }
 
-async function initialize(db,contact,synthetic) {
+function validated(contact,synthetic) {
   let student
   try {
     student=parseStudent(contact)
     if (student.guardianPhone || (synthetic && !/^0100000\d{4}$/.test(student.studentPhone)))
       throw Error()
   } catch { throw Error('LINK_CHECK_CONTACT') }
+  return student
+}
 
+async function initialize(db,synthetic) {
   const offer=makeOperon({
     onlineTuition:10000,offlineTuition:10000,textbookFee:1000,lectureId:'10',lessonId:'20',
     offlineLectureIds:['10'],classes:[{classId:'linktest',campus:'검수 전용',schedule:'디스코드 연결'}],
@@ -46,6 +49,8 @@ async function initialize(db,contact,synthetic) {
       if (synthetic) await db.exec(sql)
       else await db.query(sql)
     }
+    await db.query("ALTER TABLE regular27.students ADD CHECK (student_key='R27-990027')")
+    await db.query('CREATE UNIQUE INDEX link_check_single_registration ON regular27.registrations ((true))')
     await db.query(`UPDATE regular27.intake SET offer=$1,roster_file=$2,
       roster_imported_at=now(),next_number=990027 WHERE singleton`,[JSON.stringify(offer),sheetId])
     await db.query('COMMIT')
@@ -53,7 +58,15 @@ async function initialize(db,contact,synthetic) {
     await db.query('ROLLBACK')
     throw Error('LINK_CHECK_SCHEMA')
   }
+}
 
+async function register(db,student) {
+  const {rows:[empty]}=await db.query(`SELECT 1 FROM regular27.intake
+    WHERE singleton AND roster_file=$1 AND roster_imported_at IS NOT NULL AND next_number=990027
+    AND NOT EXISTS (SELECT FROM regular27.students)
+    AND NOT EXISTS (SELECT FROM regular27.registrations)
+    AND NOT EXISTS (SELECT FROM regular27.bills)`,[sheetId])
+  if (!empty) throw Error('LINK_CHECK_NOT_EMPTY')
   // confirmOnsite manages its own transaction. Its roster and LMS jobs remain
   // local in this disposable DB. No provider, real Sheets or billing is used.
   try {
@@ -76,22 +89,41 @@ async function initialize(db,contact,synthetic) {
   } catch { throw Error('LINK_CHECK_REGISTRATION') }
 }
 
-async function seed(db,contact) {
+async function requireSocket(db) {
   const {rows:[target]}=await db.query(`SELECT pg_catalog.current_database() AS db,
     pg_catalog.inet_server_addr() AS server, pg_catalog.inet_client_addr() AS client,
     pg_catalog.current_setting('listen_addresses') AS listeners`)
   if (target?.db!==dbName || target.server!==null || target.client!==null || target.listeners!=='')
     throw Error('LINK_CHECK_TARGET')
-  return initialize(db,contact,false)
 }
+
+async function seed(db,contact) {
+  await requireSocket(db)
+  return register(db,validated(contact,false))
+}
+
+// A fresh deployment must be able to reject an expired link before the
+// operator prepares a contact. Never import or issue a registration at boot.
+async function bootstrap() {
+  const {Client}=require('pg')
+  const db=new Client({host:'/tmp',port:5432,user:'postgres',database:dbName,ssl:false,connectionTimeoutMillis:5000})
+  await db.connect()
+  try {
+    await requireSocket(db)
+    await initialize(db,false)
+  } finally { await db.end() }
+}
+if (require.main===module) bootstrap().catch(()=>{console.error('LINK_CHECK_SCHEMA_FAILED');process.exitCode=1})
 
 // This path cannot run on a real PostgreSQL client. PGlite is test-only and
 // deliberately absent from the deployed image.
-async function seedForTest(db,contact) {
+async function seedForTest(db,contact,prepared=false) {
   const {PGlite}=await import('@electric-sql/pglite')
   if (!(db instanceof PGlite || db instanceof require('@electric-sql/pglite').PGlite) || db.dataDir)
     throw Error('LINK_CHECK_TARGET')
-  return initialize(db,contact,true)
+  const student=contact===undefined?null:validated(contact,true)
+  if (!prepared) await initialize(db,true)
+  if (student) return register(db,student)
 }
 
 module.exports={dbName,sheetId,seed,seedForTest}

@@ -2,7 +2,6 @@
 'use strict'
 const assert=require('node:assert/strict')
 const {once}=require('node:events')
-const {request}=require('node:http')
 const qa=require('../workers/regular/qa/first-payment.cjs')
 const {runNextWelcome}=require('../.regular-build/lib/regular/welcome.js')
 const {runNextReissue}=require('../.regular-build/lib/regular/discord-reissue.js')
@@ -16,26 +15,6 @@ const target={origin,notionUrl,sheetId:qa.sheet}
 const clientId='100000000000000012'
 const student={name:'가상학생',studentPhone:'01000000123'}
 let stage='bootstrap'
-
-// No DNS, redirects or provider calls. Preserve the public origin and cookie
-// headers so Next's request validation and real route wiring are exercised.
-function loopback(url,init) {
-  assert.ok(url===origin+path || url===origin+path+'/reissue')
-  assert.equal(init.method,'POST')
-  return new Promise((resolve,reject)=>{
-    const req=request({host:'127.0.0.1',port:8080,method:'POST',path:new URL(url).pathname,
-      headers:{...init.headers,host:domain,'x-forwarded-proto':'https'},
-      signal:init.signal||AbortSignal.timeout(8000)},res=>{
-      const parts=[]
-      res.on('data',b=>parts.push(b))
-      res.on('error',reject)
-      res.on('end',()=>resolve(new Response(res.statusCode===204?null:Buffer.concat(parts),
-        {status:res.statusCode,headers:res.headers})))
-    })
-    req.on('error',reject)
-    req.end(init.body)
-  })
-}
 
 async function exercise(db,web) {
   stage='checkout'
@@ -135,7 +114,7 @@ async function main(){
     return connect.apply(this,args)
   }
   globalThis.fetch=async()=>{throw Error('PAID_WEB_UNEXPECTED_FETCH')}
-  const {prepareWebEnvironment,listen}=require('../workers/regular/link-check/server.cjs')
+  const {prepareWebEnvironment,listen,localRequest}=require('../workers/regular/link-check/server.cjs')
   const {Client}=require('pg')
   const db=new Client({host:'/tmp',port:5432,database:'regular27_link_check',user:'postgres',ssl:false,connectionTimeoutMillis:5000})
   await db.connect()
@@ -151,7 +130,7 @@ async function main(){
     process.env.REGULAR27_SHEET_ID=qa.sheet
     server=await listen()
     if(!server.listening)await once(server,'listening')
-    await exercise({query:db.query.bind(db),exec:sql=>db.query(sql)},loopback)
+    await exercise({query:db.query.bind(db),exec:sql=>db.query(sql)},localRequest(domain,8080))
     console.log('PAID_WEB_VERIFIED')
   }finally{
     server?.close()
