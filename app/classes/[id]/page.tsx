@@ -5,6 +5,8 @@ import { useParams, useRouter, useSearchParams } from "next/navigation"
 import { motion, AnimatePresence } from "framer-motion"
 import {purchaseEntryHref} from '@/lib/purchase-process'
 import {isMathEssayCategory} from '@/lib/class-categories'
+import { isRegularProductId } from '@/lib/regular/public'
+import OperonStudent from '@/components/regular/OperonStudent'
 import {
   Clock, Users, Star, CheckCircle, PlayCircle, BookOpen,
   MessageSquare, Calendar, User, Shield, ChevronDown, ChevronUp,
@@ -1036,7 +1038,12 @@ function getYoutubeEmbedUrl(url?: string): string | null {
 }
 
 export default function ClassDetailPage() {
-  const params = useParams()
+  const { id } = useParams<{ id: string }>()
+  if (isRegularProductId(id)) return <OperonStudent stage="detail" productId={id} />
+  return <CatalogClassDetail key={id} id={id} />
+}
+
+function CatalogClassDetail({ id }: { id: string }) {
   const router = useRouter()
   const [activeSection, setActiveSection] = useState('overview')
   const [expandedFaq, setExpandedFaq] = useState<number | null>(null)
@@ -1052,7 +1059,6 @@ export default function ClassDetailPage() {
   }, [])
 
   useEffect(() => {
-    const id = params.id as string
     fetch(`/api/classes/${id}`)
       .then(res => res.ok ? res.json() : null)
       .then(data => {
@@ -1060,7 +1066,7 @@ export default function ClassDetailPage() {
       })
       .catch(() => {})
       .finally(() => setLoading(false))
-  }, [params.id])
+  }, [id])
 
   if (loading) {
     return (

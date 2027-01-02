@@ -8,6 +8,7 @@ import type { StoredLectureBinding } from '@/lib/daechion/product-policy'
 import BundleProductPicker from '@/components/daechion/BundleProductPicker'
 import {bundleSource,bundleCompositionIssue,type BundleComponent} from '@/lib/daechion/orders/bundle-components'
 import {CLASS_CATEGORIES} from '@/lib/class-categories'
+import RegularProducts, { ClassTypePicker } from './RegularProducts'
 
 interface MediaItem { type: 'image' | 'youtube'; value: string }
 interface ClassMode { enabled: boolean; price: number; campuses?: string[] }
@@ -15,6 +16,9 @@ interface SubjectPricingTier { count: number; price: number }
 interface SubjectSelection { subjects: string[]; tiers: SubjectPricingTier[] }
 interface ClassData {
   id: string; visible: boolean; name: string; category: string; badge: string
+  customId?: string
+  apply_label_online?: string
+  apply_label_offline?: string
   purchaseProcess?: PurchaseProcess
   saleKind?: 'SINGLE'|'BUNDLE'
   bundleComponents?:BundleComponent[]
@@ -55,6 +59,7 @@ const card: React.CSSProperties = { background: 'rgba(255,255,255,0.04)', border
 export default function AdminClassesPage() {
   const [classes, setClasses] = useState<ClassData[]>([])
   const [regularAdmin, setRegularAdmin] = useState(false)
+  const [choosingType, setChoosingType] = useState(false)
   const [loading, setLoading] = useState(true)
   const [catalogReady,setCatalogReady]=useState(false)
   const [catalogError,setCatalogError]=useState<string|null>(null)
@@ -153,6 +158,7 @@ export default function AdminClassesPage() {
 
   function openNew() {
     if(catalogBlocked)return
+    setChoosingType(false)
     newDraftId.current=`class-${crypto.randomUUID()}`
     setMsg(null)
     const draft = JSON.parse(JSON.stringify(EMPTY_CLASS))
@@ -163,6 +169,7 @@ export default function AdminClassesPage() {
 
   function openBundle(){
     if(catalogBlocked)return
+    setChoosingType(false)
     newDraftId.current=`bundle-${crypto.randomUUID()}`
     setMsg(null)
     setEditTarget({...JSON.parse(JSON.stringify(EMPTY_CLASS)),saleKind:'BUNDLE',purchaseProcess:'PROCESS_2',bundleProductIds:[]})
@@ -171,6 +178,7 @@ export default function AdminClassesPage() {
 
   function openEdit(cls: ClassData) {
     if(catalogBlocked)return
+    setChoosingType(false)
     setMsg(null)
     setEditTarget({ ...JSON.parse(JSON.stringify(cls)), purchaseProcess: purchaseProcessOf(cls),daechionLectureIds:cls.daechionBinding?.lectures.map(item=>item.id)??[],bundleProductIds:cls.bundleComponents?.map(item=>item.productId)??[] })
     setIsNew(false)
@@ -183,7 +191,7 @@ export default function AdminClassesPage() {
     setSaving(true); setMsg(null)
     const method = isNew ? 'POST' : 'PUT'
     const url    = isNew ? '/api/admin/classes' : `/api/admin/classes/${editTarget.id}`
-    const body={...editTarget,...(!isNew?{expectedUpdatedAt:editTarget.updatedAt}:{}),...(editTarget.purchaseProcess==='PROCESS_2'?{expectedDaechionBindingAt:editTarget.daechionBinding?.verifiedAt??null}:{}),...(isNew?{id:(editTarget as any).customId||newDraftId.current}:{})}
+    const body={...editTarget,...(!isNew?{expectedUpdatedAt:editTarget.updatedAt}:{}),...(editTarget.purchaseProcess==='PROCESS_2'?{expectedDaechionBindingAt:editTarget.daechionBinding?.verifiedAt??null}:{}),...(isNew?{id:editTarget.customId||newDraftId.current}:{})}
     if(editTarget.saleKind==='BUNDLE'){
       Object.assign(body,{bundleProductIds:editTarget.bundleProductIds??[],expectedBundleComponents:(editTarget.bundleProductIds??[]).map(id=>{
         const product=classes.find(item=>item.id===id)
@@ -346,8 +354,8 @@ export default function AdminClassesPage() {
             <h1 style={{ fontSize: 24, fontWeight: 800, color: '#fff', marginTop: 6 }}>수업 관리</h1>
           </div>
           <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
-          {regularAdmin && <a href="/admin/regular/operon" style={{padding:'10px 16px',border:'1px solid #4d8bf5',color:'#9cc5ff',borderRadius:10,fontSize:13,fontWeight:700,textDecoration:'none'}}>오페론 정규반 설정</a>}
-          <button onClick={openNew} disabled={catalogBlocked} style={{
+          <button onClick={() => regularAdmin ? setChoosingType(!choosingType) : openNew()}
+            aria-expanded={regularAdmin ? choosingType : undefined} disabled={catalogBlocked} style={{
             padding: '10px 18px', background: 'linear-gradient(135deg,#0066FF,#4d8bf5)',
             border: 'none', borderRadius: 10, color: '#fff', fontSize: 13, fontWeight: 700, cursor: 'pointer',
           }}>+ 수업 추가</button>
@@ -357,11 +365,18 @@ export default function AdminClassesPage() {
         {msg&&<p role="alert" style={{color:msg.type==='error'?'#f08888':'#6ef5b0',fontSize:13}}>{msg.text}</p>}
         {catalogError&&<div role="alert" style={{color:'#f08888',fontSize:13,marginBottom:16}}>{catalogError}<p>목록을 다시 확인하기 전에는 수업 추가·수정·삭제를 할 수 없습니다.</p><button onClick={()=>void load()} disabled={loading}>목록 다시 불러오기</button></div>}
 
+        {regularAdmin && choosingType && !catalogBlocked && (
+          <ClassTypePicker onProcess2={openNew} onCancel={() => setChoosingType(false)} />
+        )}
+        {regularAdmin && !loading && <>
+          <RegularProducts />
+          <h2 style={{fontSize:16,fontWeight:700,color:'#fff',marginBottom:12}}>단과 수업 및 묶음상품</h2>
+        </>}
         {loading ? (
           <div style={{ textAlign: 'center', padding: 60, color: 'rgba(255,255,255,0.3)' }}>불러오는 중…</div>
         ) : catalogError&&!classes.length ? null : classes.length === 0 ? (
           <div style={{ ...card, padding: 40, textAlign: 'center', color: 'rgba(255,255,255,0.3)' }}>
-            {regularAdmin ? '오페론 외에 등록된 수업이 없습니다.' : '등록된 수업이 없습니다.'}
+            {regularAdmin ? '등록된 단과 수업이나 묶음상품이 없습니다.' : '등록된 수업이 없습니다.'}
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -558,13 +573,13 @@ export default function AdminClassesPage() {
                 cursor: (!newYoutubeUrl.trim() || isNew) ? 'not-allowed' : 'pointer', opacity: (!newYoutubeUrl.trim() || isNew) ? 0.5 : 1,
               }}>+ 영상 추가</button>
             </div>
-            <p style={{ fontSize: 10, color: 'rgba(255,255,255,0.2)', marginTop: 8 }}>▲▼ 버튼으로 순서를 바꾼 뒤, 반드시 화면 위쪽 "저장" 버튼을 눌러야 순서가 반영됩니다.</p>
+            <p style={{ fontSize: 10, color: 'rgba(255,255,255,0.2)', marginTop: 8 }}>▲▼ 버튼으로 순서를 바꾼 뒤, 반드시 화면 위쪽 ‘저장’ 버튼을 눌러야 순서가 반영됩니다.</p>
           </div>
 
           {/* 기본 정보 */}
           <div style={{ ...card, padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
-            {regularAdmin && isNew && e.saleKind!=='BUNDLE'
-              ? <div style={{color:'#fff',fontSize:13}}>프로세스2　·　<a href="/admin/regular/operon" style={{color:'#9cc5ff'}}>프로세스1 오페론 정규반 설정</a></div>
+            {regularAdmin && e.saleKind!=='BUNDLE'
+              ? <div style={{color:'#fff',fontSize:13}}>{e.purchaseProcess==='PROCESS_2'?'프로세스2':'기존 프로세스1'}</div>
               : e.saleKind==='BUNDLE'?<div style={{color:'#fff',fontSize:13}}>프로세스2</div>:<div role="group" aria-label="프로세스" style={{ display: 'flex', gap: 24 }}>
               {(['PROCESS_1', 'PROCESS_2'] as const).map((value, index) => (
                 <label key={value} style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#fff', fontSize: 13 }}>
@@ -585,7 +600,7 @@ export default function AdminClassesPage() {
                 <label style={lbl}>수업 ID <span style={{ color: 'rgba(255,255,255,0.2)', fontWeight: 400, fontSize: 10 }}>URL에 사용됨</span></label>
                 <input
                   style={{ ...inp, fontFamily: "'DM Mono',monospace", opacity: !isNew ? 0.5 : 1 }}
-                  value={isNew ? ((e as any).customId ?? '') : (e as any).id ?? ''}
+                  value={isNew ? (e.customId ?? '') : e.id ?? ''}
                   onChange={ev => isNew && upd(['customId'], ev.target.value.replace(/[^a-z0-9-_]/g, '').toLowerCase())}
                   placeholder="예: operon (영문·숫자·-만 가능)"
                   readOnly={!isNew}
@@ -641,7 +656,7 @@ export default function AdminClassesPage() {
               <label style={lbl}>수강신청 라벨 — 온라인 <span style={{ color: 'rgba(255,255,255,0.2)', fontWeight: 400, fontSize: 10 }}>구글 시트에 기록됨</span></label>
               <input
                 style={inp}
-                value={(e as any).apply_label_online ?? ''}
+                value={e.apply_label_online ?? ''}
                 onChange={ev => upd(['apply_label_online'], ev.target.value)}
                 placeholder="예: 【수리논술 온라인】 오페론 수열과 규칙성 신청"
               />
@@ -651,7 +666,7 @@ export default function AdminClassesPage() {
               <label style={lbl}>수강신청 라벨 — 현강 <span style={{ color: 'rgba(255,255,255,0.2)', fontWeight: 400, fontSize: 10 }}>구글 시트에 기록됨</span></label>
               <input
                 style={inp}
-                value={(e as any).apply_label_offline ?? ''}
+                value={e.apply_label_offline ?? ''}
                 onChange={ev => upd(['apply_label_offline'], ev.target.value)}
                 placeholder="예: 【수리논술 현강】 오페론 수열과 규칙성 신청"
               />

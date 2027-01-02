@@ -3,7 +3,8 @@
 import React, { useState, useEffect, useMemo, useCallback } from "react"
 import { motion, AnimatePresence } from "framer-motion"
 import ClassCard from "@/components/classes/ClassCard"
-import { operon, operonId, type PublicOffer } from '@/lib/regular/public'
+import { isRegularProductId } from '@/lib/regular/public'
+import { regularCards } from '@/components/regular/regular-product'
 import CartEntry from '@/components/daechion/CartEntry'
 import {CLASS_CATEGORIES,matchesClassCategory} from '@/lib/class-categories'
 import {
@@ -672,29 +673,23 @@ export default function ClassesPage() {
           popular:      !!cls.badge,
         }))
 
-        setClassesData(mapped)
+        if (controller.signal.aborted) return
+        const standard = mapped.filter(cls => !isRegularProductId(cls.id))
+        setClassesData(standard)
         const withRegular = res.headers.get('X-Regular27-Public') === 'true'
-        if (mapped.length || !withRegular) setIsInitialLoading(false)
+        if (standard.length || !withRegular) setIsInitialLoading(false)
         if (withRegular) {
           // Do not block other products while the separate regular catalog loads.
           const regularRequest = new AbortController()
           controller.signal.addEventListener('abort',()=>regularRequest.abort(),{once:true})
           const timeout = setTimeout(()=>regularRequest.abort(),12000)
-          void fetch('/api/regular/operon', {cache:'no-store',signal:regularRequest.signal})
+          void fetch('/api/regular/products', {cache:'no-store',signal:regularRequest.signal})
             .then(async response => {
               if (response.status===404) return
               if (!response.ok) throw new Error()
-              const {offer}:{offer:PublicOffer} = await response.json()
-              if (controller.signal.aborted || !offer || offer.preview) return
-              const firstMonthPrices = {online:offer.onlineTuition+offer.textbookFee,offline:offer.offlineTuition+offer.textbookFee}
-              const price = Math.min(firstMonthPrices.online,firstMonthPrices.offline)
-              const item:Class = {
-                id:operonId,type:'premium',category:operon.category,title:operon.name,instructor:'박교준',
-                description:operon.description,thumbnail:operon.image,price,originalPrice:price,firstMonthPrices,
-                duration:operon.duration,level:'정규반',students:0,rating:0,features:operon.keywords,
-                badge:operon.badge,popular:true,
-              }
-              setClassesData(current=>[item,...current.filter(c=>c.id!==operonId)])
+              const {products} = await response.json()
+              if (regularRequest.signal.aborted) return
+              setClassesData([...regularCards(products), ...standard])
             }).catch(()=>{
               if (!controller.signal.aborted) setRegularUnavailable(true)
             }).finally(()=>{
@@ -1439,7 +1434,7 @@ export default function ClassesPage() {
           )}
 
           {regularUnavailable && <p role="status" style={{color:'#ffdb96',textAlign:'center',marginTop:16}}>
-            오페론 정규반을 불러오지 못했습니다. <button type="button" style={{textDecoration:'underline'}} onClick={()=>window.location.reload()}>다시 불러오기</button>
+            정규반 수업을 불러오지 못했습니다. <button type="button" style={{textDecoration:'underline'}} onClick={()=>window.location.reload()}>다시 불러오기</button>
           </p>}
           {/* Empty State with Glass Effect */}
           {sortedClasses.length === 0 && !regularUnavailable && (

@@ -161,7 +161,7 @@ export async function regularDiscordAdmin(request:Request,ports:AdminPorts) {
     if (e instanceof DiscordFlowError && e.code==='conflict')
       return error('이미 발급 상태가 변경됐습니다. 등록 내역을 새로고침해 주세요.',409)
     if (e instanceof DiscordFlowError && e.code==='invalid')
-      return error('수강이 확정된 오페론 등록 건을 확인해 주세요.',409)
+      return error('수강이 확정된 정규반 등록 건을 확인해 주세요.',409)
     return error('링크 발급을 확인할 수 없습니다. 등록 내역을 다시 확인해 주세요.',503)
   }
 }

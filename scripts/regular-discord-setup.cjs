@@ -11,7 +11,7 @@ const {discordBot}=require('../.regular-build/lib/regular/discord-rest.js')
 const {readOperon}=require('../.regular-build/lib/regular/operon.js')
 const {saveInitialDraft,addDraftCampus,readDraft,summary}=require('./regular-operon-draft.cjs')
 
-const migrations=['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits','008_manual_lms','009_external_paid']
+const migrations=['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits','008_manual_lms','009_external_paid','010_products']
 const role='regular27_discord'
 const safe=new Set(['INVALID_TARGET','UNSAFE_SETUP','EXISTING_SCHEMA_OR_ROLE','INVALID_INITIAL_ROSTER',
   'DRAFT_MAPPING','DRAFT_NOT_EMPTY_OR_NOT_READY','DRAFT_MISMATCH','INVALID_DRAFT','DRAFT_EXPIRED','DRAFT_CAMPUS_EXISTS',
@@ -41,6 +41,7 @@ async function install(db,entries,target,password) {
       END $role$`)
     await db.query(`GRANT USAGE ON SCHEMA regular27 TO regular27_discord;
       GRANT SELECT(singleton,roster_imported_at,roster_file,offer) ON regular27.intake TO regular27_discord;
+      GRANT SELECT(product_id,offer) ON regular27.products TO regular27_discord;
       GRANT SELECT(registration_id,student_key,class_id,class_label)
         ON regular27.discord_eligible TO regular27_discord;
       GRANT SELECT(id,section) ON regular27.registrations TO regular27_discord;
@@ -70,10 +71,16 @@ async function assertScope(db){
     EXISTS (SELECT 1 FROM pg_class t JOIN pg_namespace n ON t.relnamespace=n.oid
       WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_%'
         AND t.relkind IN ('r','p','v','m','f') AND has_schema_privilege('regular27_discord',n.oid,'USAGE')
-        AND NOT (n.nspname='regular27' AND t.relname IN ('intake','discord_links','discord_eligible','registrations'))
+        AND NOT (n.nspname='regular27' AND t.relname IN ('intake','products','discord_links','discord_eligible','registrations'))
         AND has_any_column_privilege('regular27_discord',t.oid,'SELECT,INSERT,UPDATE,REFERENCES')) AS extra`)
   guard(s.complete,'SCHEMA_INCOMPLETE')
   guard(s.permitted&&!s.extra,'UNEXPECTED_ACCESS')
+  const {rows:[p]}=await db.query(`SELECT
+    has_column_privilege('regular27_discord','regular27.products','offer','SELECT') AND
+    has_column_privilege('regular27_discord','regular27.products','product_id','SELECT') AND
+    NOT has_any_column_privilege('regular27_discord','regular27.products','UPDATE,INSERT,REFERENCES') AND
+    NOT has_table_privilege('regular27_discord','regular27.products','TRUNCATE,DELETE') AS scoped`)
+  guard(p?.scoped,'UNEXPECTED_ACCESS')
 }
 
 function scopedRead(raw,file){

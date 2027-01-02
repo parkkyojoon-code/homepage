@@ -5,8 +5,9 @@ import { daechionClient } from '../daechion/client'
 import { firstLessonTarget } from '../daechion/first-lesson'
 import { canSelectLessons } from './lms-store'
 import type { LedgerClient } from '../daechion/ledger'
-import { parseOffer, sectionSchema, type RegularOffer, type RegularSection } from './policy'
-import { operonId, type OperonLecture, type OperonSettings, type PublicOffer } from './public'
+import { parseOffer, regularDetailsSchema, sectionSchema, type RegularOffer, type RegularSection } from './policy'
+import { operonId, operon, isRegularProductId, isExtraProductId, regularProductPattern,
+  type OperonLecture, type OperonSettings, type PublicOffer, type RegularProductSummary } from './public'
 
 export type Catalog = { tenantId: string; lectures: OperonLecture[] }
 export type OperonFlags = { publicEnabled: boolean; intakeEnabled: boolean }
@@ -19,6 +20,7 @@ const text = (max: number) => z.string().regex(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]*$/u
 const positiveId = z.string().regex(/^[1-9]\d*$/).refine(s => Number.isSafeInteger(Number(s)))
 const price = z.number().int().positive().max(2147483647)
 const settingsSchema = z.strictObject({
+  details: regularDetailsSchema.optional(),
   onlineTuition: price, offlineTuition: price, textbookFee: price,
   lectureId: positiveId, lessonId: positiveId, offlineLectureIds: z.array(positiveId).min(1).max(30),
   classes: z.array(z.strictObject({
@@ -73,8 +75,9 @@ export async function paidOperonOnlineTarget(db: LedgerClient, registrationId: s
   const { rows: [registration] } = await db.query(`SELECT r.student_key, r.section
     FROM regular27.registrations r JOIN regular27.bills b ON b.registration_id=r.id
     WHERE r.id=$1 AND r.source='web' AND r.mode='online' AND r.state='confirmed'
-      AND b.paid_at IS NOT NULL AND r.web_quote->>'productId'=$2
-      AND r.section=r.web_quote->'section'`, [registrationId, operonId])
+      AND b.paid_at IS NOT NULL AND r.web_quote->>'productId' ~ $2
+      AND r.web_quote->>'productId'=coalesce(r.section->>'productId','operon-2027')
+      AND r.section=r.web_quote->'section'`, [registrationId, regularProductPattern])
   if (!registration) return null
   const section = sectionSchema.safeParse(registration.section).data
   if (typeof registration.student_key !== 'string' || section?.mode !== 'online' ||
@@ -86,7 +89,12 @@ export async function paidOperonOnlineTarget(db: LedgerClient, registrationId: s
   }
 }
 
-export function makeOperon(s: OperonSettings, catalog: Catalog, published: boolean): RegularOffer {
+export function makeOperon(s: OperonSettings, catalog: Catalog, published: boolean, productId:string=operonId): RegularOffer {
+  if (!isRegularProductId(productId) || (productId !== operonId && !s.details))
+    throw new OperonError('정규반 상품 정보를 확인해 주세요.')
+  if (s.details && s.details.image !== '/images/suri.jpg' && !s.details.image.startsWith('/api/images/'+productId+'-'))
+    throw new OperonError('이 상품에 올린 이미지를 선택해 주세요.')
+  const snapshot=s.details ? {productId, productName:s.details.name} : {}
   const lecture = (id: string, firstOnly: boolean) => {
     const item = catalog.lectures.find(l => l.id === id)
     if (!item?.opened || !item.lessons.length || !distinct(item.lessons.map(w => w.id)))
@@ -102,23 +110,26 @@ export function makeOperon(s: OperonSettings, catalog: Catalog, published: boole
   s.offlineLectureIds.forEach(id=>lecture(id,false))
   const tenantId = catalog.tenantId
   return parseOffer({
-    productId: operonId, visible: true, webPublished: published, year: 2027,
+    productId, visible: true, webPublished: published, year: 2027,
+    ...(s.details && {details:s.details}),
     revision: randomUUID(), onlineTuition: s.onlineTuition, offlineTuition: s.offlineTuition,
     textbookFee: s.textbookFee,
     sections: [
-      { classId: 'online', mode: 'online', enabled: true, tenantId, lectureId: s.lectureId, lessonId },
-      ...s.classes.map(c => ({ ...c, mode: 'offline', enabled: true, tenantId, lectureIds: s.offlineLectureIds })),
+      { ...snapshot, classId: 'online', mode: 'online', enabled: true, tenantId, lectureId: s.lectureId, lessonId },
+      ...s.classes.map(c => ({ ...snapshot, ...c, mode: 'offline', enabled: true, tenantId, lectureIds: s.offlineLectureIds })),
     ],
   })
 }
 
 function restore(offer: RegularOffer) {
   const [web, ...classes] = offer.sections
-  if (offer.productId !== operonId || offer.year !== 2027 || typeof offer.webPublished !== 'boolean' ||
+  if (!isRegularProductId(offer.productId) || (offer.productId!==operonId && !offer.details) ||
+      offer.year !== 2027 || typeof offer.webPublished !== 'boolean' ||
       web?.mode !== 'online' || web.classId !== 'online' || !web.enabled || classes[0]?.mode !== 'offline')
-    throw new OperonError('저장된 수업이 이번 오페론 설정과 다릅니다. 기존 설정을 먼저 확인해 주세요.', 409)
+    throw new OperonError('저장된 정규반 수업 설정을 확인해 주세요.', 409)
   const offlineLectureIds = classes[0].lectureIds
   const settings = operonSettings({
+    ...(offer.details && {details:offer.details}),
     onlineTuition: offer.onlineTuition, offlineTuition: offer.offlineTuition,
     textbookFee: offer.textbookFee, lectureId: web.lectureId, lessonId: web.lessonId, offlineLectureIds,
     classes: classes.map(c => {
@@ -131,10 +142,39 @@ function restore(offer: RegularOffer) {
   return { offer, settings, tenantId: web.tenantId }
 }
 
-export async function readOperon(db: LedgerClient) {
-  const { rows: [row] } = await db.query('SELECT offer, roster_imported_at FROM regular27.intake WHERE singleton')
+export async function readOperon(db: LedgerClient, productId:string=operonId) {
+  if (!isRegularProductId(productId)) throw new OperonError('정규반 상품을 찾을 수 없습니다.',404)
+  const { rows: [row] } = productId===operonId
+    ? await db.query('SELECT offer, roster_imported_at FROM regular27.intake WHERE singleton')
+    : await db.query(`SELECT p.offer,i.roster_imported_at FROM regular27.intake i
+        LEFT JOIN regular27.products p ON p.product_id=$1 WHERE i.singleton`,[productId])
   if (!row) throw new OperonError('정규반 저장소를 확인해 주세요.', 503)
-  return { current: row.offer ? restore(parseOffer(row.offer)) : null, ready: !!row.roster_imported_at }
+  const current=row.offer ? restore(parseOffer(row.offer)) : null
+  if (current && current.offer.productId!==productId) throw new OperonError('정규반 상품을 확인해 주세요.',409)
+  return {current, ready: !!row.roster_imported_at}
+}
+
+export async function productSummaries(db:LedgerClient, admin:boolean):Promise<RegularProductSummary[]> {
+  const {rows}=await db.query(`SELECT product_id,offer FROM (
+    SELECT $1::text AS product_id,offer,NULL::timestamptz AS created_at FROM regular27.intake WHERE singleton
+    UNION ALL SELECT product_id,offer,created_at FROM regular27.products
+    ) p WHERE offer IS NOT NULL AND ($2::boolean OR offer->>'webPublished'='true')
+    ORDER BY created_at NULLS FIRST,product_id`,[operonId,admin])
+  return rows.flatMap(row=>{
+    try {
+      const {offer}=restore(parseOffer(row.offer))
+      if(offer.productId!==row.product_id)throw new OperonError('잘못된 정규반 상품 정보입니다.',409)
+      const {productId,details,onlineTuition,offlineTuition,textbookFee}=offer
+      const {name,description,image,duration,keywords}=operon
+      return [{productId,details:details??{name,description,image,duration,keywords:[...keywords]},
+        onlineTuition,offlineTuition,textbookFee,published:offer.webPublished===true,version:offer.revision}]
+    } catch(e) {
+      if(admin)throw e
+      // Do not let one invalid row suppress the other public offers.
+      console.error('REGULAR_INVALID_CATALOG_ENTRY')
+      return []
+    }
+  })
 }
 export type StoredOperon = Awaited<ReturnType<typeof readOperon>>
 
@@ -142,13 +182,24 @@ const stale = () => new OperonError('다른 관리자가 설정을 변경했습�
 
 // A conditional update prevents a slow catalog check from replacing a newer revision.
 export async function saveOperon(db: LedgerClient, version: string | null, offer: RegularOffer, publish: boolean) {
-  const { current } = await readOperon(db)
+  const { current } = await readOperon(db,offer.productId)
   if ((current?.offer.revision ?? null) !== version) throw stale()
   if (current?.offer.webPublished) throw new OperonError('먼저 비공개로 전환해 주세요.', 409)
   const next = restore(offer)
   if (offer.hiddenFromRevision || publish !== offer.webPublished || (publish && (!current || current.tenantId !== next.tenantId ||
     !isDeepStrictEqual(next.settings, current.settings))))
     throw new OperonError('변경된 설정을 비공개로 저장한 뒤 공개해 주세요.', 409)
+  if(isExtraProductId(offer.productId)){
+    const result=version===null
+      ? await db.query(`INSERT INTO regular27.products(product_id,offer)
+          VALUES($1,$2::jsonb) ON CONFLICT(product_id) DO NOTHING RETURNING product_id`,
+        [offer.productId,JSON.stringify(offer)])
+      : await db.query(`UPDATE regular27.products SET offer=$2::jsonb WHERE product_id=$1
+          AND offer->>'revision'=$3 AND offer->>'webPublished'='false' RETURNING product_id`,
+        [offer.productId,JSON.stringify(offer),version])
+    if(result.rows.length!==1)throw stale()
+    return
+  }
   const result = await db.query(
     "UPDATE regular27.intake SET offer=$1::jsonb WHERE singleton AND (offer->>'revision') IS NOT DISTINCT FROM $2::text RETURNING singleton",
     [JSON.stringify(offer), version])
@@ -156,13 +207,15 @@ export async function saveOperon(db: LedgerClient, version: string | null, offer
 }
 
 // Hiding a class must remain possible during an LMS outage.
-export async function hideOperon(db: LedgerClient, version: string, allowHiddenStaff = false) {
+export async function hideOperon(db: LedgerClient, version: string, allowHiddenStaff = false, productId:string=operonId) {
   // Only this transition can authorize the last published settings for
   // staff-only intake. Any subsequent save replaces the full JSON with a draft.
-  const result = await db.query(
-    "UPDATE regular27.intake SET offer=offer || $1::jsonb WHERE singleton AND offer->>'productId'=$2 AND offer->>'revision'=$3 AND offer->>'webPublished'='true' RETURNING singleton",
+  if(!isRegularProductId(productId))throw stale()
+  const result = await db.query(productId===operonId
+    ? "UPDATE regular27.intake SET offer=offer || $1::jsonb WHERE singleton AND offer->>'productId'=$2 AND offer->>'revision'=$3 AND offer->>'webPublished'='true' RETURNING singleton"
+    : "UPDATE regular27.products SET offer=offer || $1::jsonb WHERE product_id=$2 AND offer->>'revision'=$3 AND offer->>'webPublished'='true' RETURNING product_id",
     [JSON.stringify({ webPublished: false, revision: randomUUID(),
-      ...(allowHiddenStaff && {hiddenFromRevision: version}) }), operonId, version])
+      ...(allowHiddenStaff && {hiddenFromRevision: version}) }), productId, version])
   if (result.rows.length !== 1) throw stale()
 }
 
@@ -172,8 +225,9 @@ export function classLabel(section: RegularSection) {
 export function studentOffer(data: StoredOperon, flags: OperonFlags, preview: boolean): PublicOffer {
   const offer = data.current?.offer
   if (!offer || (!preview && (!offer.webPublished || !flags.publicEnabled)))
-    throw new OperonError('현재 공개된 오페론 정규 수업이 없습니다.', 404)
+    throw new OperonError('현재 공개된 정규 수업이 없습니다.', 404)
   return {
+    ...(offer.details && {details:offer.details,productId:offer.productId}),
     version: offer.revision, onlineTuition: offer.onlineTuition,
     offlineTuition: offer.offlineTuition, textbookFee: offer.textbookFee,
     sections: offer.sections.map(s => ({ classId: s.classId, mode: s.mode, label: classLabel(s) })),

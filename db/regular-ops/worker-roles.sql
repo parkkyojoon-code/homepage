@@ -1,5 +1,6 @@
--- Apply manually in the setup transaction after regular27 001-009 and the
--- Process 2 tables below. The operator provisions four isolated logins first.
+-- For a fresh install, provision the four isolated logins after regular27
+-- 001-010 and the original Process 2 schemas. Run this file and then
+-- product-roles.sql in the same transaction with the Discord login in place.
 -- No sequences or user-defined functions are used. Advisory locks use the
 -- standard pg_catalog functions on the worker's own database connection.
 GRANT USAGE ON SCHEMA regular27

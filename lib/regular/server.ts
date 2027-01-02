@@ -14,6 +14,6 @@ export function salePorts():SalePorts {
     run:withAutomationClient,
     authed:isAdminAuthed,
     catalog:()=>getOperonCatalog(process.env),
-    discordCheck:requestRoomCheck,
+    discordCheck:(revision,productId)=>requestRoomCheck(revision,fetch,productId),
   }
 }

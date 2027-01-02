@@ -65,7 +65,7 @@ export function discordClassKey(cfg:DiscordSettings,input:unknown,classId:unknow
   if (!parsed.success || !parsed.data.enabled || parsed.data.classId!==classId) return null
   const item=parsed.data
   const expected=item.mode==='online'?'온라인':item.campus+' · '+item.schedule
-  if (label!==expected) return null
+  if (label!==(item.productName?item.productName+' · ':'')+expected) return null
   const explicit=Object.hasOwn(cfg.classes,item.classId) ? cfg.classes[item.classId] : undefined
   const campus=item.mode==='offline' ? Object.entries(cfg.classes).find(([,c])=>
     c.match==='campus' && c.label===item.campus) : undefined

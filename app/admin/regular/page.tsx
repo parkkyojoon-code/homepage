@@ -127,6 +127,7 @@ interface FirstBill {
 
 interface Board {
   onlineClass?: ClassOption | null
+  extraOnline?: ClassOption[]
   classes: ClassOption[]
   registrations: Registration[]
   billing?: FirstBill[]
@@ -135,7 +136,8 @@ interface Board {
   recoveryUnavailable?: boolean
 }
 
-const courses = (board: Board) => board.onlineClass ? [board.onlineClass, ...board.classes] : board.classes
+const onlineCourses = (board:Board) => [...(board.onlineClass?[board.onlineClass]:[]),...(board.extraOnline??[])]
+const courses = (board: Board) => [...onlineCourses(board), ...board.classes]
 
 interface Confirmation {
   key: string
@@ -456,7 +458,7 @@ export default function RegularAdminPage() {
       <nav>
         <Link href="/admin/dashboard"><ArrowLeft size={16} aria-hidden /> 대시보드</Link>
         <Link href="/admin/regular/add">정규반 학생 추가</Link>
-        <Link href="/admin/regular/operon">오페론 상품 설정</Link>
+        <Link href="/admin/classes">수업 관리</Link>
         <button type="button" disabled={paused || refreshing} onClick={refresh}>
           <RefreshCw size={14} aria-hidden /> 목록 새로고침
         </button>
@@ -544,7 +546,7 @@ export default function RegularAdminPage() {
               </dl>
               <p className="scope">
                 {confirmation.evidence.kind === 'roster' && '수납 미확인 상태에서도 수강을 확정합니다. '}
-                {accessScope(board.onlineClass?.classId === confirmation.course.classId, confirmation.manualAccess)}
+                {accessScope(onlineCourses(board).some(c=>c.classId===confirmation.course.classId), confirmation.manualAccess)}
                 {' '}결제선생 청구서는 발송하지 않습니다.
               </p>
               {error && <p role="alert">{error}</p>}
@@ -571,7 +573,7 @@ export default function RegularAdminPage() {
                   ? <span role="status">등록 가능한 수업이 없습니다. 수업 설정과 관리자 등록 허용 여부를 확인해 주세요.</span>
                   : !draft.course && draft.courseLabel && <span role="status">반 정보가 변경되었습니다. 수강 반을 다시 선택해 주세요.</span>}
               </label>
-              {draft.course && <AccessChoice online={board.onlineClass?.classId === draft.course}
+              {draft.course && <AccessChoice online={onlineCourses(board).some(c=>c.classId===draft.course)}
                 manual={draft.manualAccess} change={manualAccess => setDraft({ ...draft, manualAccess })} />}
               <RegistrationFields draft={draft} update={patch => setDraft({ ...draft, ...patch })} direct />
               {error && <p role="alert">{error}</p>}

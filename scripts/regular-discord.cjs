@@ -8,6 +8,7 @@ const { botSettings,discordClassKey,discordSettings,roomCategories,runNextDiscor
 const { discordBot }=require('../.regular-build/lib/regular/discord-rest.js')
 const { requireRoster }=require('../.regular-build/lib/regular/discord-store.js')
 const { parseOffer }=require('../.regular-build/lib/regular/policy.js')
+const { isRegularProductId,operonId }=require('../.regular-build/lib/regular/public.js')
 
 function argumentsFor(args,env) {
   const [command,dbName,studentKey,registrationId,discordId]=args
@@ -45,7 +46,7 @@ async function inspectPools(config,make,targets) {
 
 function targetsFor(config,offer) {
   return (offer?.sections ?? []).filter(c=>c.enabled).map(c=>{
-    const label=c.mode==='online'?'온라인':c.campus+' · '+c.schedule
+    const label=(c.productName?c.productName+' · ':'')+(c.mode==='online'?'온라인':c.campus+' · '+c.schedule)
     return {classId:c.classId,label,key:discordClassKey(config,c,c.classId,label)}
   })
 }
@@ -68,11 +69,12 @@ function createReadinessServer(check) {
     if (req.url!=='/operon/readiness') return fail(404)
     if (req.method!=='GET') return fail(405)
     const revision=req.headers['x-operon-revision']
-    if (!version.safeParse(revision).success || req.headers['transfer-encoding'] ||
+    const productId=req.headers['x-regular-product']??operonId
+    if (!isRegularProductId(productId) || !version.safeParse(revision).success || req.headers['transfer-encoding'] ||
         (req.headers['content-length']??'0')!=='0') return fail(400)
-    if (active && active.revision!==revision) return fail(503)
+    if (active && (active.revision!==revision || active.productId!==productId)) return fail(503)
     try {
-      if (!active) active={revision,result:Promise.resolve().then(()=>check(revision))
+      if (!active) active={revision,productId,result:Promise.resolve().then(()=>check(revision,productId))
         .then(value=>reportSchema.parse(value)).finally(()=>{active=undefined})}
       const result=await active.result
       if (result.revision!==revision) return fail(409)
@@ -98,12 +100,14 @@ async function run(args,env,deps={}) {
     return fn(db)
   })
   const make=deps.makeProvider ?? (cfg=>discordBot(cfg,token))
-  async function readiness(revision) {
-    if (!version.safeParse(revision).success) throw Error('INVALID_COMMAND')
+  async function readiness(revision,productId=operonId) {
+    if (!isRegularProductId(productId)||!version.safeParse(revision).success) throw Error('INVALID_COMMAND')
     const targets=await checked(async db=>{
-      const {rows:[row]}=await db.query('SELECT offer FROM regular27.intake WHERE singleton')
+      const {rows:[row]}=productId===operonId
+        ? await db.query('SELECT offer FROM regular27.intake WHERE singleton')
+        : await db.query('SELECT offer FROM regular27.products WHERE product_id=$1',[productId])
       const offer=row?.offer
-      if (offer?.productId!=='operon-2027'||offer.year!==2027||offer.webPublished!==false||
+      if (offer?.productId!==productId||offer.year!==2027||offer.webPublished!==false||
           offer.revision!==revision) throw Error('DRAFT_CHANGED')
       return targetsFor(config,parseOffer(offer))
     })
@@ -112,7 +116,7 @@ async function run(args,env,deps={}) {
     const free=new Map(available.map(c=>[c.classId,c.remaining]))
     return reportSchema.parse({revision,classes:targets.map(({classId})=>({classId,remaining:free.get(classId)??null}))})
   }
-  if (command==='readiness') return readiness(deps.revision)
+  if (command==='readiness') return readiness(deps.revision,deps.productId)
   if (command==='inspect') {
     // No roster, database connection, invite, or student mutation. This does
     // not establish that the live offer's sections match these roles.

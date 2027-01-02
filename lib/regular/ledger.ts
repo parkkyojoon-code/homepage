@@ -4,7 +4,7 @@ import type {PaymentProvider} from '../daechion/payssam'
 import {billingBoard, confirmRegistration, decidePayment} from './payment'
 export {readReceiptStatus} from './payment'
 import {automationTransaction as transaction} from '../daechion/automation-store'
-import {operonId} from './public'
+import {isExtraProductId, isRegularProductId, operonId} from './public'
 import {enqueueLms, lmsIssues} from './lms-store'
 import {
   confirmWeb, parseOnsite, parseOffer, parseWeb, quoteWeb, RegularPolicyError,
@@ -22,14 +22,15 @@ export class IntakeError extends Error {
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const dayKST = (time: number) => new Date(time + 9 * 3600000).toISOString().slice(0,10)
 function label(s: RegularSection) {
-  return s.mode === 'online' ? '온라인' : s.campus + ' · ' + s.schedule
+  return (s.productName ? s.productName+' · ' : '') +
+    (s.mode === 'online' ? '온라인' : s.campus + ' · ' + s.schedule)
 }
 // The class option is valid only for this exact offer, including changed schedules.
 function choiceKey(offer:RegularOffer, section:RegularSection) {
   return digest([offer.productId,offer.year,offer.revision,section.mode==='online'?offer.onlineTuition:offer.offlineTuition,section])
 }
 async function config(c: Client, lock=false) {
-  const {rows:[row]} = await c.query('SELECT * FROM regular27.intake WHERE singleton' + (lock ? ' FOR UPDATE' : ''))
+  const {rows:[row]} = await c.query("SELECT *,to_regclass('regular27.products') IS NOT NULL AS multi FROM regular27.intake WHERE singleton" + (lock ? ' FOR UPDATE' : ''))
   if (!row?.roster_imported_at) throw new IntakeError('NOT_READY')
   return row
 }
@@ -59,22 +60,39 @@ function displayRegistration({lms,manual_access,...row}:Record<string,unknown>) 
 }
 
 function staffEnabled(offer:RegularOffer,allowHiddenStaff:boolean) {
-  if(offer.productId!==operonId)return offer.webPublished!==false
+  if(!isRegularProductId(offer.productId))return offer.webPublished!==false
   return offer.webPublished===true ||
     (allowHiddenStaff && offer.webPublished===false && !!offer.hiddenFromRevision &&
       offer.hiddenFromRevision!==offer.revision)
 }
 
+async function staffOffers(c:Client,cfg:Record<string,unknown>,allowHiddenStaff:boolean,lock=false) {
+  const offers=cfg.offer ? [activeOffer(cfg.offer)] : []
+  if(cfg.multi){
+    const {rows}=await c.query(`SELECT product_id,offer FROM regular27.products
+      WHERE offer->>'webPublished'='true' OR ($1::boolean AND offer ? 'hiddenFromRevision')
+      ORDER BY created_at,product_id`+(lock?' FOR SHARE':''),[allowHiddenStaff])
+    for(const row of rows){
+      const offer=activeOffer(row.offer)
+      if(offer.productId!==row.product_id||!isExtraProductId(offer.productId)||!offer.details)
+        throw new IntakeError('CLASS_CHANGED')
+      offers.push(offer)
+    }
+  }
+  return offers.filter(o=>staffEnabled(o,allowHiddenStaff))
+}
+
 export async function adminClasses(c:Client,allowHiddenStaff=false) {
-  const settings=await config(c)
-  const offer = settings.offer ? activeOffer(settings.offer) : null
-  if(!offer || !staffEnabled(offer,allowHiddenStaff))return {classes:[]}
-  const classes=offer.sections.flatMap(s=>s.mode==='offline' && s.enabled ? [{
+  const offers=await staffOffers(c,await config(c),allowHiddenStaff)
+  const classes=offers.flatMap(offer=>offer.sections.flatMap(s=>s.mode==='offline' && s.enabled ? [{
     classId:choiceKey(offer,s), label:label(s), campus:s.campus, schedule:s.schedule,
-  }] : [])
-  const online=offer.productId===operonId
-    ? offer.sections.find(s=>s.mode==='online' && s.enabled) : null
-  return {classes,...(online && {onlineClass:{classId:choiceKey(offer,online),label:label(online)}})}
+    ...(s.productName && {productName:s.productName}),
+  }] : []))
+  const online=offers.flatMap(o=>!isRegularProductId(o.productId)?[]:o.sections.flatMap(s=>
+    s.mode==='online' && s.enabled ? [{id:o.productId,choice:{classId:choiceKey(o,s),label:label(s)}}] : []))
+  const original=online.find(o=>o.id===operonId)?.choice
+  const extraOnline=online.flatMap(o=>o.id===operonId?[]:[o.choice])
+  return {classes,...(original && {onlineClass:original}),...(extraOnline.length ? {extraOnline} : {})}
 }
 
 export async function adminBoard(c:Client,allowHiddenStaff=false) {
@@ -131,10 +149,11 @@ export async function confirmOnsite(c:Client,key:string,raw:unknown,now=Date.now
     const cfg=await config(c,true)
     const prior=await replay(c,key,fingerprint)
     if(prior) return {registration:displayRegistration((await c.query(summary+' AND r.id=$1',[prior])).rows[0]),duplicate:true}
-    const offer=activeOffer(cfg.offer)
-    if((intake.manualAccess || intake.evidence.kind==='external') && offer.productId!==operonId)
+    const offers=await staffOffers(c,cfg,allowHiddenStaff,true)
+    const offer=offers.find(o=>o.sections.some(s=>s.enabled&&choiceKey(o,s)===intake.classId))
+    if(!offer||((intake.manualAccess || intake.evidence.kind==='external') && !isRegularProductId(offer.productId)))
       throw new IntakeError('CLASS_CHANGED')
-    const section=offer.sections.find(s=>s.enabled && (s.mode==='offline'||offer.productId===operonId) && choiceKey(offer,s)===intake.classId)
+    const section=offer.sections.find(s=>s.enabled && (s.mode==='offline'||isRegularProductId(offer.productId)) && choiceKey(offer,s)===intake.classId)
     if(!staffEnabled(offer,allowHiddenStaff) || !section)throw new IntakeError('CLASS_CHANGED')
     const tuition=section.mode==='offline'?offer.offlineTuition:offer.onlineTuition
     const receipt=intake.evidence.kind==='receipt' ? intake.evidence : null
@@ -165,7 +184,7 @@ export async function confirmOnsite(c:Client,key:string,raw:unknown,now=Date.now
     if(intake.noticePhone)await c.query('UPDATE regular27.registrations SET notice_phone=$2 WHERE id=$1',[id,intake.noticePhone])
     await saveRequest(c,key,fingerprint,id,'onsite')
     await rosterJob(c,id)
-    if(offer.productId===operonId) await enqueueLms(c,id,section,intake.manualAccess===true)
+    if(isRegularProductId(offer.productId)) await enqueueLms(c,id,section,intake.manualAccess===true)
     return {registration:displayRegistration((await c.query(summary+' AND r.id=$1',[id])).rows[0]),duplicate:false}
   })
 }
@@ -177,20 +196,24 @@ export async function previewWeb(c:Client,raw:unknown) {
 export async function registerWeb(c:Client,key:string,raw:unknown,expectedSnapshot:string,
   web?: {productId:string; version:string; agreed:true}) {
   // The web route must pass the validated, confirmed contact input, not a client quote.
-  const fingerprint=digest(['web',expectedSnapshot,parseWeb(raw)])
+  const extra=isExtraProductId(web?.productId) ? web.productId : undefined
+  const fingerprint=digest(['web',expectedSnapshot,parseWeb(raw),...(extra ? [extra] : [])])
   return transaction(c,async()=>{
     const cfg=await config(c,true)
     const prior=await replay(c,key,fingerprint)
     if(prior) return {id:prior,duplicate:true}
-    const offer=activeOffer(cfg.offer)
-    if ((offer.productId===operonId && !web?.agreed) || offer.webPublished===false || (web && (offer.webPublished!==true ||
+    // Serialize the quote with edits to this product as well as the global
+    // identity check. Receipts and replays do not depend on a current listing.
+    const offer=activeOffer(extra ? (await c.query(
+      'SELECT offer FROM regular27.products WHERE product_id=$1 FOR SHARE',[extra])).rows[0]?.offer : cfg.offer)
+    if ((isRegularProductId(offer.productId) && !web?.agreed) || offer.webPublished===false || (web && (offer.webPublished!==true ||
       offer.productId!==web.productId || offer.revision!==web.version))) throw new RegularPolicyError('OFFER_CHANGED')
     const q=confirmWeb(offer,raw,expectedSnapshot)
     const slot=await studentSlot(c,q.student)
     if(slot.waiting) throw new IntakeError('ALREADY_REGISTERED')
     // Limit bursts from different, unverified applicants to the same payer. Reject
     // before commit so the student can retry later and replay stays idempotent.
-    if (q.productId===operonId && (await c.query(`SELECT 1 FROM regular27.registrations
+    if (isRegularProductId(q.productId) && (await c.query(`SELECT 1 FROM regular27.registrations
       WHERE source='web' AND web_quote->>'payerPhone'=$1 AND created_at>now()-interval '10 minutes'
       LIMIT 1 OFFSET 2`,[q.payerPhone])).rows.length) throw new IntakeError('PAYER_BUSY')
     const id=randomUUID()

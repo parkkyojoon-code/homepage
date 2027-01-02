@@ -164,8 +164,8 @@ export default function AddRegularStudent() {
         </div>
       </form>
     </section> : loading ? <p role="status">수업을 불러오는 중입니다.</p> : loadError || !choices.length ? <section>
-      <p role="alert">{loadError || '등록할 수 있는 수업이 없습니다. 오페론 상품 설정과 반을 확인해 주세요.'}</p>
-      <div className="actions"><Link href="/admin/regular/operon">오페론 상품 설정</Link>
+      <p role="alert">{loadError || '등록할 수 있는 수업이 없습니다. 정규반 상품 설정과 반을 확인해 주세요.'}</p>
+      <div className="actions"><Link href="/admin/classes">수업 관리</Link>
         <button type="button" onClick={reload}>다시 불러오기</button>
       </div>
     </section> : <section>

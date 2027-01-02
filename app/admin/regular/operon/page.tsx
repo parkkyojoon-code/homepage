@@ -2,26 +2,31 @@
 
 import Image from 'next/image'
 import Link from 'next/link'
-import { useRouter } from 'next/navigation'
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useRouter, useSearchParams } from 'next/navigation'
+import { Suspense, useEffect, useRef, useState, type FormEvent } from 'react'
 import { ArrowLeft, ExternalLink, Plus, RefreshCw, Trash2 } from 'lucide-react'
-import { operon, type OperonBoard, type OperonLecture, type OperonRoomCheck, type OperonSettings } from '@/lib/regular/public'
+import { operon, operonId, type OperonBoard, type OperonLecture, type OperonRoomCheck, type OperonSettings, type RegularDetails } from '@/lib/regular/public'
+import { cleanDetails, detailsError, initialDetails, productQuery, selectedProductId, settingsApi } from './product-form'
 import styles from './operon.module.css'
 
-const endpoint = '/api/admin/regular/operon'
 const won = (value: number) => value.toLocaleString('ko-KR') + '원'
 const fees = [
   ['onlineTuition', '온라인 수강료'], ['offlineTuition', '현강 공통 수강료'], ['textbookFee', '필수 교재비'],
 ] as const
 const newClass = () => ({ classId: crypto.randomUUID(), campus: '', schedule: '' })
-function blank(): OperonSettings {
+function blank(productId: string): OperonSettings {
   return {
+    ...(productId !== operonId && {details:initialDetails(productId)}),
     onlineTuition: 0, offlineTuition: 0, textbookFee: 0,
     lectureId: '', lessonId: '', classes: [newClass()], offlineLectureIds: [],
   }
 }
 
 function validate(settings: OperonSettings, lectures: OperonLecture[]) {
+  if (settings.details) {
+    const message = detailsError(settings.details)
+    if (message) return message
+  }
   if (fees.some(([key]) => !Number.isSafeInteger(settings[key]) || settings[key] < 1) ||
       Math.max(settings.onlineTuition, settings.offlineTuition) + settings.textbookFee > 2147483647) {
     return '수강료와 교재비를 원 단위로 입력하고 합계를 확인해 주세요.'
@@ -43,7 +48,25 @@ function validate(settings: OperonSettings, lectures: OperonLecture[]) {
 }
 
 export default function OperonSettingsPage() {
+  return <Suspense fallback={<main className={styles.page}>상품 설정을 불러오는 중입니다.</main>}>
+    <ProductRoute />
+  </Suspense>
+}
+
+function ProductRoute() {
+  const search = useSearchParams()
+  const productId = selectedProductId(search.getAll('productId'))
+  if (!productId) return <main className={styles.page}>
+    <Link href="/admin/classes">수업 관리</Link>
+    <p role="alert">수업 주소를 확인해 주세요.</p>
+  </main>
+  const review = search.get('review')
+  return <ProductEditor productId={productId} review={review} key={productId + '/' + (review ?? '')} />
+}
+
+function ProductEditor({productId, review}: {productId:string; review:string|null}) {
   const router = useRouter()
+  const endpoint = settingsApi + productQuery(productId)
   const [board, setBoard] = useState<OperonBoard | null>(null)
   const [draft, setDraft] = useState<OperonSettings | null>(null)
   const [lectures, setLectures] = useState<OperonLecture[] | null>(null)
@@ -56,6 +79,7 @@ export default function OperonSettingsPage() {
   const [rooms, setRooms] = useState<OperonRoomCheck[]>([])
   const [checking, setChecking] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [uploading, setUploading] = useState(false)
   const saving = useRef(false)
 
   useEffect(() => {
@@ -66,23 +90,27 @@ export default function OperonSettingsPage() {
         if (response.status === 401) return router.replace('/admin')
         const result = await response.json()
         if (controller.signal.aborted) return
-        if (!response.ok) return setLoadError(result?.error || '오페론 설정을 불러오지 못했습니다.')
+        if (!response.ok) return setLoadError(result?.error || '정규반 설정을 불러오지 못했습니다.')
         if (typeof result.published !== 'boolean') throw Error()
+        if (review && !result.published) {
+          if (review === result.version && result.settings) setShowReview(true)
+          else setError('목록을 확인한 뒤 설정이 변경됐습니다. 최신 내용을 확인해 주세요.')
+        }
         setBoard(result)
-        setDraft(result.settings ?? blank())
+        setDraft(result.settings ?? blank(productId))
       } catch {
         if (!controller.signal.aborted) setLoadError('저장된 설정을 확인할 수 없습니다. 다시 불러와 주세요.')
       }
     }
     void load()
     return () => controller.abort()
-  }, [router])
+  }, [router, endpoint, productId, review])
 
   useEffect(() => {
     const controller = new AbortController()
     async function load() {
       try {
-        const response = await fetch(endpoint + '/lectures', { cache: 'no-store', signal: controller.signal })
+        const response = await fetch(settingsApi + '/lectures', { cache: 'no-store', signal: controller.signal })
         if (response.status === 401) return router.replace('/admin')
         const data = await response.json()
         if (controller.signal.aborted) return
@@ -105,6 +133,7 @@ export default function OperonSettingsPage() {
   )
 
   const { published, version } = board
+  const details = draft.details ?? initialDetails(productId)
   const changed = JSON.stringify(draft) !== JSON.stringify(board.settings)
   const locked = published || busy || showReview
   const catalog = lectures ?? []
@@ -124,6 +153,41 @@ export default function OperonSettingsPage() {
     setRooms([])
     setNotice('')
     setError('')
+  }
+
+  function editDetails(change: Partial<RegularDetails>) {
+    edit({details: {...details, ...change}})
+  }
+
+  async function upload(file: File) {
+    if (locked || saving.current) return
+    if (!['image/jpeg','image/png','image/webp','image/gif'].includes(file.type) || file.size > 5*1024*1024) {
+      setError('5MB 이하의 JPG, PNG, WebP, GIF 이미지를 선택해 주세요.')
+      return
+    }
+    saving.current = true
+    setBusy(true)
+    setUploading(true)
+    setNotice('')
+    setError('')
+    try {
+      const body = new FormData()
+      body.set('image', file)
+      const response = await fetch('/api/admin/regular/products/image?productId=' + encodeURIComponent(productId), {
+        method:'POST', body, signal:AbortSignal.timeout(30000),
+      })
+      if (response.status === 401) return router.replace('/admin')
+      const result = await response.json()
+      if (!response.ok) return setError(result?.error || '이미지를 업로드하지 못했습니다.')
+      if (typeof result.image !== 'string' || !result.image.startsWith('/api/')) throw Error()
+      editDetails({image:result.image})
+    } catch {
+      setError('이미지를 업로드하지 못했습니다. 다시 시도해 주세요.')
+    } finally {
+      setBusy(false)
+      setUploading(false)
+      saving.current = false
+    }
   }
 
   async function checkDiscord() {
@@ -159,7 +223,7 @@ export default function OperonSettingsPage() {
     setError('')
     setNotice('')
     if (action !== 'hide') {
-      if (!lectures || published || (action === 'publish' && changed)) return
+      if (!lectures || published || (action === 'publish' && (changed || !showReview || !version))) return
       const message = validate(draft, lectures)
       if (message) return setError(message)
     }
@@ -167,10 +231,11 @@ export default function OperonSettingsPage() {
     setBusy(true)
     setRooms([])
     try {
+      const settings = action === 'save' && draft.details ? {...draft, details:cleanDetails(draft.details)} : draft
       const response = await fetch(endpoint, {
         method: action === 'hide' ? 'PATCH' : 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(action === 'hide' ? { version } : { version, settings: draft, published: action === 'publish' }),
+        body: JSON.stringify(action === 'hide' ? { version } : { version, settings, published: action === 'publish' }),
         signal: AbortSignal.timeout(30000),
       })
       if (response.status === 401) return router.replace('/admin')
@@ -202,11 +267,11 @@ export default function OperonSettingsPage() {
         <Link href="/admin/regular">정규반 최초 등록</Link>
       </nav>
       <header className={styles.product}>
-        <Image src={operon.image} alt="" unoptimized width={96} height={96} />
+        <Image src={details.image} alt="" unoptimized width={96} height={96} />
         <div>
           <p>2027년 · 프로세스1</p>
-          <h1>{operon.name}</h1>
-          <p>{operon.duration}</p>
+          <h1>{details.name.trim() || '새 정규반'}</h1>
+          {details.duration && <p>{details.duration}</p>}
         </div>
         <span className={styles.badge} data-active={published && board.publicEnabled}>
           {published ? (board.publicEnabled ? '공개 중' : '공개 설정 · 노출 중지') : '비공개'}
@@ -214,6 +279,41 @@ export default function OperonSettingsPage() {
       </header>
       <form className={styles.form} onSubmit={submit}>
         <div className={styles.settings}>
+          <section>
+            <h2>수업 정보</h2>
+            <p>한 학생은 하나의 정규반에만 등록할 수 있습니다.</p>
+            <fieldset disabled={locked}>
+              <label>수업명
+                <input required maxLength={40} value={details.name} onChange={e => editDetails({name:e.target.value})} />
+              </label>
+              <label>수업 기간 · 진행 방식
+                <input maxLength={120} value={details.duration} placeholder="예) 주 1회 3시간 · 온라인 또는 현강"
+                  onChange={e => editDetails({duration:e.target.value})} />
+              </label>
+              <label>수업 소개
+                <textarea rows={4} maxLength={1500} value={details.description}
+                  onChange={e => editDetails({description:e.target.value})} />
+              </label>
+              <label>키워드
+                <input value={details.keywords.join(',')} placeholder="쉼표로 구분해 최대 10개까지 입력"
+                  onChange={e => editDetails({keywords:e.target.value.split(',')})} />
+              </label>
+              {!published && <>
+                <label>수업 대표 이미지
+                  <input type="file" accept="image/jpeg,image/png,image/webp,image/gif" onChange={e => {
+                    const file = e.target.files?.[0]
+                    e.target.value = ''
+                    if (file) void upload(file)
+                  }} />
+                </label>
+                <div className={styles.split}>
+                  <p>{uploading ? '업로드 중…' : 'JPG, PNG, WebP, GIF · 최대 5MB'}</p>
+                  {details.image !== operon.image && <button type="button"
+                    onClick={() => editDetails({image:operon.image})}>기본 이미지로 변경</button>}
+                </div>
+              </>}
+            </fieldset>
+          </section>
           <section>
             <h2>수강료와 교재비</h2>
             <p>수강료는 교재비를 제외한 금액으로 입력하세요. 첫 달에만 온라인과 현강에 같은 교재비를 더합니다.</p>
@@ -378,14 +478,14 @@ export default function OperonSettingsPage() {
               {published ? <>
                 <p>수정하려면 먼저 비공개로 전환하세요. 이미 접수된 신청 내용은 유지됩니다.</p>
                 <button type="button" disabled={busy} onClick={() => {
-                  if (confirm('오페론을 비공개로 전환할까요? 홈페이지에서 신규 신청이 중단됩니다.')) void save('hide')
+                  if (confirm('‘' + details.name + '’ 수업을 비공개로 전환할까요? 홈페이지에서 신규 신청이 중단됩니다.')) void save('hide')
                 }}>비공개로 전환</button>
               </> : changed ? <>
                 <p>비공개로 저장한 후 학생 화면을 미리 볼 수 있습니다.</p>
                 <button className={styles.primary} type="submit" disabled={busy || !lectures}>비공개로 저장</button>
               </> : showReview ? <>
                 <p>결제 금액, 온라인 첫 차시(1~4주), 현강 정규 강의 목록을 확인하셨나요?</p>
-                <button className={styles.primary} type="button" disabled={busy} onClick={() => void save('publish')}>
+                <button className={styles.primary} type="button" disabled={busy || !lectures || !firstLesson || firstChanged} onClick={() => void save('publish')}>
                   {busy ? '대치온·디스코드 확인 중…' : '공개 설정 확정'}
                 </button>
                 <button type="button" disabled={busy} onClick={() => setShowReview(false)}>돌아가기</button>
@@ -397,7 +497,7 @@ export default function OperonSettingsPage() {
                   if (!message) setShowReview(true)
                 }}>공개하기</button>
               )}
-              {board.settings && !changed && <Link href="/classes/operon-2027?preview=1" target="_blank" rel="noopener noreferrer" prefetch={false}>
+              {board.settings && !changed && <Link href={'/classes/' + productId + '?preview=1'} target="_blank" rel="noopener noreferrer" prefetch={false}>
                 학생 화면 미리보기 <ExternalLink aria-hidden size={14} />
               </Link>}
             </div>

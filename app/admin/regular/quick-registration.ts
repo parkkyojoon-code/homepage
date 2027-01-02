@@ -3,7 +3,8 @@ import { readFields, type Fields } from './registration-form'
 type ClassChoice = { classId: string; label: string }
 export type QuickChoices = {
   onlineClass?: ClassChoice | null
-  classes: (ClassChoice & { campus: string; schedule: string })[]
+  extraOnline?: ClassChoice[]
+  classes: (ClassChoice & { campus: string; schedule: string; productName?:string })[]
 }
 export type Campus = { name: string; online: boolean; courses: ClassChoice[] }
 
@@ -11,10 +12,11 @@ export type Campus = { name: string; online: boolean; courses: ClassChoice[] }
 // it from a campus label, silently choose between schedules or trim a label.
 export function campusOptions(choices: QuickChoices) {
   const result: Campus[] = []
-  if (choices.onlineClass) result.push({ name: '온라인', online: true, courses: [choices.onlineClass] })
+  const online=[...(choices.onlineClass?[choices.onlineClass]:[]),...(choices.extraOnline??[])]
+  if (online.length) result.push({ name: online.length===1 ? online[0].label : '온라인', online: true, courses: online })
   for (const item of choices.classes) {
     if (!item.campus || !item.schedule || !item.classId ||
-        item.label !== item.campus + ' · ' + item.schedule) continue
+        item.label !== (item.productName?item.productName+' · ':'')+item.campus+' · '+item.schedule) continue
     const campus = result.find(c => !c.online && c.name === item.campus)
     if (campus) campus.courses.push(item)
     else result.push({ name: item.campus, online: false, courses: [item] })

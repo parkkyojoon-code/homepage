@@ -1,7 +1,9 @@
 import { z } from 'zod'
 import type { SheetsApi } from '../daechion/sheets-publisher'
+import {operonId} from './public'
 
 export type CardStudent = {
+  productId?: string
   studentKey: string
   name: string
   studentPhone: string
@@ -275,7 +277,7 @@ export async function verifyCardSource(api: SheetsApi, config: CardConfig) {
 // Keep only the outcome for each registration. Neither a row nor an address
 // leaves this lookup. A second candidate always requires a human comparison.
 function matchCards(config: CardConfig, students: CardStudent[],
-  columns: Map<Header, GridData['rowData']>, now: number) {
+  columns: Map<Header, GridData['rowData']>, now: number, sections:unknown) {
   const start = Date.parse(config.startsAt)
   const results = new Map<string, CardResult>()
   const candidates = new Map<string, CardStudent[]>()
@@ -296,9 +298,19 @@ function matchCards(config: CardConfig, students: CardStudent[],
   }
 
   const h = config.headers
-  const classes = new Map<string, string | null>()
-  for (const [classId, answers] of Object.entries(config.classAnswers)) {
-    for (const answer of new Set(answers)) classes.set(answer, classes.has(answer) ? null : classId)
+  // Compare identity against the entire roster. Resolve campus answers only
+  // within the student's product, even if another product uses the same IDs.
+  const classes = new Map<string,Map<string,string|null>>()
+  for (const id of new Set(students.map(s=>s.productId??operonId))) {
+    const source=cardConfig(config)
+    if (id!==operonId) source.classAnswers=source.classAnswers.online ? {online:source.classAnswers.online} : {}
+    resolveClasses(source,students.filter(s=>(s.productId??operonId)===id),
+      Array.isArray(sections)?sections.filter(s=>(s?.productId??operonId)===id):sections)
+    const matches=new Map<string,string|null>()
+    for (const [classId, answers] of Object.entries(source.classAnswers)) {
+      for (const answer of new Set(answers)) matches.set(answer, matches.has(answer) ? null : classId)
+    }
+    classes.set(id,matches)
   }
   const count = Math.max(...Array.from(columns.values(), column => column.length))
   for (let i = 1; i < count; i++) {
@@ -321,7 +333,7 @@ function matchCards(config: CardConfig, students: CardStudent[],
       else if (matches.size !== 1 || name !== normalized(student.name) || phone !== student.studentPhone ||
         !guardian || (guardian !== phone && student.guardianPhone && student.guardianPhone !== guardian)) {
         reason = 'identity'
-      } else if (typeof answer !== 'string' || classes.get(answer) !== student.classId) reason = 'class'
+      } else if (typeof answer !== 'string' || classes.get(student.productId??operonId)?.get(answer) !== student.classId) reason = 'class'
       const result: CardResult = {
         status: reason ? 'review' : 'submitted', reason, shipping: mode === 'offline' ? 'pickup' : 'pending',
       }
@@ -349,9 +361,8 @@ export async function readCards(api: SheetsApi, config: CardConfig, students: Ca
   if (Date.parse(source.startsAt) > Date.now()) unreadable()
   if (students.every(student => student.mode === 'offline')) source.headers.address = null
   try {
-    resolveClasses(source, students, sections)
     const { byHeader } = await checkedSnapshot(api, source)
-    return matchCards(source, students, byHeader, Date.now())
+    return matchCards(source, students, byHeader, Date.now(), sections)
   } catch {
     // Google request errors and validator diagnostics can contain private data.
     unreadable()

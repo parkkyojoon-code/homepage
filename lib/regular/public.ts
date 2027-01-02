@@ -1,6 +1,27 @@
-// Only the saved Operon listing and its original cover are reused.
-// Fees, classes and enrollment rules come from the current regular intake.
+// The original public and admin URLs remain valid after adding other courses.
 export const operonId = 'operon-2027'
+export const extraProductPattern = 'p1-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
+export const regularProductPattern = '^(' + operonId + '|' + extraProductPattern + ')$'
+const extraId = new RegExp('^' + extraProductPattern + '$')
+export function isExtraProductId(value: unknown): value is string {
+  return typeof value === 'string' && extraId.test(value)
+}
+export function isRegularProductId(value: unknown): value is string {
+  return value === operonId || isExtraProductId(value)
+}
+export interface RegularDetails {
+  name: string
+  description: string
+  duration: string
+  keywords: string[]
+  image: string
+}
+export interface RegularProductSummary extends Prices {
+  productId: string
+  details: RegularDetails
+  published: boolean
+  version: string
+}
 export const operon = {
   name: '수리논술 오페론',
   category: '수리논술',
@@ -18,6 +39,8 @@ interface Prices {
 }
 
 export interface PublicOffer extends Prices {
+  productId?: string
+  details?: RegularDetails
   version: string
   sections: { classId: string; mode: 'online' | 'offline'; label: string }[]
   accepting: boolean
@@ -34,6 +57,7 @@ export interface PublicQuote {
 }
 
 export interface OperonSettings extends Prices {
+  details?: RegularDetails
   lectureId: string
   lessonId: string
   offlineLectureIds: string[]

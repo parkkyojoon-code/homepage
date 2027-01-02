@@ -1,5 +1,5 @@
 import { BookOpen, Check, MonitorPlay, School } from 'lucide-react'
-import type { PublicOffer, PublicQuote } from '@/lib/regular/public'
+import { operonId, type PublicOffer, type PublicQuote } from '@/lib/regular/public'
 import s from './operon.module.css'
 
 export type Selection = { mode: '' | 'online' | 'offline'; classId: string }
@@ -52,7 +52,9 @@ export function OperonEnrollment({ offer, choice, select }: {
       <p className={s.selected}>{sections.find(section => section.classId === choice.classId)?.label}</p>}
     <div className={s.book}>
       <BookOpen size={20} aria-hidden/>
-      <div><strong>오페론 자체 교재 (필수)</strong><p>교재 1권 + 과제장 1권</p>
+      <div>{(offer.productId ?? operonId) === operonId
+        ? <><strong>오페론 자체 교재 (필수)</strong><p>교재 1권 + 과제장 1권</p></>
+        : <strong>정규반 교재 (필수)</strong>}
         {choice.mode && <p>{choice.mode === 'online'
           ? '결제 후 학생카드에 배송지를 입력해 주세요.'
           : '수업 현장에서 교재를 수령합니다.'}</p>}

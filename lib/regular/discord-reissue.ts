@@ -60,8 +60,9 @@ export async function requestDiscordReissue(db:LedgerClient,settings:Settings,in
 // Lock the same parent link as confirmation and admin reissue before updating
 // any candidate. Never deliver a queued message to a newly edited number.
 async function recipient(db:LedgerClient,receipt:string) {
-  const {rows:[row]}=await db.query<Delivery & {registration_id:string;recipient_hash:string}>(`
-    SELECT d.registration_id,s.name,s.student_phone AS "studentPhone",${noticePhoneSql} AS "noticePhone",q.recipient_hash
+  const {rows:[row]}=await db.query<Delivery & {registration_id:string;recipient_hash:string;product_name:string|null}>(`
+    SELECT d.registration_id,s.name,s.student_phone AS "studentPhone",${noticePhoneSql} AS "noticePhone",q.recipient_hash,
+      r.section->>'productName' AS product_name
     FROM regular27.discord_reissues q JOIN regular27.discord_links d USING(registration_id,generation)
     JOIN regular27.discord_eligible e USING(registration_id)
     JOIN regular27.students s USING(student_key)
@@ -88,7 +89,7 @@ async function claim(db:LedgerClient) {
       WHERE receipt_id=$1 AND state='queued'`,[receiptId])
     return 'cancelled'
   }
-  return {receiptId,phone:target.noticePhone}
+  return {receiptId,phone:target.noticePhone,courseName:target.product_name ?? operon.name}
 }
 
 // The worker commits a one-shot reservation before calling SOLAPI. A crash or
@@ -108,7 +109,7 @@ export async function runNextReissue(db:LedgerClient,provider:AlimtalkProvider,
   const token=randomBytes(32).toString('base64url')
   let messageId:string|null=null
   try {
-    const result=await provider.send({...job,kind:'reissue',origin,token,courseName:operon.name})
+    const result=await provider.send({...job,kind:'reissue',origin,token})
     if (result.accepted===true && typeof result.messageId==='string' &&
         /^[A-Za-z0-9_-]{1,120}$/.test(result.messageId)) messageId=result.messageId
   } catch { /* Provider diagnostics can include the private link and phone. */ }

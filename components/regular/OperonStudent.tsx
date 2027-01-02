@@ -5,37 +5,31 @@ import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import { useEffect, useState } from 'react'
 import { ArrowLeft, ArrowRight, Clock3 } from 'lucide-react'
-import { operon, type PublicOffer } from '@/lib/regular/public'
+import { operon, operonId, type PublicOffer } from '@/lib/regular/public'
+import { courseLink, matchesOffer, regularEndpoint } from './regular-product'
 import { OperonEnrollment, noSelection, type Selection } from './OperonEnrollment'
 import OperonApplication from './OperonApplication'
 import s from './operon.module.css'
 
 type Stage = 'detail' | 'apply'
 
-function courseLink(stage: Stage, offer: PublicOffer, choice: Selection) {
-  const query = new URLSearchParams({ version: offer.version })
-  if (offer.preview) query.set('preview', '1')
-  if (choice.classId) query.set('section', choice.classId)
-  return (stage === 'detail' ? '/classes/' : '/apply/') + 'operon-2027?' + query.toString()
-}
-
-export default function OperonStudent({ stage }: { stage: Stage }) {
+export default function OperonStudent({ stage, productId = operonId }: { stage: Stage; productId?: string }) {
   const search = useSearchParams()
   const preview = search.get('preview') === '1'
   const section = search.get('section')
   const version = search.get('version')
-  return <OperonScreen key={JSON.stringify([stage, preview, section, version])}
-    stage={stage} preview={preview} section={section} version={version}/>
+  return <OperonScreen key={JSON.stringify([productId, stage, preview, section, version])}
+    productId={productId} stage={stage} preview={preview} section={section} version={version}/>
 }
 
-function OperonScreen({ stage, preview, section, version }: {
-  stage: Stage; preview: boolean; section: string | null; version: string | null
+function OperonScreen({ productId, stage, preview, section, version }: {
+  productId: string; stage: Stage; preview: boolean; section: string | null; version: string | null
 }) {
   const [offer, setOffer] = useState<PublicOffer | null>(null)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [choice, setChoice] = useState<Selection>(noSelection)
-  const endpoint = '/api/regular/operon' + (preview ? '?preview=1' : '')
+  const endpoint = regularEndpoint(productId, preview)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -45,7 +39,7 @@ function OperonScreen({ stage, preview, section, version }: {
         const data = await res.json()
         if (controller.signal.aborted) return
         const loaded: PublicOffer = data.offer
-        if (!res.ok || !loaded || loaded.preview !== preview) {
+        if (!res.ok || !matchesOffer(loaded, productId, preview)) {
           setError(data.error || '현재 수업 정보를 확인할 수 없습니다.')
           return
         }
@@ -62,7 +56,7 @@ function OperonScreen({ stage, preview, section, version }: {
     }
     void load()
     return () => controller.abort()
-  }, [endpoint, preview, section, version])
+  }, [endpoint, productId, preview, section, version])
 
   if (!offer) return <main className={s.page}>
     <div className={s.message}>
@@ -71,27 +65,29 @@ function OperonScreen({ stage, preview, section, version }: {
     </div>
   </main>
 
+  const details = offer.details ?? operon
   const closed = !offer.accepting && !offer.preview
   const picker = <>
     {notice && <p className={s.warning} role="alert">{notice}</p>}
+    <p className={s.note}>정규반은 학생 한 명당 한 과정만 신청할 수 있습니다.</p>
     <OperonEnrollment offer={offer} choice={choice} select={next => { setNotice(''); setChoice(next) }}/>
   </>
 
   return <main className={s.page}>
     <div className={s.container}>
-      <Link className={s.link} href={stage === 'detail' ? '/classes' : courseLink('detail', offer, choice)}>
+      <Link className={s.link} href={stage === 'detail' ? '/classes' : courseLink('detail', offer, choice.classId)}>
         <ArrowLeft size={16} aria-hidden/>{stage === 'detail' ? '수업 목록' : '수업 상세'}
       </Link>
       {offer.preview && <p className={s.warning} role="status">관리자 미리보기입니다. 신청 내용만 확인할 수 있으며 접수와 청구는 진행되지 않습니다.</p>}
       {stage === 'detail' ? <div className={s.layout}>
         <article className={s.intro}>
-          <Image className={s.cover} unoptimized priority src={operon.image} alt={operon.name} width={1400} height={790}/>
-          <span className={s.badge}>{operon.badge}</span>
+          <Image className={s.cover} unoptimized priority src={details.image} alt={details.name} width={1400} height={790}/>
+          {productId === operonId && <span className={s.badge}>{operon.badge}</span>}
           <div className={s.introText}>
-            <h1>{operon.name}</h1>
-            <span className={s.duration}><Clock3 size={16} aria-hidden/>{operon.duration}</span>
-            <p>{operon.description}</p>
-            <ul>{operon.keywords.map(word => <li key={word}>{word}</li>)}</ul>
+            <h1>{details.name}</h1>
+            {details.duration && <span className={s.duration}><Clock3 size={16} aria-hidden/>{details.duration}</span>}
+            {details.description && <p style={{whiteSpace:'pre-line'}}>{details.description}</p>}
+            {details.keywords.length > 0 && <ul>{details.keywords.map((word, index) => <li key={index}>{word}</li>)}</ul>}
           </div>
         </article>
         <section id="registration" className={s.enroll} aria-label="수강 신청">
@@ -99,7 +95,7 @@ function OperonScreen({ stage, preview, section, version }: {
           {picker}
           {closed ? <p className={s.note}>현재 신규 신청을 받지 않습니다.</p>
             : choice.classId
-              ? <Link href={courseLink('apply', offer, choice)} className={s.primary}>수업 신청하기 <ArrowRight size={18} aria-hidden/></Link>
+              ? <Link href={courseLink('apply', offer, choice.classId)} className={s.primary}>수업 신청하기 <ArrowRight size={18} aria-hidden/></Link>
               : <p className={s.note}>{choice.mode ? '수강할 반을 선택해 주세요.' : '수강 방식을 선택해 주세요.'}</p>}
         </section>
       </div> : closed ? <p className={s.message} role="status">현재 신규 신청을 받지 않습니다.</p>

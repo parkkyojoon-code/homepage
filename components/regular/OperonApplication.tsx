@@ -1,7 +1,8 @@
 import Link from 'next/link'
 import { useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ArrowRight, CheckCircle2 } from 'lucide-react'
-import { operon, type PublicOffer, type PublicQuote } from '@/lib/regular/public'
+import { operon, operonId, type PublicOffer, type PublicQuote } from '@/lib/regular/public'
+import { matchesOffer } from './regular-product'
 import { OperonFees, type Selection } from './OperonEnrollment'
 import s from './operon.module.css'
 
@@ -49,6 +50,7 @@ export default function OperonApplication({ endpoint, offer, choice, picker, ref
   const [saving, setSaving] = useState(false)
   const busy = useRef(false)
   const title = useRef<HTMLHeadingElement>(null)
+  const courseName = offer.details?.name ?? operon.name
   const guardianPhone = clean(draft.guardian) || null
   const hasGuardian = !!guardianPhone && valid(guardianPhone)
   // Keep an explicit student/other choice when the guardian's number is edited.
@@ -107,7 +109,7 @@ export default function OperonApplication({ endpoint, offer, choice, picker, ref
       if (res.status >= 500 || res.status === 408) throw new Error()
       const data = await res.json()
       if (!res.ok) {
-        if (res.status === 409 && data.offer && data.offer.preview === offer.preview) {
+        if (res.status === 409 && matchesOffer(data.offer, offer.productId ?? operonId, offer.preview)) {
           edit()
           setDraft(value => ({ ...value, payment: false }))
           refreshOffer(data.offer, data.error || '수업 정보가 바뀌었습니다. 수강 방식과 반, 금액을 다시 확인해 주세요.')
@@ -166,7 +168,7 @@ export default function OperonApplication({ endpoint, offer, choice, picker, ref
 
   return <section className={s.application}>
     <h1 ref={title} tabIndex={-1} className={s.pageTitle}>
-      {receipt ? '신청 접수 내역' : review ? '신청 내용 확인' : operon.name + ' 신청'}
+      {receipt ? '신청 접수 내역' : review ? '신청 내용 확인' : courseName + ' 신청'}
     </h1>
     {review ? <div className={s.review}>
       {receipt ? <div className={s.received}>
@@ -185,7 +187,7 @@ export default function OperonApplication({ endpoint, offer, choice, picker, ref
         ? <p className={s.warning}>학생 전용 디스코드 연결 링크를 {asPhone(review.request.noticePhone)} 번호로 보냅니다.
             재발급 시에도 같은 번호로 보내니 학생에게만 링크를 전달할 분의 카카오톡 번호가 맞는지 확인해 주세요.</p>
         : <p className={s.note}>학생 이름과 연락처, 청구서와 알림톡을 받을 번호를 각각 확인해 주세요.</p>}
-      <h2>{operon.name}</h2>
+      <h2>{courseName}</h2>
       <dl className={s.details}>
         <div><dt>수강 반</dt><dd>{review.quote.mode === 'offline' && '현강 · '}{review.quote.classLabel}</dd></div>
         {review.quote.mode === 'online' && <div><dt>{receipt ? '온라인 수강 범위' : '결제 확인 즉시 개방'}</dt><dd>첫 차시(1~4주) · 공통 자료실</dd></div>}

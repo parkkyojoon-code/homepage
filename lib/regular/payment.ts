@@ -1,6 +1,6 @@
 import type { LedgerClient } from '../daechion/ledger'
 import { approvalTimestamp, type PaymentObservation } from '../daechion/payssam'
-import { operonId } from './public'
+import { isRegularProductId, operonId, regularProductPattern } from './public'
 
 const reviewText = {
   quote: '신청 정보 또는 금액이 일치하지 않아 발송을 보류했습니다.',
@@ -64,7 +64,7 @@ const statusColumns = `r.state, b.bill_id, b.paid_at, b.phase, b.reason, b.read_
   b.reserved_at < now()-interval '1 minute' AS overdue`
 
 export async function billingBoard(db: LedgerClient) {
-  const {rows} = await db.query(`SELECT ${statusColumns}, r.id, r.student_key, s.name, r.class_label,
+  const {rows} = await db.query(`SELECT ${statusColumns}, r.id, r.student_key, s.name, r.class_label,b.checked_at,
       CASE WHEN r.state='waiting' AND b.bill_id IS NULL THEN r.created_at
         WHEN r.state='reserved' AND b.phase IN ('sending','waiting','uncertain') THEN
           LEAST(b.next_check,CASE WHEN b.check_token IS NOT NULL THEN
@@ -79,7 +79,7 @@ export async function billingBoard(db: LedgerClient) {
       r.tuition+r.textbook_fee AS total, right(r.web_quote->>'payerPhone',4) AS suffix, r.paid_on::text AS paid_on
     FROM regular27.registrations r JOIN regular27.students s USING(student_key)
     LEFT JOIN regular27.bills b ON b.registration_id=r.id
-    WHERE r.source='web' AND r.web_quote->>'productId'=$1 ORDER BY r.created_at DESC,r.id`, [operonId])
+    WHERE r.source='web' AND (r.web_quote->>'productId') ~ $1 ORDER BY r.created_at DESC,r.id`, [regularProductPattern])
   return rows.map(row => {
     const current = status(row)
     // Alert staff when a worker missed its deadline. Never change the receipt,
@@ -89,24 +89,26 @@ export async function billingBoard(db: LedgerClient) {
         ? '접수 후 15분 이상 청구가 시작되지 않았습니다. 자동 발송 설정과 접수 시각을 확인해 주세요.'
         : '결제 조회 예정 시각이 15분 이상 지났습니다. 재청구하지 말고 결제선생 내역과 조회 작업을 확인해 주세요.'
       : null
-    const issue = reviewText[row.reason as Reason] ??
+    const issue = row.reason==='quote' && row.checked_at
+      ? '청구 당시의 상품과 현재 신청 기록이 다릅니다. 결제선생 수납 내역과 신청 강의를 대조해 주세요.'
+      : reviewText[row.reason as Reason] ??
       (current === 'review' ? '기존 청구 이력을 대조해 주세요.' : current === 'uncertain' ? reviewText.send_unknown : null)
     return {studentKey:row.student_key, studentName:row.name, classLabel:row.class_label, total:row.total,
       registrationId:row.id, payerLast4:/^\d{4}$/.test(String(row.suffix)) ? row.suffix : '미확인',
-      billId:row.reason==='quote' ? null : row.bill_id,
+      billId:row.reason==='quote' && !row.checked_at ? null : row.bill_id,
       status:current, issue:delay ?? issue, ...(delay?{delayed:true}:{}), paidOn:row.paid_on}
   })
 }
 
 // Only disclose a coarse result to the browser that submitted this exact quote.
-export async function readReceiptStatus(db: LedgerClient, key: string, snapshot: string) {
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(key) ||
+export async function readReceiptStatus(db: LedgerClient, key: string, snapshot: string, productId: string = operonId) {
+  if (!isRegularProductId(productId) || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(key) ||
       !/^[a-f0-9]{64}$/.test(snapshot)) return null
   const {rows:[row]} = await db.query(`SELECT ${statusColumns}, r.source
     FROM regular27.requests a JOIN regular27.registrations r ON r.id=a.registration_id
     LEFT JOIN regular27.bills b ON b.registration_id=r.id
     WHERE a.request_key=$1 AND a.source='web' AND r.web_quote->>'snapshot'=$2
-      AND r.web_quote->>'productId'=$3`,[key,snapshot,operonId])
+      AND r.web_quote->>'productId'=$3`,[key,snapshot,productId])
   if (!row) return null
   if (row.source === 'onsite') return 'onsite' as const
   const state = status(row)

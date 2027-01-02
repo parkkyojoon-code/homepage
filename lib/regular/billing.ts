@@ -6,7 +6,7 @@ import { automationTransaction as transaction } from '../daechion/automation-sto
 import type { BillingProvider, BillSendJob, PaymentObservation, PaymentProvider } from '../daechion/payssam'
 import { confirmWeb, type WebQuote } from './policy'
 import { confirmRegistration, decidePayment } from './payment'
-import { operon, operonId } from './public'
+import { isRegularProductId, operon, operonId, regularProductPattern } from './public'
 import { enqueueLms } from './lms-store'
 
 const one = z.strictObject({studentKey:z.string().regex(/^R27-[0-9]{3,10}$/),registrationId:z.uuidv4().optional()})
@@ -26,10 +26,10 @@ function allocateId() {
 export function frozenJob(r:Row, billId:string): BillSendJob | null {
   try {
     const {consentAt, ...saved} = r.web_quote as WebQuote & {consentAt:string}
-    if (!z.iso.datetime().safeParse(consentAt).success || r.preexisting ||
+    if (!isRegularProductId(saved.productId) || !z.iso.datetime().safeParse(consentAt).success || r.preexisting ||
         !r.has_request || !z.uuidv4().safeParse(saved.revision).success) return null
     const quote = confirmWeb({
-      productId:operonId, year:2027, visible:true, revision:saved.revision,
+      productId:saved.productId, year:2027, visible:true, revision:saved.revision,
       onlineTuition:Number(r.tuition), offlineTuition:Number(r.tuition),
       textbookFee:Number(r.textbook_fee), sections:[r.section as WebQuote['section']],
     }, {
@@ -38,9 +38,11 @@ export function frozenJob(r:Row, billId:string): BillSendJob | null {
     }, saved.snapshot)
     if (!isDeepStrictEqual(quote,saved) || quote.mode !== r.mode || !quote.section.tenantId ||
         (quote.section.mode === 'offline' && !quote.section.lectureIds?.length)) return null
+    // Only original Operon orders can predate the product identity in the section.
+    if ((quote.section.productId ?? operonId) !== quote.productId) return null
     const mode = quote.mode === 'online' ? '온라인' : '현강'
     return {billId, amountWon:quote.total, recipientName:quote.student.name,
-      recipientPhone:quote.payerPhone, productName:operon.name + ' ' + mode + ' 첫 달 수강료 및 교재비'}
+      recipientPhone:quote.payerPhone, productName:(quote.section.productName ?? operon.name) + ' ' + mode + ' 첫 달 수강료 및 교재비'}
   } catch {return null}
 }
 
@@ -55,12 +57,12 @@ export async function sendNextBill(db:LedgerClient, provider:BillingProvider, sc
     const {rows:[row]} = await db.query(`SELECT r.*,s.name,s.student_phone,s.guardian_phone,s.preexisting,
         EXISTS(SELECT 1 FROM regular27.requests a WHERE a.registration_id=r.id AND a.source='web') AS has_request
       FROM regular27.registrations r JOIN regular27.students s USING(student_key)
-      WHERE r.state='waiting' AND r.source='web' AND r.web_quote->>'productId'=$1
+      WHERE r.state='waiting' AND r.source='web' AND (r.web_quote->>'productId') ~ $1
         AND (($2::text IS NOT NULL AND r.student_key=$2) OR r.created_at >= $3::timestamptz)
         AND ($4::uuid IS NULL OR r.id=$4)
         AND NOT EXISTS(SELECT 1 FROM regular27.bills b WHERE b.registration_id=r.id)
       ORDER BY r.created_at,r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED`,
-      [operonId,'studentKey' in target ? target.studentKey : null,'from' in target ? target.from : null,
+      [regularProductPattern,'studentKey' in target ? target.studentKey : null,'from' in target ? target.from : null,
         'registrationId' in target ? target.registrationId : null])
     if (!row) return null
     const billId = allocateId()
@@ -92,17 +94,18 @@ export async function pollNextPayment(db:LedgerClient, provider:PaymentProvider,
   const accountId = account.parse(provider.accountId)
   const token = randomUUID()
   const {rows:[bill]} = await db.query(`WITH due AS (
-    SELECT b.registration_id FROM regular27.bills b JOIN regular27.registrations r ON r.id=b.registration_id
+    SELECT b.registration_id,r.web_quote->>'productId' AS product_id
+    FROM regular27.bills b JOIN regular27.registrations r ON r.id=b.registration_id
     WHERE b.next_check<=now() AND b.phase IN ('waiting','uncertain','sending') AND b.paid_at IS NULL
-      AND r.source='web' AND r.state='reserved' AND r.web_quote->>'productId'=$1
+      AND r.source='web' AND r.state='reserved' AND (r.web_quote->>'productId') ~ $1
       AND ($2::text IS NULL OR r.student_key=$2)
       AND ($4::uuid IS NULL OR r.id=$4)
     ORDER BY b.next_check,b.registration_id LIMIT 1 FOR UPDATE OF b SKIP LOCKED
     )
     UPDATE regular27.bills b SET check_token=$3,next_check=now()+interval '1 minute',
       phase=CASE WHEN phase='sending' THEN 'uncertain' ELSE phase END
-    FROM due WHERE b.registration_id=due.registration_id RETURNING b.registration_id,b.bill_id,b.account`,
-    [operonId,'studentKey' in target ? target.studentKey : null,token,
+    FROM due WHERE b.registration_id=due.registration_id RETURNING b.registration_id,b.bill_id,b.account,due.product_id`,
+    [regularProductPattern,'studentKey' in target ? target.studentKey : null,token,
       'registrationId' in target ? target.registrationId : null])
   if (!bill) return 'empty'
   // A temporary account misconfiguration must not query an unrelated merchant.
@@ -112,14 +115,17 @@ export async function pollNextPayment(db:LedgerClient, provider:PaymentProvider,
   }
   const now = Date.now()
   return transaction(db,async () => {
-    const {rows:[r]} = await db.query(`SELECT b.*, r.tuition+r.textbook_fee AS total,r.section
+    const {rows:[r]} = await db.query(`SELECT b.*, r.tuition+r.textbook_fee AS total,r.section,
+        r.section=r.web_quote->'section' AND coalesce(r.section->>'productId',$6)=$5 AS section_matches
       FROM regular27.bills b JOIN regular27.registrations r ON r.id=b.registration_id
       WHERE b.registration_id=$1 AND b.bill_id=$2 AND b.account=$3 AND b.check_token=$4
         AND b.paid_at IS NULL AND b.phase IN ('waiting','uncertain')
         AND r.state='reserved' AND r.source='web' AND r.web_quote->>'productId'=$5
-      FOR UPDATE OF b,r`,[bill.registration_id,bill.bill_id,bill.account,token,operonId])
+      FOR UPDATE OF b,r`,[bill.registration_id,bill.bill_id,bill.account,token,bill.product_id,operonId])
     if (!r) return 'stale'
-    const decision = decidePayment(obs,{bill_id:r.bill_id,total:r.total,reserved_at:r.reserved_at},now)
+    const decision = r.section_matches
+      ? decidePayment(obs,{bill_id:r.bill_id,total:r.total,reserved_at:r.reserved_at},now)
+      : { state:'review', reason:'quote' } as const
     let phase:string, reason:string|null=null, failures=0, delay:number|null=null
     if (decision.state === 'paid') {
       await confirmRegistration(db,String(r.registration_id),decision,now)

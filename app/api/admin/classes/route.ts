@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { isAdminAuthed } from '@/lib/admin-auth'
-import { operonId } from '@/lib/regular/public'
+import { isRegularProductId } from '@/lib/regular/public'
 import { loadClasses, saveClasses, generateId, classesRevision, CatalogStoreError, ClassData } from '@/lib/classes'
 import {catalogFailure} from '@/lib/catalog-http'
 import { isOriginalProduct, parsePurchaseProcess } from '@/lib/purchase-process'
@@ -26,7 +26,7 @@ export async function POST(req: NextRequest) {
   const now = new Date().toISOString()
 
   const newId = body.id?.trim() || generateId(body.name || 'class')
-  if (newId === operonId) return NextResponse.json({ error: '정규반 전용 수업 번호입니다.' }, { status: 409 })
+  if (isRegularProductId(newId)) return NextResponse.json({ error: '정규반 전용 수업 번호입니다.' }, { status: 409 })
   let purchaseProcess
   try { purchaseProcess = parsePurchaseProcess(body.purchaseProcess) } catch {
     return NextResponse.json({ error: '프로세스를 선택해주세요.' }, { status: 400 })

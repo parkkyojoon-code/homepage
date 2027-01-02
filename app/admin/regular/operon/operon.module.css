@@ -35,17 +35,21 @@
 .page section > p { margin-top: 5px; }
 .page fieldset { border: 0; gap: 14px; margin-top: 18px; }
 .page label, .page legend { gap: 6px; font-size: 14px; font-weight: 600; }
-.page input, .page select, .page button {
+.page input, .page textarea, .page select, .page button {
   border: 1px solid #ffffff30;
   border-radius: 10px;
   background: #0b111c;
   color: #fff;
   font: inherit;
 }
-.page input:not([type=checkbox]), .page select { width: 100%; min-width: 0; height: 46px; padding: 0 12px; font-size: 16px; font-weight: 400; }
+.page input:not([type=checkbox]), .page select { width: 100%; min-width: 0; padding: 0 12px; font-size: 16px; font-weight: 400; }
+.page input:not([type=checkbox], [type=file]), .page select { height: 46px; }
 .page select { text-overflow: ellipsis; }
-.page :is(input, select, button, a):focus-visible { outline: 2px solid #76abff; outline-offset: 3px; }
-.page :is(input, select):disabled { opacity: .8; cursor: default; }
+.page textarea { width: 100%; padding: 10px 12px; font-size: 16px; font-weight: 400; resize: vertical; }
+.page input[type=file] { padding: 8px; }
+.page input::file-selector-button { padding: 6px 12px; background: #243856; border: 0; border-radius: 6px; cursor: pointer; margin-right: 10px; }
+.page :is(input, textarea, select, button, a):focus-visible { outline: 2px solid #76abff; outline-offset: 3px; }
+.page :is(input, textarea, select):disabled { opacity: .8; cursor: default; }
 .page button { padding: 10px 14px; font-weight: 650; font-size: 14px; justify-content: center; cursor: pointer; }
 .page button:not(:disabled):hover { border-color: #80acff; }
 .page button:disabled { opacity: .5; cursor: default; }

@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { classLabel, OperonError } from './operon'
 import type { RegularOffer } from './policy'
 import type { OperonRoomCheck } from './public'
+import { isExtraProductId } from './public'
 
 // Only the Discord worker holds the bot credentials and reads the live guild.
 // The worker fetches the saved offer independently. Never send the form or student data.
@@ -18,10 +19,11 @@ const unavailable = () => new OperonError(
 export const changedDraft = () => new OperonError(
   '저장된 수업 설정이 달라졌습니다. 최신 설정을 불러와 다시 점검해 주세요.', 409)
 
-export async function requestRoomCheck(revision: string, fetcher: typeof fetch = fetch): Promise<unknown> {
+export async function requestRoomCheck(revision: string, fetcher: typeof fetch = fetch, productId?:string): Promise<unknown> {
   if (!z.uuidv4().safeParse(revision).success) throw changedDraft()
   const response = await fetcher(endpoint, {
-    method: 'GET', headers: { 'X-Operon-Revision': revision },
+    method: 'GET', headers: { 'X-Operon-Revision': revision,
+      ...(isExtraProductId(productId) && {'X-Regular-Product':productId}) },
     redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(12000),
   })
   if (response.status === 409) throw changedDraft()

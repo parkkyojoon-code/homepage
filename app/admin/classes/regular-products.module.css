@@ -1,0 +1,65 @@
+.picker, .catalog {
+  margin-bottom: 28px;
+  font-size: 13px;
+  color: #fff;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+.picker, .item {
+  border: 1px solid #ffffff15;
+  border-radius: 16px;
+  background: #ffffff0a;
+  padding: 16px 20px;
+}
+
+.picker { background: #4d8bf50b; border-color: #4d8bf54d; }
+.heading, .title, .controls, .item { display: flex; align-items: center; gap: 8px; }
+.heading { justify-content: space-between; margin-bottom: 12px; }
+.heading h2 { font-size: 16px; font-weight: 700; }
+.picker button, .catalog button { cursor: pointer; }
+.catalog button:disabled { cursor: default; opacity: .6; }
+.heading button, .original { font-size: 13px; color: #9cc5ff; }
+.options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.options button {
+  text-align: left;
+  display: grid;
+  gap: 4px;
+  padding: 14px;
+  border: 1px solid #ffffff30;
+  border-radius: 10px;
+  background: #0b1323;
+}
+
+.options strong { font-size: 15px; }
+.options span, .info p, .catalog > p { color: #aab5c8; }
+.item { gap: 16px; margin-top: 10px; }
+.item img { border-radius: 8px; background: #fff; object-fit: contain; height: 48px; width: 64px; }
+.info { flex: 1; min-width: 0; }
+.title { flex-wrap: wrap; margin-bottom: 3px; }
+.title h3 { font-size: 14px; font-weight: 700; }
+.title span { font-size: 11px; color: #ced7ea; border-radius: 16px; padding: 2px 8px; background: #ffffff17; }
+.title span[data-published=true] { color: #83ebba; background: #34d17e21; }
+.info p, .info small { font-size: 12px; }
+.info small { color: #91a1b8; }
+.controls { flex-wrap: wrap; }
+.controls a, .controls button {
+  color: #b9d4ff;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  background: #4d8bf51f;
+  border: 1px solid #4d8bf533;
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+.controls .publish { color: #fff; background: #0967e8; }
+.options button:hover, .controls a:hover, .controls button:enabled:hover { border-color: #80b2ff; }
+.catalog .issue { color: #ffadb1; margin-bottom: 8px; }
+@media (max-width: 655px) {
+  .item, .picker { padding: 14px; }
+  .item { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; }
+  .controls { grid-column: 1 / -1; }
+  .options { grid-template-columns: 1fr; }
+}

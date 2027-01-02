@@ -10,6 +10,8 @@ import type { PurchaseProcess } from '@/lib/purchase-process'
 import ProcessTwoApplicationForm from '@/components/daechion/ApplicationForm'
 import CartCheckout from '@/components/daechion/CartCheckout'
 import {isMathEssayCategory} from '@/lib/class-categories'
+import { isRegularProductId } from '@/lib/regular/public'
+import OperonStudent from '@/components/regular/OperonStudent'
 
 // 수업 정보
 const courseTypeMap = (category: string, option: string, campus: string, hasSubjectSelection: boolean): string => {
@@ -24,10 +26,14 @@ const courseTypeMap = (category: string, option: string, campus: string, hasSubj
 }
 
 export default function ApplyPage() {
-  const params = useParams()
+  const { id } = useParams<{ id: string }>()
+  if (isRegularProductId(id)) return <OperonStudent stage="apply" productId={id} />
+  return <CatalogApplication key={id} courseId={id} />
+}
+
+function CatalogApplication({ courseId }: { courseId: string }) {
   const router = useRouter()
   const searchParams = useSearchParams()
-  const courseId = params.id as string
   const option = searchParams.get('option') || 'online'
   const campus = searchParams.get('campus') || '인천 송도'
 

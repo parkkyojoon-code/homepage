@@ -50,7 +50,8 @@ export async function runNextWelcome(db:LedgerClient,provider:AlimtalkProvider,s
   if (!(await db.query(`SELECT 1 ${eligible} LIMIT 1`,params)).rows.length) return 'empty'
   await verifyWelcomeWeb(db,cfg,request)
   const job=await automationTransaction(db,async()=>{
-    const {rows:[row]}=await db.query(`SELECT r.id,${noticePhoneSql} AS notice_phone,r.mode,r.class_label,s.name ${eligible}
+    const {rows:[row]}=await db.query(`SELECT r.id,${noticePhoneSql} AS notice_phone,r.mode,r.class_label,
+      r.section->>'productName' AS product_name,s.name ${eligible}
       ORDER BY e.confirmed_at,r.id LIMIT 1 FOR UPDATE OF r,s SKIP LOCKED`,params)
     if (!row) return null
     const id=String(row.id),receiptId=randomUUID()
@@ -58,8 +59,12 @@ export async function runNextWelcome(db:LedgerClient,provider:AlimtalkProvider,s
     const kind=row.mode==='online'?'online' as const:'offline' as const
     await db.query(`INSERT INTO regular27.welcome_messages(registration_id,receipt_id,state)
       VALUES ($1,$2,'sending')`,[id,receiptId])
+    // The roster combines both labels. The approved templates use two separate fields.
+    const label=String(row.class_label)
+    const prefix=row.product_name ? row.product_name+' · ' : ''
     return {receiptId,phone:String(row.notice_phone),kind,token,origin:cfg.origin,
-      courseName:operon.name,classLabel:String(row.class_label),studentLabel:maskedStudent(String(row.name)),
+      courseName:String(row.product_name ?? operon.name),classLabel:label.startsWith(prefix)?label.slice(prefix.length):label,
+      studentLabel:maskedStudent(String(row.name)),
       notionUrl:cfg.notionUrl}
   })
   if (!job) return 'empty'

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
+import { isRegularProductId, operonId, extraProductPattern } from './public'
 
 const messages = {
   INVALID_STUDENT: '학생 이름과 학생·보호자 연락처를 다시 확인해 주세요.',
@@ -67,18 +68,37 @@ export const editSchema = z.strictObject({
 })
 
 const lmsId = id.regex(/^[1-9]\d*$/).refine(value => Number.isSafeInteger(Number(value)))
+const courseName = singleLine.trim().min(1).max(40).refine(v=>!/#\{|https?:\/\//i.test(v))
+const cover = new RegExp('^/api/images/(' + operonId + '|' + extraProductPattern +
+  ')-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\.(jpg|jpeg|png|webp|gif)$')
+export const regularDetailsSchema = z.strictObject({
+  name: courseName,
+  description: z.string().trim().max(1500).refine(v=>!/[\p{Cc}\p{Cf}]/u.test(v.replace(/[\n\r\t]/g,''))),
+  duration: singleLine.trim().max(120),
+  keywords: z.array(singleLine.trim().min(1).max(32)).max(10),
+  image: z.union([z.literal('/images/suri.jpg'),z.string().regex(cover)]),
+})
+// Copy the identity and name into each confirmed section. Jobs must still work
+// after the catalogue is hidden, repriced, renamed or linked to another LMS class.
+const productSnapshot = {
+  productId: id.refine(isRegularProductId).optional(),
+  productName: courseName.optional(),
+}
 export const sectionSchema = z.discriminatedUnion('mode', [
   z.strictObject({
+    ...productSnapshot,
     classId: id, enabled: z.boolean(), mode: z.literal('online'),
     tenantId: id, lectureId: lmsId, lessonId: lmsId,
   }),
   z.strictObject({
+    ...productSnapshot,
     classId: id, enabled: z.boolean(), mode: z.literal('offline'),
     campus: singleLine.trim().min(1).max(80), schedule: singleLine.trim().min(1).max(160),
     tenantId: id.optional(), lectureIds: z.array(lmsId).min(1).max(30).optional(),
   }),
-])
+]).refine(s => (s.productId === undefined) === (s.productName === undefined))
 const offerSchema = z.strictObject({
+  details: regularDetailsSchema.optional(),
   productId: id, year: z.number().int().min(1000).max(9999),
   revision: id, visible: z.literal(true),
   webPublished: z.boolean().optional(),
@@ -94,6 +114,10 @@ export type RegularOffer = Omit<z.input<typeof offerSchema>, 'visible' | 'sectio
 
 export function parseOffer(offer: unknown): RegularOffer {
   const product = checked(offerSchema, offer, 'OFFER_UNAVAILABLE')
+  if (product.sections.some(s=>s.productId !== undefined && s.productId !== product.productId) ||
+      (product.details && product.sections.some(s=>s.productName !== product.details?.name))) {
+    throw new RegularPolicyError('OFFER_UNAVAILABLE')
+  }
   const classIds = new Set(product.sections.map(s => s.classId))
   if (classIds.size !== product.sections.length || !product.sections.some(s => s.enabled)) {
     throw new RegularPolicyError('OFFER_UNAVAILABLE')

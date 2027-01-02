@@ -9,6 +9,7 @@ import type { PaymentProvider } from '../daechion/payssam'
 import { frozenJob } from './billing'
 import { decidePayment } from './payment'
 import { parseStudent } from './policy'
+import { operonId } from './public'
 import { canSelectLessons, pinnedTargets, type lmsIssues } from './lms-store'
 import { RegularIdentityError, resolveRegularStudent } from './lms-identity'
 
@@ -110,7 +111,13 @@ async function checkEvidence(row:Row,payment:PaymentProvider) {
   if (row.state!=='confirmed' || row.preexisting || !row.has_request) throw new Halt('payment')
   if (row.source==='onsite') {
     const proof=row.evidence as {kind?:string;reference?:string}|null
-    if ((row.mode!=='offline' && row.mode!=='online') || (row.section as {mode?:string})?.mode!==row.mode ||
+    // An on-site conversion can retain a previous web application. Do not use
+    // that receipt as proof for a different course, even in account-only mode.
+    const prior=row.web_quote as {productId?:string;section?:unknown}|null
+    const section=row.section as {mode?:string;productId?:string}|null
+    if (prior && (prior.productId!==(section?.productId ?? operonId) ||
+        !isDeepStrictEqual(prior.section,section))) throw new Halt('course')
+    if ((row.mode!=='offline' && row.mode!=='online') || section?.mode!==row.mode ||
         row.bill_id || !row.checked_by || !proof?.reference ||
         !['roster','receipt','external'].includes(proof.kind ?? '')) throw new Halt('payment')
     return
