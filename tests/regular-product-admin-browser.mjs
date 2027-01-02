@@ -36,7 +36,7 @@ const lectures = [{id:'10',name:'정규반 검수',opened:true,lessons:[{id:'12'
 const requests = []
 const errors = []
 const alerts = {version:randomUUID(),registrationPhone:'',errorPhone:'',registrationReady:true,
-  errorReady:false,workerStatus:'active',reviewCount:0}
+  errorReady:false,workerStatus:'active',reviewCount:0,verificationReady:true,registrationVerified:false,errorVerified:false}
 const alertChanges = []
 let browser
 try {
@@ -60,7 +60,17 @@ try {
     if(!path.startsWith('/api/'))return req.method()==='GET'?route.continue():route.abort()
     const json=(data,status=200)=>route.fulfill({status,json:data})
     if(path==='/api/admin/regular')return json({classes:[],registrations:[],billing:[]})
+    if(path==='/api/admin/regular/deliveries')return json({healthy:true,issues:[],lastSeen:new Date().toISOString()})
     if(path==='/api/admin/regular/alerts'){
+      if(req.method()==='POST'){
+        const {version,kind,code}=req.postDataJSON()
+        assert.equal(version,alerts.version)
+        if(code){
+          if(code!=='123456')return json({error:'인증번호가 일치하지 않습니다.'},400)
+          alerts[kind+'Verified']=true
+        }
+        return json({ok:true})
+      }
       if(req.method()==='PUT'){
         const draft=req.postDataJSON()
         if(draft.version!==alerts.version)return json({error:'설정을 다시 확인해 주세요.'},409)
@@ -179,6 +189,13 @@ try {
   await registrationPhone.fill('01000000001')
   await errorPhone.fill('01000000002')
   await apply.click()
+  await page.getByText('등록 번호 인증 필요',{exact:true}).waitFor()
+  for(const kind of ['신규 등록 완료','자동 처리 오류']){
+    await button(kind+' 인증번호 받기').click()
+    await input(kind+' 인증번호').fill('123456')
+    await button(kind+' 번호 확인').click()
+    await page.getByText('수신 번호 인증 완료',{exact:true}).first().waitFor()
+  }
   await page.getByText('등록 켜짐',{exact:true}).waitFor()
   await page.getByText('오류 템플릿 대기',{exact:true}).waitFor()
   assert.ok(await fits(),'mobile alert settings overflow')

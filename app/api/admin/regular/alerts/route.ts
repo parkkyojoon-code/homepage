@@ -14,4 +14,4 @@ function handle(request:Request) {
   })
 }
 
-export { handle as GET, handle as PUT }
+export { handle as GET, handle as PUT, handle as POST }

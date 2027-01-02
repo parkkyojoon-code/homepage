@@ -1,6 +1,6 @@
 -- For a fresh install, provision the four isolated logins after regular27
--- 001-011, alert-candidates.sql and the original Process 2 schemas. Run this file
--- followed by product-roles.sql and alert-roles.sql with the Discord login in place.
+-- 001-016, alert-candidates.sql and the original Process 2 schemas. Run this file
+-- followed by product-roles.sql, alert-roles.sql and reliability-roles.sql with the Discord login in place.
 -- No sequences or user-defined functions are used. Advisory locks use the
 -- standard pg_catalog functions on the worker's own database connection.
 GRANT USAGE ON SCHEMA regular27

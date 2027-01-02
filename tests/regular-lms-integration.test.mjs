@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { PGlite } from '@electric-sql/pglite'
+import { daechionClient } from '../.regular-build/lib/daechion/client.js'
 import { operonAdmin, operonStudent } from '../.regular-build/lib/regular/operon-http.js'
 import { makeOperon, readOperon, saveOperon } from '../.regular-build/lib/regular/operon.js'
 import { adminBoard, confirmOnsite } from '../.regular-build/lib/regular/ledger.js'
@@ -106,7 +107,8 @@ describe('오페론 최초 수강 확정과 대치온 연결', () => {
   let offer, fixture
   before(async () => {
     for (const file of ['001_initial.sql', '002_billing.sql', '003_lms.sql',
-      '004_discord.sql', '005_welcome.sql', '006_recovery.sql', '007_admin_edits.sql','008_manual_lms.sql','009_external_paid.sql'])
+      '004_discord.sql', '005_welcome.sql', '006_recovery.sql', '007_admin_edits.sql','008_manual_lms.sql','009_external_paid.sql',
+      '010_products.sql','011_operational_alerts.sql','012_access_checks.sql'])
       await db.exec(readFileSync(new URL('../db/regular/' + file, import.meta.url), 'utf8'))
   })
   after(async () => db.close())
@@ -170,6 +172,95 @@ describe('오페론 최초 수강 확정과 대치온 연결', () => {
     assert.equal(await sendNextBill(db, fixture.ports.payment, scope), 'empty')
     assert.equal(await pollNextPayment(db, fixture.ports.payment, scope), 'empty')
     return scope
+  }
+
+  it('다른 강의의 잘못된 차시 목록은 해당 ID만 격리한다',async()=>{
+    const scope=await web()
+    const [target]=fixture.lectures
+    const rows=[target,{id:999,name:'종강',opened:false,weeklyLectures:null}]
+    const client=daechionClient({apiKey:'fixture',fetcher:async()=>Response.json(rows)})
+    await assert.rejects(client.lectures(),{code:'invalid_response'})
+    fixture.ports.api.lectures=client.lectures
+    assert.equal(await run(scope),'done')
+    assert.deepEqual(fixture.effects.first.map(x=>x.lectureId),[101])
+  })
+
+  for(const [reason,rows] of [
+    ['대상 차시 목록 오류',target=>[{...target,weeklyLectures:null}]],
+    ['잘못된 행에 같은 대상 ID',target=>[target,{...target,weeklyLectures:null}]],
+    ['대상 ID 중복',target=>[target,target]],
+  ]) it(reason+' 시 자동 등록을 막는다',async()=>{
+    const scope=await web()
+    fixture.ports.api.lectures=daechionClient({apiKey:'fixture',
+      fetcher:async()=>Response.json(rows(fixture.lectures[0]))}).lectures
+    assert.equal(await run(scope),'review')
+    await db.query('UPDATE regular27.lms_jobs SET attempts=6,next_try=now()')
+    assert.equal(await run(),'empty')
+    noGrants()
+  })
+
+  it('인증 장애로 5회 이상 조회만 실패하면 재점검 간격을 늘리고 복구 후 학생과 결제를 다시 확인한다',async()=>{
+    const scope=await web()
+    const {api}=fixture.ports, original=api.me
+    api.me=async()=>{throw Error('offline')}
+    for (const [idx,minutes] of [1,1,1,1,5,10,20,40,40].entries()){
+      assert.equal(await run(),idx<4?'pending':'review')
+      noGrants()
+      const {rows:[job]}=await db.query(`SELECT round(extract(epoch FROM next_try-now())/60)::int AS delay,
+        issue,creation_attempted FROM regular27.lms_jobs`)
+      assert.deepEqual(job,{delay:minutes,issue:'auth',creation_attempted:false})
+      assert.equal(await run(scope),'empty')
+      await db.query('UPDATE regular27.lms_jobs SET next_try=now()')
+    }
+    api.me=original
+    assert.equal(await run({from:'2099-01-01T00:00:00Z'}),'empty')
+    assert.equal(await run(),'done')
+    assert.equal(await run(scope),'empty')
+    assert.equal(fixture.effects.created.length,1)
+    assert.equal(fixture.effects.first.length,1)
+    assert.equal(fixture.effects.sent.length,1)
+    assert.ok(fixture.effects.reads.length>10)
+  })
+
+  for(const [reason,block] of [
+    ['계정 생성 시도 기록',()=>db.exec('UPDATE regular27.lms_jobs SET creation_attempted=true')],
+    ['학생 연결 기록',()=>db.exec('UPDATE regular27.lms_jobs SET student_id=5301,linked_at=now()')],
+    ['권한 쓰기 기록',()=>db.exec("UPDATE regular27.lms_grants SET state='writing',lesson_ids='[211]'::jsonb")],
+    ['계정 대조 문제',()=>db.exec("UPDATE regular27.lms_jobs SET issue='identity'")],
+  ]) it(reason+'이 있으면 이전 조회 실패를 자동 복구하지 않는다',async()=>{
+    const scope=await web()
+    await db.exec("UPDATE regular27.lms_jobs SET state='review',attempts=5,issue='auth',next_try=now()")
+    await block()
+    assert.equal(await run(scope),'empty')
+    noGrants()
+  })
+
+  it('기존 조회 보류 중 결제가 취소된 경우 수강을 열지 않는다',async()=>{
+    const scope=await web()
+    await db.exec("UPDATE regular27.lms_jobs SET state='review',attempts=5,issue='catalog',next_try=now()")
+    fixture.approval.state='C'
+    assert.equal(await run(scope),'review')
+    assert.equal((await db.query('SELECT issue FROM regular27.lms_jobs')).rows[0].issue,'payment')
+    noGrants()
+  })
+
+  for (const [mode,checks] of [['online',[false]],['online',[true]],['sat',[true,false]],['sat',[true,true]]]) {
+    it(mode+' 권한 설정과 첫 영상 확인을 분리한다 '+checks.join(','),async()=>{
+      const scope=await web(mode)
+      const access=fixture.ports.access, method=mode==='online'?'ensureFirstLessonAccess':'ensureContentAccess'
+      const prior=access[method],observations=[...checks]
+      access[method]=async job=>{
+        assert.equal(job.verifyFirstVideo,true)
+        return {...await prior(job),firstVideoVerified:observations.shift()}
+      }
+      assert.equal(await run(scope),'done')
+      assert.deepEqual((await db.query('SELECT first_video_verified FROM regular27.lms_grants ORDER BY lecture_id'))
+        .rows.map(r=>r.first_video_verified),checks)
+      assert.equal((await registration()).lms.firstVideoVerified,checks.every(Boolean))
+      await db.exec('UPDATE regular27.lms_grants SET first_video_verified=NULL')
+      assert.equal((await registration()).lms.firstVideoVerified,undefined)
+      assert.equal(await run(),'empty')
+    })
   }
 
   it('간편 등록 수업 조회는 인증 후 캠퍼스와 반만 반환하고 학생·결제 정보는 반환하지 않는다', async () => {

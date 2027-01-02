@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { DiscordFlowError } from './discord-contract'
 import { issueDiscord, requireRoster, withDiscordBoard } from './discord-store'
 import { withFollowupBoard } from './followup'
-import { setRecoveryPaused, withRecoveryBoard } from './recovery-admin'
+import { recheckDiscordRoom, setRecoveryPaused, withRecoveryBoard } from './recovery-admin'
 import { editDetails, editRegistration, EditError } from './admin-edits'
 
 export interface AdminPorts {
@@ -122,6 +122,7 @@ export async function regularAdmin(request:Request,ports:AdminPorts) {
 const linkRequest=z.strictObject({
   registrationId:z.uuidv4(),studentKey:z.string().regex(/^R27-\d{3,10}$/),reissue:z.boolean(),
 })
+const recheckRequest=linkRequest.omit({reissue:true}).extend({recheck:z.literal(true)})
 const pauseRequest=linkRequest.omit({reissue:true}).extend({paused:z.boolean()})
 
 export async function regularDiscordAdmin(request:Request,ports:AdminPorts) {
@@ -135,6 +136,14 @@ export async function regularDiscordAdmin(request:Request,ports:AdminPorts) {
     const body=await readRegularBody(request)
     if ('failure' in body) return body.failure
     if (request.method==='PATCH') {
+      const recheck=recheckRequest.safeParse(body.data)
+      if(recheck.success){
+        await ports.run(async db=>{
+          await requireRoster(db,ports.discordSheet)
+          await recheckDiscordRoom(db,recheck.data.registrationId,recheck.data.studentKey)
+        })
+        return json({recheck:true})
+      }
       const input=pauseRequest.safeParse(body.data)
       if (!input.success) return error('학생과 연결 상태를 다시 확인해 주세요.',400)
       const {registrationId,studentKey,paused}=input.data

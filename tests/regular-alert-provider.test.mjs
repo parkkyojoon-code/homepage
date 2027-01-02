@@ -60,7 +60,7 @@ test('알림 검사 명령은 DB 대상과 승인 여부만 조회하고 반복 
   const db={query:async q=>{assert.ok(q.startsWith('SELECT'));return {rows:[{ready:true}]}}}
   const deps={withClient:f=>f(db),inspect:async()=>({ready:{registration:false,error:false}})}
   const env={REGULAR27_DATABASE_NAME:'fixture',REGULAR27_SHEET_ID:'fixture'}
-  assert.deepEqual(await run(['check'],env,deps),{verified:true,templates:{registration:false,error:false}})
+  assert.deepEqual(await run(['check'],env,deps),{verified:true,templates:{registration:false,error:false},verificationReady:false})
   await assert.rejects(run(['worker'],env,deps),/ALERTS_DISABLED/)
   await assert.rejects(run(['check'],env,{...deps,withClient:f=>f({query:async()=>({rows:[]})})}),/WRONG_TARGET/)
 })

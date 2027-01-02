@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import type { LedgerClient } from '../daechion/ledger'
-import type { StudentPort, DaechionEnrollment, StudentInput } from '../daechion/client'
+import { DaechionError, type StudentPort, type DaechionEnrollment, type StudentInput } from '../daechion/client'
 import { firstLessonTarget, type FirstLessonAccessInput, type FirstLessonAccessResult,
   type LessonCourse } from '../daechion/first-lesson'
 import type { PaymentProvider } from '../daechion/payssam'
@@ -20,7 +20,7 @@ interface Ports {
   payment:PaymentProvider
   api:StudentPort & {
     me():Promise<{tenantId:string|number}>
-    lectures():Promise<Course[]>
+    lectures(targetIds:readonly number[]):Promise<Course[]>
     enroll(lectureId:number,studentId:number):Promise<DaechionEnrollment>
   }
   access:{
@@ -32,7 +32,7 @@ interface Ports {
     ensureFirstLessonAccess(input:FirstLessonAccessInput):Promise<FirstLessonAccessResult>
     ensureContentAccess(input:{
       lectureId:number;studentId:number;studentName:string;studentPhone:string
-      weeklyLectureIds:number[];beforeWrite():Promise<void>
+      weeklyLectureIds:number[];verifyFirstVideo:true;beforeWrite():Promise<void>
     }):Promise<FirstLessonAccessResult>
   }
 }
@@ -52,16 +52,26 @@ class Stale extends Error {}
 const current="registration_id=$1 AND lease=$2 AND state='running' AND lease_until>now()"
 const extend="lease_until=now()+interval '10 minutes'"
 
-async function claim(db:LedgerClient,scope:Scope) {
+async function claim(db:LedgerClient,scope:Scope,includeTags:boolean) {
   const lease=randomUUID()
+  // Recover exhausted read-only failures, including pre-upgrade jobs. Respect
+  // the worker's original date/ID scope and never restart an ambiguous write.
   const {rows:[job]}=await db.query(`WITH candidate AS (
     SELECT l.registration_id FROM regular27.lms_jobs l JOIN regular27.registrations r ON r.id=l.registration_id
     WHERE r.state='confirmed' AND ((l.state='pending' AND l.next_try<=now()) OR
-      (l.state='running' AND l.lease_until<=now()))
+      (l.state='running' AND l.lease_until<=now()) OR
+      (l.state='review' AND l.attempts>=5 AND l.next_try<=now()
+       AND l.issue IN ('auth','catalog','payment_read','lookup','busy')
+       AND NOT l.creation_attempted AND l.student_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM regular27.lms_grants g
+         WHERE g.registration_id=l.registration_id AND (g.state<>'pending' OR g.lesson_ids IS NOT NULL))))
       AND ((r.student_key=$1 AND r.id=$2::uuid) OR r.confirmed_at>=$3::timestamptz)
     ORDER BY l.next_try,l.registration_id LIMIT 1 FOR UPDATE OF l SKIP LOCKED)
-    UPDATE regular27.lms_jobs l SET state='running',lease=$4,${extend},attempts=attempts+1,issue=NULL
-    FROM candidate c WHERE c.registration_id=l.registration_id RETURNING l.*`,
+    UPDATE regular27.lms_jobs l SET state='running',lease=$4,${extend},attempts=attempts+1,
+      issue=CASE WHEN l.attempts>=5 THEN l.issue END
+    FROM candidate c WHERE c.registration_id=l.registration_id
+    RETURNING l.registration_id,l.tenant_id,l.manual_access,l.student_id,l.creation_attempted,
+      l.attempts${includeTags?',l.tag_state':''}`,
     ['studentKey' in scope ? scope.studentKey : null,'registrationId' in scope ? scope.registrationId : null,
       'from' in scope ? scope.from : null,lease])
   if (!job) return null
@@ -87,13 +97,14 @@ async function claim(db:LedgerClient,scope:Scope) {
     }
     return row
   }
-  async function advance(lectureId:number,prior:string,state:string,ids:number[],studentId:number) {
+  async function advance(lectureId:number,prior:string,state:string,ids:number[],studentId:number,video?:boolean) {
+    const saveVideo=state==='done' && typeof video==='boolean'
     const result=await db.query(`UPDATE regular27.lms_grants g SET state=$5,lesson_ids=$6::jsonb,
-      verified_at=CASE WHEN $5='done' THEN now() END
+      verified_at=CASE WHEN $5='done' THEN now() END${saveVideo?',first_video_verified=$8':''}
       WHERE g.registration_id=$1 AND g.lecture_id=$3 AND g.state=$4
         AND (g.lesson_ids IS NULL OR g.lesson_ids=$6::jsonb)
         AND EXISTS(SELECT 1 FROM regular27.lms_jobs WHERE ${current} AND student_id=$7)
-      RETURNING lecture_id`,[...args,lectureId,prior,state,JSON.stringify(ids),studentId])
+      RETURNING lecture_id`,[...args,lectureId,prior,state,JSON.stringify(ids),studentId,...(saveVideo?[video]:[])])
     if (!result.rows.length) {
       // A replaced lease belongs to the new worker. A mismatch under our
       // own lease is an inconsistent grant and must not loop indefinitely.
@@ -228,7 +239,11 @@ async function runJob(db:LedgerClient,ports:Ports,work:Claim) {
     // Account-only approval still requires a verified tenant. Do not look up
     // courses, refresh an administrator session, enroll, or change permissions.
     if (manual) return []
-    return api.lectures().catch(()=>{throw new Halt('catalog',true)})
+    return api.lectures(targets.map(t=>t.lectureId)).catch(error=>{
+      if (error instanceof DaechionError && ['ambiguous_lecture','invalid_lecture'].includes(error.code))
+        throw new Halt('lesson')
+      throw new Halt('catalog',true)
+    })
   }
   const courses=await catalog()
   const plans=targets.map(({lectureId,firstLessonId})=>{
@@ -321,10 +336,10 @@ async function runJob(db:LedgerClient,ports:Ports,work:Claim) {
   }
   for (const {lectureId,firstLessonId,ids,state} of plans) {
     if (state==='done') continue
-    const common={lectureId,studentId,studentName:profile.student.name,studentPhone:input.studentPhone}
+    const common={lectureId,studentId,studentName:profile.student.name,studentPhone:input.studentPhone,verifyFirstVideo:true as const}
     let stage=state
-    const move=async(next:string)=>{
-      await advance(lectureId,stage,next,ids,studentId)
+    const move=async(next:string,video?:boolean)=>{
+      await advance(lectureId,stage,next,ids,studentId,video)
       stage=next
     }
     let blocked:unknown
@@ -372,7 +387,7 @@ async function runJob(db:LedgerClient,ports:Ports,work:Claim) {
     if (stage!==(firstLessonId?'enrolled':'applying') || result?.verified!==true ||
         result.lectureId!==lectureId || result.studentId!==studentId || !sameIds(ids,result.weeklyLectureIds))
       throw new Halt('access')
-    await move('done')
+    await move('done',result.firstVideoVerified)
   }
   await recheck()
   const {rows:[count]}=await db.query(`SELECT count(*)::int AS n FROM regular27.lms_grants
@@ -383,7 +398,7 @@ async function runJob(db:LedgerClient,ports:Ports,work:Claim) {
 
 // The caller owns one dedicated database connection for this entire invocation.
 export async function runNextLms(db:LedgerClient,ports:Ports,scope:Scope):Promise<Outcome> {
-  const work=await claim(db,scopeSchema.parse(scope))
+  const work=await claim(db,scopeSchema.parse(scope),ports.tagsEnabled===true)
   if (!work) return 'empty'
   let issue:Issue|null=null
   let status:'done'|'manual'|'pending'|'review'
@@ -396,8 +411,10 @@ export async function runNextLms(db:LedgerClient,ports:Ports,scope:Scope):Promis
     status=error instanceof Halt && error.retry && Number(work.job.attempts)<5 ? 'pending' : 'review'
   }
   try {
+    const minutes=status==='review' ? 5*2**Math.min(3,Math.max(0,Number(work.job.attempts)-5)) : 1
     await work.update(`state=$3,issue=$4,lease=NULL,lease_until=NULL,
-      next_try=now()+interval '1 minute',finished_at=CASE WHEN $3 IN ('done','manual') THEN now() END`,status,issue)
+      next_try=now()+$5::integer*interval '1 minute',
+      finished_at=CASE WHEN $3 IN ('done','manual') THEN now() END`,status,issue,minutes)
     return status
   } catch (error) {
     if (error instanceof Stale) return 'stale'

@@ -10,10 +10,11 @@ export interface BillingProvider {
 }
 export type PaymentObservation = { state: 'UNKNOWN' } | {
   state: 'F' | 'W' | 'C' | 'D'; billId: string; amountWon: number | null; paidAt: string | null
+  unpaidDestroyed?: boolean
 }
 export interface PaymentProvider {
   readonly accountId: string
-  read(billId: string): Promise<PaymentObservation>
+  read(billId: string, options?: { verifyDestroyed: true }): Promise<PaymentObservation>
 }
 
 // Unknown formats remain unknown; local server timezone must never change payment
@@ -62,7 +63,7 @@ export function payssamBillingProvider(settings: {
   const fetcher = settings.fetcher ?? fetch
   return {
     accountId,
-    async read(billId) {
+    async read(billId, options) {
       if (!/^\d{20}$/.test(billId)) return { state: 'UNKNOWN' }
       try {
         const response = await fetcher(`${BASE}/if/bill/read`, {
@@ -70,16 +71,27 @@ export function payssamBillingProvider(settings: {
           headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...account, bill_id: billId }),
         })
         if (response.status !== 200) return { state: 'UNKNOWN' }
+        const raw:unknown=await response.json()
         const parsed = z.object({ code: z.literal('0000').optional(), bill_id: z.literal(billId),
           appr_state: z.enum(['F', 'W', 'C', 'D']), appr_price: z.string().nullable().optional(), appr_dt: z.string().max(40).nullable().optional(),
           apikey: z.string().optional(), member: z.string().optional(), merchant: z.string().optional(),
-        }).safeParse(await response.json())
+        }).safeParse(raw)
         if (!parsed.success || Object.entries(account).some(([key, value]) =>
           parsed.data[key as keyof typeof account] !== undefined && parsed.data[key as keyof typeof account] !== value)) return { state: 'UNKNOWN' }
         const data = parsed.data
         const amount = /^\d{1,10}$/.test(data.appr_price ?? '') ? Number(data.appr_price) : null
         const validAmount = amount !== null && amount > 0 && amount <= 2147483647 ? amount : null
         if (data.appr_state === 'F' && validAmount === null) return { state: 'UNKNOWN' }
+        if (options?.verifyDestroyed && data.appr_state === 'D') {
+          // D invalidates an unpaid bill. Reject contradictory approval or
+          // refund evidence before normalization could hide a malformed value.
+          const empty=z.literal('').nullish()
+          const unpaidDestroyed=z.object({
+            appr_price:z.string().regex(/^0*$/).nullish(),appr_dt:empty,appr_origin_dt:empty,
+            appr_num:empty,appr_origin_num:empty,appr_cancel_dt:empty,appr_cash_num:empty,
+          }).safeParse(raw).success
+          return {state:'D',billId,amountWon:validAmount,paidAt:null,unpaidDestroyed}
+        }
         return { state: data.appr_state, billId, amountWon: validAmount, paidAt: data.appr_state === 'F' ? approvalTimestamp(data.appr_dt) : null }
       } catch { return { state: 'UNKNOWN' } }
     },

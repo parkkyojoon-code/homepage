@@ -13,6 +13,10 @@ export function firstLessonTarget(courses:readonly LessonCourse[],lectureId:numb
 }
 export interface FirstLessonAccessInput {
   lectureId:number;studentId:number;weeklyLectureId:number;studentName:string;studentPhone:string
+  verifyFirstVideo?:true
   enrollmentRecorded:boolean;beforeWrite():Promise<void>;recordEnrollment():Promise<void>
 }
-export interface FirstLessonAccessResult {verified:true;lectureId:number;studentId:number;weeklyLectureIds:number[]}
+export interface FirstLessonAccessResult {
+  verified:true;lectureId:number;studentId:number;weeklyLectureIds:number[]
+  firstVideoVerified?:boolean
+}

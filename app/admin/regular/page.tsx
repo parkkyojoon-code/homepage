@@ -8,6 +8,8 @@ import type { DiscordView } from '@/lib/regular/discord-contract'
 import { watchVisibleStatus } from '@/lib/regular/visible-status'
 
 import RegistrationFields from './RegistrationFields'
+import DeliveryIssues from './DeliveryIssues'
+import BillClosure from './BillClosure'
 import AlertSettingsPanel from './AlertSettingsPanel'
 import AccessChoice from './AccessChoice'
 import { accessScope } from './quick-registration'
@@ -27,6 +29,7 @@ interface LmsProgress {
   tagState?: keyof typeof tagStatus
   tagName?: string | null
   manualAccess?: boolean
+  firstVideoVerified?: boolean
   issue: string | null
   completed: number
   total: number
@@ -42,6 +45,7 @@ function lmsSummary(lms: LmsProgress) {
 const discordStatus = {
   waiting: '링크 발급 대기', issued: '본인 연결 대기', expired: '전용 링크 만료',
   checking: '가입 조회 대기', invite: '초대 수락 대기', invite_expired: '초대 만료', rules: '서버 규칙 동의 대기',
+  invite_pending: '초대 발급 요청 중', invite_delayed: '초대 발급 지연',
   creating: '개인관리방 준비 중', ready: '개인관리방 연결 완료', review: '계정·개인방 확인 필요',
 }
 
@@ -90,7 +94,7 @@ interface Registration {
   rosterDelayed?: boolean
   lms?: LmsProgress
   discord?: DiscordProgress
-  recovery?: { paused: boolean; status: keyof typeof reissueStatus | null; at: string | null }
+  recovery?: { paused: boolean; canRecheck?: boolean; status: keyof typeof reissueStatus | null; at: string | null }
   card?: StudentCard & { issue: string | null; checkedAt: string | null }
   welcome?: { status: keyof typeof welcomeStatus; recipientLast4?: string; issue: string | null; at: string | null }
 }
@@ -98,7 +102,7 @@ interface Registration {
 const registrationFilters: Record<string, (row: Registration) => boolean> = {
   '전체': () => true,
   '확인 필요': row => row.rosterState === 'review' || !!row.rosterDelayed || row.lms?.status === 'review' || row.lms?.tagState === 'review' ||
-    ['review', 'expired', 'invite_expired'].includes(row.discord?.status ?? '') ||
+    ['review', 'expired', 'invite_expired', 'invite_delayed'].includes(row.discord?.status ?? '') ||
     row.recovery?.status === 'review' ||
     row.card?.status === 'review' || row.card?.shipping === 'incomplete' || !!row.card?.issue || row.welcome?.status === 'review',
   '학생카드 미제출': row => row.card?.status === 'missing',
@@ -112,10 +116,11 @@ const registrationFilters: Record<string, (row: Registration) => boolean> = {
 
 const billStatus = {
   queued: '발송 대기', sending: '발송 중', uncertain: '결제선생 재확인 중',
-  waiting: '결제 대기', review: '확인 필요', paid: '결제 완료',
+  waiting: '결제 대기', review: '확인 필요', paid: '결제 완료', closed: '신청 종결',
 }
 
 interface FirstBill {
+  closure?: 'available' | 'queued' | 'retry' | 'blocked'
   registrationId: string
   studentKey: string
   studentName: string
@@ -274,11 +279,12 @@ export default function RegularAdminPage() {
   const [billingOpen, setBillingOpen] = useState<boolean>()
   const bills = board?.billing ?? []
   const reviews = bills.filter(bill => bill.status === 'review' || bill.delayed)
+  const closedCount = bills.filter(bill => bill.status === 'closed').length
   const paidCount = bills.filter(bill => bill.status === 'paid').length
   const billingVisible = billingOpen ?? reviews.length > 0
   const delayedRosters = board?.registrations.filter(row => row.rosterDelayed).length ?? 0
   const lmsReviews = board?.registrations.filter(row => row.lms?.status === 'review' || row.lms?.tagState === 'review').length ?? 0
-  const discordReviews = board?.registrations.filter(row => row.discord?.status === 'review').length ?? 0
+  const discordReviews = board?.registrations.filter(row => row.discord?.status === 'review' || row.discord?.status === 'invite_delayed').length ?? 0
   const [filter, setFilter] = useState('전체')
   const visible = board?.registrations.filter(registrationFilters[filter]) ?? []
   const [linkTarget, setLinkTarget] = useState<Registration | null>(null)
@@ -307,10 +313,12 @@ export default function RegularAdminPage() {
     activeRead.current = null
   }, [])
 
-  async function changeRecovery(row: Registration) {
+  async function changeRecovery(row: Registration, recheck = false) {
     if (paused || !row.recovery) return
     const stop = !row.recovery.paused
-    const notice = stop
+    const notice = recheck
+      ? '연결된 디스코드 계정, 학생 역할과 관리방 접근 권한을 다시 확인할까요? 역할을 부여하거나 방을 새로 만들지 않습니다.'
+      : stop
       ? '홈페이지의 디스코드 연결과 재발급을 중지할까요? 기존 전용 링크와 접속 세션이 만료됩니다. 디스코드 역할 회수와 방 정리는 별도로 진행해 주세요.'
       : '수강 및 계정 상태를 확인하셨나요? 연결과 재발급을 다시 허용합니다. 만료된 알림톡 링크는 복원되지 않습니다.'
     if (!window.confirm(row.studentName + ' · ' + row.studentKey + ' · ' + row.classLabel + '\n' + notice)) return
@@ -320,10 +328,10 @@ export default function RegularAdminPage() {
     try {
       const response = await fetch(endpoint + '/discord', {
         method: 'PATCH', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ registrationId: row.id, studentKey: row.studentKey, paused: stop }),
+        body: JSON.stringify({ registrationId: row.id, studentKey: row.studentKey, ...(recheck ? { recheck: true } : { paused: stop }) }),
       })
       const result = await response.json()
-      if (!response.ok || result.paused !== stop)
+      if (!response.ok || (recheck ? !result.recheck : result.paused !== stop))
         setRecoveryError(result?.error || '디스코드 연결 상태를 확인해 주세요.')
     } catch {
       setRecoveryError('변경 결과를 확인하지 못했습니다. 명단을 다시 확인해 주세요.')
@@ -441,7 +449,7 @@ export default function RegularAdminPage() {
       setBoard(prev => prev && ({
         ...prev, registrations: [row, ...prev.registrations.filter(item => item.id !== row.id)],
         // An on-site confirmation can take over a web application before its bill is reserved.
-        billing: prev.billing?.filter(bill => bill.studentKey !== row.studentKey),
+        billing: prev.billing?.filter(bill => bill.registrationId !== row.id),
       }))
       setSaved({ id: row.id, duplicate: result.duplicate })
       setConfirmation(null)
@@ -476,6 +484,7 @@ export default function RegularAdminPage() {
       {loadError && <p role="alert">{loadError}{board && ' 이전 목록을 표시하고 있습니다.'}</p>}
       {!board && !loadError && <p role="status">수업과 등록 내역을 불러오는 중입니다.</p>}
       <AlertSettingsPanel />
+      <DeliveryIssues />
       {board && <>
         {board.billing && <section aria-labelledby="billing-title" className="billing">
           <h2 id="billing-title">
@@ -484,7 +493,8 @@ export default function RegularAdminPage() {
               홈페이지 첫 청구·결제
               <span className="counts">
                 <span data-bill={reviews.length ? 'review' : undefined}>확인 필요 {reviews.length}건</span>
-                <span>진행 중 {bills.length - reviews.length - paidCount}건</span>
+                <span>진행 중 {bills.length - reviews.length - paidCount - closedCount}건</span>
+                {closedCount > 0 && <span>신청 종결 {closedCount}건</span>}
                 <span>결제 완료 {paidCount}건</span>
               </span>
               <ChevronDown size={18} aria-hidden />
@@ -495,7 +505,7 @@ export default function RegularAdminPage() {
               <p>발송 결과가 불분명하면 추가 청구 전에 결제선생에서 청구번호를 대조해 주세요.</p>
               <ul aria-label="첫 청구 내역" tabIndex={0}>
                 {[...reviews, ...bills.filter(bill => bill.status !== 'review' && !bill.delayed)].map(bill => (
-                  <li key={bill.studentKey} data-bill={bill.delayed ? 'review' : bill.status}>
+                  <li key={bill.registrationId} data-bill={bill.delayed ? 'review' : bill.status}>
                     <div><strong>{bill.studentName}</strong><p>{bill.studentKey}</p></div>
                     <div>{bill.classLabel}
                       {/^\d{4}$/.test(bill.payerLast4) && <p>청구 수신 010-****-{bill.payerLast4}</p>}
@@ -510,6 +520,8 @@ export default function RegularAdminPage() {
                       {bill.paidOn && <p>결제일 {bill.paidOn}</p>}
                     </div>
                     {bill.issue && <p className="issue">{bill.issue}</p>}
+                    {bill.closure && bill.billId && <BillClosure registrationId={bill.registrationId}
+                      billId={bill.billId} state={bill.closure} onRefresh={() => void refresh()} />}
                   </li>
                 ))}
               </ul>
@@ -636,10 +648,14 @@ export default function RegularAdminPage() {
                       {item.rosterDelayed ? `${monthLabel(item.month)} 명단 반영 지연 · 월별 탭과 자동 반영 작업을 확인해 주세요.` : `시트 ${sheetStatus[item.rosterState]}`}
                     </p>
                     {item.lms && <p data-lms={item.lms.status}>{lmsSummary(item.lms)}</p>}
+                    {item.lms?.status === 'done' && <p data-lms={item.lms.firstVideoVerified ? 'done' : 'pending'}>
+                      {item.lms.firstVideoVerified === undefined ? '첫 차시 영상 권한 확인 기록 없음' :
+                        item.lms.firstVideoVerified ? '첫 차시 영상 권한 확인' : '권한 설정 당시 첫 차시 영상 없음 · 업로드 후 학생 계정으로 확인'}
+                    </p>}
                     {item.lms?.tagState && <p data-lms={item.lms.tagState}>
                       태그 {tagStatus[item.lms.tagState]}{item.lms.tagName && ' · ' + item.lms.tagName}
                     </p>}
-                    {item.discord && <p data-discord={item.discord.status}>디스코드 {discordStatus[item.discord.status]}</p>}
+                    {item.discord && <p data-discord={item.discord.status==='invite_delayed'?'review':item.discord.status}>디스코드 {discordStatus[item.discord.status]}</p>}
                     {item.recovery?.paused && <p data-discord="expired">디스코드 연결 중지됨</p>}
                   </div>
                   <div>
@@ -653,6 +669,8 @@ export default function RegularAdminPage() {
                       onClick={() => { cancelRead(); setLinkTarget(item) }}>
                       전용 링크 {reissueLink(item.discord) ? '재발급' : '발급'}
                     </button>}
+                    {item.recovery?.canRecheck && <button type="button" className="link-button" disabled={paused || !!loadError}
+                      onClick={() => changeRecovery(item, true)}>기존 관리방 권한 재확인</button>}
                     {item.recovery && <button type="button" className="link-button" disabled={paused || !!loadError}
                       onClick={() => changeRecovery(item)}>
                       디스코드 연결 {item.recovery.paused ? '다시 허용' : '중지'}
@@ -663,6 +681,7 @@ export default function RegularAdminPage() {
                     대치온 학생 목록에서 학생 번호와 태그를 대조한 뒤 누락된 태그만 추가해 주세요.
                   </p>}
                   {item.discord?.status === 'invite_expired' && <p className="issue">학생에게 연결 화면의 ‘입장 확인’을 눌러 가입 여부와 새 초대를 확인하도록 안내해 주세요.</p>}
+                    {item.discord?.status === 'invite_delayed' && <p className="issue" data-discord="review">초대 발급이 15분 넘게 지연됐습니다. 학생에게 수락을 요청하기 전에 디스코드 연결 작업자의 상태를 확인해 주세요.</p>}
                   {item.discord?.issue && <p className="issue" data-discord={item.discord.status}>디스코드 · {item.discord.issue}</p>}
                   {item.card?.issue && <p className="issue">학생카드 · {item.card.issue}</p>}
                   {item.card?.shipping === 'incomplete' && !item.card.issue && <p className="issue">학생카드 2쪽에서 학생 이름, 우편번호, 주소, 상세주소, 학생 휴대폰 번호 중 빠진 항목을 확인해 주세요.</p>}

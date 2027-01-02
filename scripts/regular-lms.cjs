@@ -85,7 +85,7 @@ async function run(args, env, deps = {}) {
       if (typeof access.ensureRegularTag!=='function') throw Error('LMS_CONFIGURATION_REQUIRED')
       await db.query('SELECT tag_state,tag_updated_at FROM regular27.lms_jobs LIMIT 0')
     }
-    await db.query('SELECT registration_id,lecture_id,state FROM regular27.lms_grants LIMIT 0')
+    await db.query('SELECT registration_id,lecture_id,state,first_video_verified FROM regular27.lms_grants LIMIT 0')
     await db.query('SELECT tenant_id,seed_fingerprint,state_ciphertext,revision,updated_at FROM daechion_automation.browser_sessions LIMIT 0')
     return imported
   })

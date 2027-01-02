@@ -48,7 +48,7 @@ export async function getOperonCatalog(env: Record<string, string | undefined>, 
     const client = daechionClient({ apiKey: env.DAECHION_API_KEY, fetcher })
     const tenantId = String((await client.me()).tenantId)
     if (tenantId !== env.DAECHION_TENANT_ID) throw Error()
-    const lectures = (await client.lectures()).map(l => ({
+    const lectures = (await client.lectures('available')).map(l => ({
       id: String(l.id), name: l.name, opened: l.opened,
       lessons: l.weeklyLectures.map(w => ({ id: String(w.id), name: w.name })),
     }))

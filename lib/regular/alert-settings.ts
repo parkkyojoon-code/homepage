@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
+import { handleRecipientCheck } from './recipient-verification'
 import { type AdminPorts, readRegularBody, sameSite } from './admin-http'
 
 const recipient = z.string().max(32).trim().regex(/^(?:010[- ]?\d{4}[- ]?\d{4})?$/)
@@ -10,13 +11,17 @@ export type AlertSettings = {
   version:string
   registrationPhone:string
   errorPhone:string
+  registrationVerified:boolean
+  errorVerified:boolean
+  verificationReady:boolean
   registrationReady:boolean
   errorReady:boolean
   workerStatus:'waiting'|'active'|'stale'
   reviewCount:number
 }
 
-const fields = `version,registration_phone,error_phone,registration_ready,error_ready,worker_seen_at`
+const fields = `version,registration_phone,error_phone,registration_ready,error_ready,worker_seen_at,
+  registration_verified,error_verified,verification_ready`
 const read = `SELECT ${fields} FROM regular27.alert_settings WHERE singleton`
 // A change to one recipient must not reset the other alert's start time.
 // Replacing a number never routes earlier events to a new recipient.
@@ -29,6 +34,8 @@ const write = `UPDATE regular27.alert_settings SET
   WHERE singleton AND version=$1 RETURNING ${fields}`
 const summary = `SELECT version,
   coalesce(registration_phone,'') AS "registrationPhone", coalesce(error_phone,'') AS "errorPhone",
+  registration_verified AS "registrationVerified", error_verified AS "errorVerified",
+  verification_ready AS "verificationReady",
   registration_ready AS "registrationReady", error_ready AS "errorReady",
   CASE WHEN worker_seen_at IS NULL THEN 'waiting' WHEN worker_seen_at<now()-interval '3 minutes'
     THEN 'stale' ELSE 'active' END AS "workerStatus",
@@ -47,10 +54,15 @@ export async function regularAlertSettings(request:Request,ports:AdminPorts) {
     if (!await ports.authed()) return json({error:'관리자 로그인이 필요합니다.'},401)
     const saving = request.method==='PUT'
     const params:unknown[] = []
-    if (saving) {
+    if (saving || request.method==='POST') {
       if (!sameSite(request,ports.origin)) return json({error:'요청 출처를 확인할 수 없습니다.'},403)
       const body = await readRegularBody(request,1024)
       if ('failure' in body) return body.failure
+      if(request.method==='POST'){
+        const checked=await ports.run(db=>handleRecipientCheck(db,body.data))
+        if('error' in checked)return json({error:checked.error},checked.status)
+        return json({ok:true})
+      }
       const result = update.safeParse(body.data)
       if (!result.success) return json({error:'수신 번호는 010으로 시작하는 11자리를 입력하거나 비워 주세요.'},400)
       const {version,registrationPhone,errorPhone} = result.data

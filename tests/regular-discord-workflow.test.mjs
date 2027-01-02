@@ -395,6 +395,32 @@ describe('정규반 디스코드 입장과 개인관리방',()=>{
     assert.equal(bot.roles,1)
   })
 
+  it('관리자 재확인은 기존 방과 역할만 대조하고 닫힌 방은 재생성하지 않는다',async()=>{
+    const reg=await onsite()
+    await connect(reg)
+    bot.status='member'
+    assert.equal(await run(),'ready')
+    const request=async(key=reg.studentKey,source=origin)=>regularDiscordAdmin(new Request(origin,{
+      method:'PATCH',headers:{Origin:source,'Content-Type':'application/json'},
+      body:JSON.stringify({registrationId:reg.id,studentKey:key,recheck:true}),
+    }),{...admin,recovery:true})
+    assert.equal((await request()).status,409)
+    bot.existing=null
+    await connect(reg,user,true)
+    assert.equal(await run(),'review')
+    assert.equal((await request('R27-099')).status,409)
+    assert.equal((await request(reg.studentKey,'https://invalid.example')).status,403)
+    assert.equal((await request()).status,200)
+    assert.equal((await request()).status,409)
+    assert.equal(await run(),'review')
+    bot.existing=id(12)
+    assert.equal((await request()).status,200)
+    assert.equal(await run(),'ready')
+    assert.equal(bot.invites,0)
+    assert.equal(bot.roles,1)
+    assert.equal(bot.rooms,1)
+  })
+
   it('다른 반 설정, 운영진 계정이나 불분명한 회원 조회를 미가입으로 간주하지 않는다',async()=>{
     const reg=await onsite()
     await connect(reg)

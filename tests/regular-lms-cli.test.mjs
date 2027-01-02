@@ -37,6 +37,7 @@ test('정규 LMS 점검은 접속 정보와 필요한 테이블만 확인한다'
   assert.deepEqual(await run(['check'],env,deps),{schema:'regular27',configured:true,rosterReady:true})
   for (const table of ['regular27.lms_jobs','regular27.lms_grants','regular27.bills','daechion_automation.browser_sessions'])
     assert.ok(queries.some(sql=>sql.includes(table)))
+  assert.ok(queries.some(sql=>sql.includes('first_video_verified')))
   assert.equal((await run(['check',dbName],env,fixture(false).deps)).rosterReady,false)
   await assert.rejects(run(['check','other'],env,deps),/DATABASE_MISMATCH/)
   await assert.rejects(run(['check'],{...env,DAECHION_BROWSER_STORAGE_STATE:'{}'},deps),/CONTENT_BROWSER_AUTH_REQUIRED/)

@@ -29,6 +29,8 @@ on:
       - 'app/api/daechion/payssam/notification/**'
       - 'lib/daechion/first-lesson.ts'
       - 'db/regular/**'
+      - 'db/regular-ops/**'
+      - 'scripts/regular-alerts.cjs'
       - 'scripts/regular.cjs'
       - 'scripts/regular-roster-*.cjs'
       - 'scripts/regular-billing.cjs'

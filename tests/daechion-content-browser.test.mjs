@@ -532,6 +532,44 @@ test('first-lesson browser clears all later selections, keeps shared-library rig
   }
 })
 
+test('regular grants report video permission independently of other materials and reject completely empty courses',
+  {skip:process.env.DAECHION_BROWSER_FIXTURE_TEST!=='true',timeout:90000},async()=>{
+  const {chromium}=require('../workers/daechion/browser/node_modules/playwright')
+  for(const mode of ['video','materials','empty']){
+    const html=fixture+`<script>
+      const originalCollection=collection
+      collection=(kind,library=false)=>{
+        if(library||'${mode}'==='video'||(kind==='material'&&'${mode}'==='materials'))return originalCollection(kind,library)
+        app.innerHTML+=kind==='video'?'<button>영상 추가하기</button><p>영상을 끌어서 업로드해주세요.</p>'
+          :'<button>파일 추가하기</button><p>자료를 끌어서 업로드해주세요.</p>'
+      }
+    </script>`
+    const launch=async options=>{
+      const browser=await chromium.launch(options)
+      return {newContext:async options=>{
+        const context=await browser.newContext(options),original=context.newPage.bind(context)
+        context.newPage=async()=>{
+          const page=await original()
+          await page.route('**/*',route=>route.fulfill({contentType:'text/html',body:html}))
+          return page
+        }
+        return context
+      },close:()=>browser.close()}
+    }
+    const service=provider.browserAccessProvider(env,{...api,lectures:async ids=>{
+      assert.deepEqual(ids,[10])
+      return api.lectures()
+    }},{launch})
+    let recorded=0
+    const result=service.ensureFirstLessonAccess({...input,weeklyLectureId:100,verifyFirstVideo:true,
+      enrollmentRecorded:false,recordEnrollment:async()=>{recorded++}})
+    if(mode==='empty')await assert.rejects(result,/CONTENT_ACCESS_UNCONFIRMED/)
+    else assert.deepEqual(await result,{verified:true,lectureId:10,studentId:77,weeklyLectureIds:[100],
+      firstVideoVerified:mode==='video'})
+    assert.equal(recorded,1)
+  }
+})
+
 test('first student of an empty course is added only to the pinned lesson with payment and acknowledgement fences',
   {skip:process.env.DAECHION_BROWSER_FIXTURE_TEST!=='true',timeout:90000},async()=>{
   const {chromium}=require('../workers/daechion/browser/node_modules/playwright')

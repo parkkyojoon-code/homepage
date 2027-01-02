@@ -11,6 +11,6 @@
     "lib/regular/discord-rest.ts", "lib/regular/discord-store.ts", "lib/regular/discord-reissue.ts",
     "lib/regular/welcome.ts", "lib/regular/cards.ts", "lib/regular/card-reader.ts",
     "lib/regular/card-api.ts", "lib/regular/alimtalk.ts",
-    "lib/regular/alert-dispatch.ts", "lib/regular/alert-provider.ts"
+    "lib/regular/alert-dispatch.ts", "lib/regular/alert-provider.ts", "lib/regular/delivery-checks.ts"
   ]
 }

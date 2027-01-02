@@ -63,6 +63,8 @@ export async function mintDiscordLink(db:DB,id:string,reissue=false) {
 export async function withDiscordBoard(db:DB,registrations:Row[]) {
   const {rows}=await db.query(`SELECT e.registration_id,
     CASE WHEN d.registration_id IS NULL THEN 'waiting'
+      WHEN d.state='invite' AND (to_jsonb(d)->>'invite_started_at')::timestamptz<=now()-interval '15 minutes' THEN 'invite_delayed'
+      WHEN d.state='invite' AND (d.invite_requested OR to_jsonb(d)->>'invite_started_at' IS NOT NULL) THEN 'invite_pending'
       WHEN d.state='issued' AND d.expires_at<=now() THEN 'expired'
       WHEN d.state='invite' AND (d.invite_until IS NULL OR d.invite_until<=now()) AND d.lease IS NULL
         AND NOT d.invite_requested THEN 'invite_expired' ELSE d.state END AS status,

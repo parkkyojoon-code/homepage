@@ -116,6 +116,20 @@ describe('오페론 상품 설정', () => {
     assert.ok(make(true, {}, source).webPublished)
   })
 
+  it('오류 강의는 제외하고 정상 항목만 표시하되 식별 불가 행이나 중복 ID는 임의로 해석하지 않는다',async t=>{
+    const env={DAECHION_ADMIN_ENABLED:'true', DAECHION_API_KEY:'fixture',DAECHION_TENANT_ID:'55'}
+    const rows=[{id:1,name:'A',opened:true,weeklyLectures:[{id:2,name:'첫 차시'}]},
+      {id:3,name:'X',opened:false,weeklyLectures:null}]
+    const fetcher=async url=>Response.json(url.endsWith('/me')?{tenantId:55,keyId:9,scopes:[]}:rows)
+    const warning=t.mock.method(console,'warn',()=>{})
+    assert.deepEqual((await getOperonCatalog(env,fetcher)).lectures.map(x=>x.id),['1'])
+    assert.deepEqual(warning.mock.calls[0].arguments,['REGULAR_CATALOG_INVALID_LECTURES',1])
+    rows[1].id=1
+    await assert.rejects(getOperonCatalog(env,fetcher),status(503))
+    delete rows[1].id
+    await assert.rejects(getOperonCatalog(env,fetcher),status(503))
+  })
+
   it('검수용 조회만 사용해 인증·학원 일치와 강의 번호 중복을 확인한다', async () => {
     const env = { DAECHION_ADMIN_ENABLED: 'true', DAECHION_API_KEY: 'test-only', DAECHION_TENANT_ID: '55' }
     const calls = []

@@ -42,7 +42,8 @@ async function issues(){return (await candidates(null)).map(r=>r.eventKey).sort(
 describe('정규반 운영 알림 대상',()=>{
   before(async()=>{
     for(const file of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery',
-      '007_admin_edits','008_manual_lms','009_external_paid','010_products','011_operational_alerts'])
+      '007_admin_edits','008_manual_lms','009_external_paid','010_products','011_operational_alerts',
+      '012_access_checks','013_bill_closure','014_delivery_checks','015_incident_times','016_recipient_verification'])
       await db.exec(sql('regular/'+file))
     await db.exec(sql('regular-ops/alert-candidates'))
     await db.exec(`CREATE ROLE regular27_lms;
@@ -145,6 +146,8 @@ describe('정규반 운영 알림 대상',()=>{
       bound_at=now()-interval '1 hour',invite_requested=false,next_try=NULL`)
     assert.deepEqual(await issues(),[])
     await db.query("UPDATE regular27.discord_links SET state='checking',last_check=now(),next_try=now()")
+    assert.deepEqual(await issues(),[])
+    await db.query("UPDATE regular27.discord_links SET check_started_at=now()-interval '16 minutes'")
     assert.deepEqual(await issues(),['discord:delayed'])
     await db.query("UPDATE regular27.discord_links SET state='creating',next_try=now()-interval '16 minutes'")
     assert.deepEqual(await issues(),['discord:delayed'])

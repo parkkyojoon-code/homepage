@@ -14,6 +14,32 @@ const lectureSchema = z.object({
   id, name: z.string(), opened: z.boolean(),
   weeklyLectures: z.array(z.object({ id, name: z.string(), date: z.string().nullable().optional() })),
 })
+const lectureIdentity = z.object({ id })
+
+// An incomplete item can be isolated only after its numeric ID is known.
+// Never discard a duplicate of a requested ID, even if only one copy parses.
+// Other consumers retain the strict, unfiltered catalog by default.
+function regularLectures(rows:unknown[], scope:'available'|readonly number[]) {
+  const targets=scope==='available' ? null : new Set(scope.map(n=>id.parse(n)))
+  const seen=new Set<number>()
+  const result:z.infer<typeof lectureSchema>[]=[]
+  let omitted=0
+  for (const row of rows) {
+    const identity=lectureIdentity.safeParse(row)
+    if (!identity.success) throw new DaechionError('invalid_response',200)
+    const key=identity.data.id
+    if (targets && !targets.has(key)) continue
+    if (seen.has(key)) throw new DaechionError('ambiguous_lecture',200)
+    seen.add(key)
+    const parsed=lectureSchema.safeParse(row)
+    if (parsed.success) result.push(parsed.data)
+    else if (targets) throw new DaechionError('invalid_lecture',200)
+    else omitted++
+  }
+  // No upstream content or identifiers in application logs.
+  if (omitted) console.warn('REGULAR_CATALOG_INVALID_LECTURES',omitted)
+  return result
+}
 const enrollmentSchema = z.object({
   lectureId: id, studentId: id,
   enrolledWeeklyLectureIds: z.array(id), alreadyEnrolledWeeklyLectureIds: z.array(id),
@@ -73,7 +99,9 @@ export function daechionClient(config: { apiKey: string; fetcher?: typeof fetch;
   // No automatic retries here: callers must reconcile unknown write results first.
   return {
     me: () => request('GET', '/v1/me', meSchema),
-    lectures: () => request('GET', '/v1/lectures', z.array(lectureSchema)),
+    lectures: async (scope?:'available'|readonly number[]) => scope===undefined
+      ? request('GET', '/v1/lectures', z.array(lectureSchema))
+      : regularLectures(await request('GET', '/v1/lectures', z.array(z.unknown())),scope),
     students: (phone: string, name: string) => {
       const query = new URLSearchParams({ phone: normalizePhone(phone) })
       if (name.trim()) query.set('name', name.trim().normalize('NFC'))

@@ -8,12 +8,14 @@ const {googleSheetsApi}=require('../.regular-build/lib/daechion/google-sheets.js
 const {parseOffer}=require('../.regular-build/lib/regular/policy.js')
 const {seedJanuary,rosterTargets,syncOne,requeueReview,checkRoster,missingRosterMonths}=require('../.regular-build/lib/regular/worker.js')
 
+const reliability=['012_access_checks.sql','013_bill_closure.sql','014_delivery_checks.sql','015_incident_times.sql','016_recipient_verification.sql']
 const updates={
   'migrate-billing':'002_billing.sql','migrate-lms':'003_lms.sql','migrate-discord':'004_discord.sql',
   'migrate-welcome':'005_welcome.sql','migrate-recovery':'006_recovery.sql','migrate-admin-edits':'007_admin_edits.sql',
   'migrate-manual-lms':'008_manual_lms.sql','migrate-external-paid':'009_external_paid.sql',
   'migrate-products':'010_products.sql',
   'migrate-alerts':'011_operational_alerts.sql',
+  'migrate-reliability':reliability,
 }
 
 // One operation per connection. A stop finishes the current Sheets write and
@@ -83,7 +85,9 @@ async function run(args,env,deps={}) {
   return checked(async db=>{
     if(command==='recheck')return requeueReview(db,extra[0])
     if(command.startsWith('migrate')){
-      const files=command==='migrate'?['001_initial.sql',...Object.values(updates)]:[updates[command]]
+      const upgrade=command==='migrate-reliability'||command==='migrate-alerts'
+      const files=command==='migrate'?['001_initial.sql',...Object.values(updates).flat()]:
+        command==='migrate-alerts'?[updates[command],...reliability]:[updates[command]].flat()
       await db.query('BEGIN')
       try{
         await db.query("SET LOCAL lock_timeout='5s'")
@@ -92,10 +96,12 @@ async function run(args,env,deps={}) {
         // service can list another course. A missing role rolls back 010.
         if(command==='migrate-products')
           await db.query(readFileSync(path.resolve(__dirname,'../db/regular-ops/product-roles.sql'),'utf8'))
-        if(command==='migrate-alerts'||command==='migrate')
+        if(upgrade||command==='migrate')
           await db.query(readFileSync(path.resolve(__dirname,'../db/regular-ops/alert-candidates.sql'),'utf8'))
-        if(command==='migrate-alerts')
+        if(upgrade){
           await db.query(readFileSync(path.resolve(__dirname,'../db/regular-ops/alert-roles.sql'),'utf8'))
+          await db.query(readFileSync(path.resolve(__dirname,'../db/regular-ops/reliability-roles.sql'),'utf8'))
+        }
         // A fresh schema has no roster login. Only an explicit upgrade may
         // extend the previous worker's exact set of column permissions.
         if(command==='migrate-admin-edits')

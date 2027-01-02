@@ -20,6 +20,7 @@ const receiptMessages = {
   review: '학원의 확인이 필요합니다. 추가 신청이나 결제 전에 학원으로 문의해 주세요.',
   paid: '첫 달 결제가 확인되었습니다. 신청할 때 선택한 번호로 수강 안내 알림톡을 보내드립니다.',
   onsite: '학원에서 현장 등록을 확인했습니다. 홈페이지에서 추가로 결제할 필요가 없습니다.',
+  closed: '이 신청은 미결제 청구서 파기 확인 후 종결되었습니다. 다시 신청하려면 수업 목록에서 새로 시작해 주세요.',
 }
 type ReceiptStatus = keyof typeof receiptMessages
 
@@ -173,13 +174,13 @@ export default function OperonApplication({ endpoint, offer, choice, picker, ref
     {review ? <div className={s.review}>
       {receipt ? <div className={s.received}>
         <CheckCircle2 size={28} aria-hidden/>
-        <h2>{receipt.duplicate ? '이미 접수된 신청입니다.' : '신청이 접수되었습니다.'}</h2>
+        <h2>{receipt.status === 'closed' ? '종결된 신청입니다.' : receipt.duplicate ? '이미 접수된 신청입니다.' : '신청이 접수되었습니다.'}</h2>
         {receipt.duplicate && <p>추가 신청은 접수하지 않았습니다.</p>}
         <div role="status" className={receipt.status === 'review' ? s.warning : s.note}>
           {receipt.status ? receiptMessages[receipt.status] : '결제선생 청구서로 결제한 뒤 이 화면에서 수납 여부를 확인할 수 있습니다. 다시 신청할 필요는 없습니다.'}
         </div>
         {error && <div className={s.error} role="alert">{error}</div>}
-        {receipt.status !== 'paid' && receipt.status !== 'onsite' &&
+        {receipt.status !== 'paid' && receipt.status !== 'onsite' && receipt.status !== 'closed' &&
           <button type="button" className={s.primary} disabled={saving} onClick={checkPayment}>
             {saving ? '확인 중…' : '결제 상태 확인'}
           </button>}

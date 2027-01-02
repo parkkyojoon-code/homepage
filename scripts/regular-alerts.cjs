@@ -2,6 +2,8 @@
 const {setTimeout:pause}=require('node:timers/promises')
 const {withAutomationClient}=require('../.regular-build/lib/daechion/database.js')
 const {dispatchOneAlert}=require('../.regular-build/lib/regular/alert-dispatch.js')
+const {checkNextDelivery}=require('../.regular-build/lib/regular/delivery-checks.js')
+const {sendNextCode}=require('../.regular-build/lib/regular/recipient-verification.js')
 const {operatorAlimtalk}=require('../.regular-build/lib/regular/alert-provider.js')
 
 // The monitor must run independently of billing, LMS and student notifications.
@@ -24,20 +26,39 @@ async function run(args,env,deps={}){
   })
   await withDb(async db=>{
     await db.query('SELECT registration_id,event_key,kind FROM regular27.alert_candidates LIMIT 0')
-    await db.query('SELECT registration_since,error_since FROM regular27.alert_settings LIMIT 0')
+    await db.query('SELECT registration_since,error_since,registration_verified,error_verified FROM regular27.alert_settings LIMIT 0')
+    await db.query('SELECT id FROM regular27.recipient_checks LIMIT 0')
+    await db.query('SELECT receipt_id FROM regular27.delivery_receipts LIMIT 0')
     await db.query('SELECT registration_id,event_key FROM regular27.alert_deliveries LIMIT 0')
   })
-  if(command==='check')return {verified:true,templates:(await inspect()).ready}
+  if(command==='check'){
+    const provider=await inspect()
+    return {verified:true,templates:provider.ready,verificationReady:!!provider.sendCode}
+  }
   console.log(JSON.stringify({task:'alerts',preflight:'passed'}))
   let sender,nextCheck=0
   const now=deps.now??Date.now
   while(!deps.signal?.aborted){
     let wait=20000
+    // A template check outage must not suspend reconciliation of sent messages.
+    try {
+      const result=await withDb(db=>checkNextDelivery(db,{
+        apiKey:env.SOLAPI_API_KEY,apiSecret:env.SOLAPI_API_SECRET
+      },deps.fetch??fetch))
+      if(result!=='empty')wait=500
+    }catch{ console.error('REGULAR_DELIVERY_STEP_FAILED') }
+    if(deps.signal?.aborted)break
     try{
       if(!sender||now()>=nextCheck){
         sender=await inspect()
         nextCheck=now()+300000
-        console.log(JSON.stringify({task:'alerts',templates:sender.ready}))
+        console.log(JSON.stringify({task:'alerts',templates:sender.ready,verificationReady:!!sender.sendCode}))
+      }
+      if(deps.signal?.aborted)break
+      if(sender.sendCode){
+        try {
+          if(await withDb(db=>sendNextCode(db,sender.sendCode))!=='empty')wait=500
+        }catch{console.error('REGULAR_RECIPIENT_STEP_FAILED')}
       }
       if(deps.signal?.aborted)break
       const state=await withDb(db=>dispatchOneAlert(db,sender))

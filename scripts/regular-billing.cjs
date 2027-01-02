@@ -4,7 +4,7 @@ const { setTimeout: pause } = require('node:timers/promises')
 const { z } = require('zod')
 const { withAutomationClient } = require('../.regular-build/lib/daechion/database.js')
 const { payssamBillingProvider } = require('../.regular-build/lib/daechion/payssam.js')
-const { sendNextBill, pollNextPayment } = require('../.regular-build/lib/regular/billing.js')
+const { sendNextBill, pollNextPayment, verifyNextBillClosure } = require('../.regular-build/lib/regular/billing.js')
 
 function settings(args, env) {
   const [command, dbName, studentKey, registrationId] = args
@@ -76,8 +76,9 @@ async function run(args, env, deps = {}) {
   while (!signal?.aborted) {
     const checkedPayment = await step('payment',poll)
     const dispatched = cfg.send && !signal?.aborted && await step('dispatch',send)
+    const closed = !signal?.aborted && await step('closure',()=>checked(db=>verifyNextBillClosure(db,provider)))
     if (signal?.aborted) break
-    try { await pause(checkedPayment || dispatched ? 500 : 5000,undefined,{signal}) }
+    try { await pause(checkedPayment || dispatched || closed ? 500 : 5000,undefined,{signal}) }
     catch (error) {if (!signal?.aborted) throw error}
   }
   return {stopped:true}

@@ -8,6 +8,7 @@ import { confirmWeb, type WebQuote } from './policy'
 import { confirmRegistration, decidePayment } from './payment'
 import { isRegularProductId, operon, operonId, regularProductPattern } from './public'
 import { enqueueLms } from './lms-store'
+export { verifyNextBillClosure } from './bill-closure'
 
 const one = z.strictObject({studentKey:z.string().regex(/^R27-[0-9]{3,10}$/),registrationId:z.uuidv4().optional()})
 const batch = z.strictObject({from:z.iso.datetime({offset:true})})
@@ -111,11 +112,12 @@ export async function pollNextPayment(db:LedgerClient, provider:PaymentProvider,
   // A temporary account misconfiguration must not query an unrelated merchant.
   let obs: PaymentObservation = {state:'UNKNOWN'}
   if (bill.account === accountId) {
-    try {obs = await provider.read(String(bill.bill_id))} catch { /* transient lookup failure */ }
+    try {obs = await provider.read(String(bill.bill_id),{verifyDestroyed:true})} catch { /* transient lookup failure */ }
   }
   const now = Date.now()
   return transaction(db,async () => {
-    const {rows:[r]} = await db.query(`SELECT b.*, r.tuition+r.textbook_fee AS total,r.section,
+    const {rows:[r]} = await db.query(`SELECT b.registration_id,b.bill_id,b.reserved_at,b.read_failures,
+        r.tuition+r.textbook_fee AS total,r.section,
         r.section=r.web_quote->'section' AND coalesce(r.section->>'productId',$6)=$5 AS section_matches
       FROM regular27.bills b JOIN regular27.registrations r ON r.id=b.registration_id
       WHERE b.registration_id=$1 AND b.bill_id=$2 AND b.account=$3 AND b.check_token=$4

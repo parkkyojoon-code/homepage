@@ -10,6 +10,7 @@ const labels = {
   discord: '디스코드 연결',
   reissue: '디스코드 링크 재발급',
   cards: '학생카드 대조',
+  cardSync: '학생카드 전체 조회',
   roster: '구글 시트 명단 반영',
 }
 
@@ -52,33 +53,38 @@ const reasons: Record<Stage, Record<string,string>> = {
     busy: '동일 학생 또는 관리자 연결 사용 중', missing: '등록 작업 누락',
   },
   tag: { review: '계정의 수강 태그 확인 필요' },
-  welcome: { unconfirmed: '최초 안내 발송 결과 미확인' },
+  welcome: { failed:'첫 안내 전송 실패', timeout:'첫 안내 최종 결과 확인 지연', unconfirmed: '최초 안내 발송 결과 미확인' },
   discord: {
+    invite_pending:'초대 요청 후 15분 넘게 발급되지 않음',
     identity: '디스코드 계정 대조 필요', role: '학생 역할 부여 확인 필요', invite: '서버 초대 확인 필요',
     room: '개인관리방 또는 접근 권한 확인 필요', auth: '서버 봇 인증 확인 필요',
     settings: '반 역할 또는 카테고리 설정 확인 필요', network: '디스코드 응답 미확인',
   },
-  reissue: { unconfirmed: '재발급 안내 발송 결과 미확인' },
+  reissue: { failed:'재발급 안내 전송 실패', timeout:'재발급 안내 최종 결과 확인 지연', unconfirmed: '재발급 안내 발송 결과 미확인' },
   cards: {
     identity: '카드의 학생 정보 대조 필요', duplicate: '일치하는 카드가 여러 건임',
     class: '카드의 수업 지역과 반 대조 필요', invalid: '응답 형식 또는 제출 시각 확인 필요',
   },
+  cardSync: { stale: '학생카드 조회가 15분 이상 중단됨' },
   roster: { review: '명단의 중복·수정 내역 또는 연동 상태 확인 필요' },
 }
 
 // Exclude reservations before limiting so earlier jobs cannot starve later ones.
 export async function alertCandidates(db: LedgerClient, options: AlertWindow, nextUnsent=false): Promise<AlertCandidate[]> {
   if (!options.registrationSince && !options.errorSince) return []
+  const key=nextUnsent
+    ? "a.event_key || coalesce(':' || (extract(epoch from a.incident_at)*1000000)::bigint::text,'')"
+    : 'a.event_key'
   const { rows } = await db.query<{
     registration_id: string; event_key: string; kind: Kind; stage: Stage; problem:string
     student_key: string; student_name: string; student_phone: string; guardian_phone: string; campus: string
-  }>(`SELECT registration_id,event_key,kind,stage,problem,
+  }>(`SELECT registration_id,${key} AS event_key,kind,stage,problem,
       student_key,student_name,student_phone,guardian_phone,campus
     FROM regular27.alert_candidates a
     WHERE ((kind='registration' AND event_at >= $1::timestamptz)
        OR (kind='error' AND event_at >= $2::timestamptz))
     ${nextUnsent ? `AND NOT EXISTS (SELECT 1 FROM regular27.alert_deliveries d
-      WHERE d.registration_id=a.registration_id AND d.kind=a.kind AND d.event_key=a.event_key)` : ''}
+      WHERE d.registration_id=a.registration_id AND d.kind=a.kind AND d.event_key=${key})` : ''}
     ORDER BY event_at,registration_id,event_key ${nextUnsent ? 'LIMIT 1' : ''}`,
     [options.registrationSince?.toISOString() ?? null, options.errorSince?.toISOString() ?? null])
   return rows.map(row=>({

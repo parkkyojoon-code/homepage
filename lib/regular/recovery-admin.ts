@@ -4,6 +4,9 @@ import { DiscordFlowError } from './discord-contract'
 
 export async function withRecoveryBoard(db:LedgerClient,rows:Record<string,unknown>[]) {
   const result=await db.query(`SELECT d.registration_id,p.paused_at IS NOT NULL AS paused,
+    (d.state='review' AND p.paused_at IS NULL AND d.discord_id IS NOT NULL
+      AND d.guild_id IS NOT NULL AND d.role_id IS NOT NULL AND d.category_id IS NOT NULL
+      AND (d.room_id IS NOT NULL OR d.room_started)) AS can_recheck,
     CASE WHEN q.state='sending' AND q.reserved_at<=now()-interval '2 minutes' THEN 'review'
       WHEN q.state='queued' AND q.requested_at<=now()-interval '5 minutes' THEN 'cancelled'
       ELSE q.state END AS status,q.requested_at
@@ -16,8 +19,23 @@ export async function withRecoveryBoard(db:LedgerClient,rows:Record<string,unkno
     const info=byId.get(row.id)
     if (!info) return row
     return {...row,recovery:{paused:info.paused,status:info.status,
+      ...(info.can_recheck===true && {canRecheck:true}),
       at:info.requested_at?new Date(String(info.requested_at)).toISOString():null}}
   })
+}
+
+// A stored room pins verification to that exact ID. When its create response
+// was lost, room_started fences off *both* role and room writes in provision().
+export async function recheckDiscordRoom(db:LedgerClient,id:string,key:string){
+  const {rows}=await db.query(`UPDATE regular27.discord_links d
+    SET state='checking',next_try=now(),failures=0,invite_requested=false,issue=NULL
+    FROM regular27.discord_eligible e
+    WHERE e.registration_id=d.registration_id AND e.registration_id=$1 AND e.student_key=$2
+      AND d.state='review' AND d.lease IS NULL AND d.discord_id IS NOT NULL
+      AND d.guild_id IS NOT NULL AND d.role_id IS NOT NULL AND d.category_id IS NOT NULL
+      AND (d.room_id IS NOT NULL OR d.room_started)
+    RETURNING d.registration_id`,[id,key])
+  if(!rows.length)throw new DiscordFlowError('conflict')
 }
 
 // A stop applies to the academy connection flow only. Discord moderation and

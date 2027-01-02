@@ -36,7 +36,8 @@ test('두 수신 번호를 개별 변경하고 과거 건 발송 방지 시각·
   const db=new PGlite()
   t.after(()=>db.close())
   for(const migration of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery',
-    '007_admin_edits','008_manual_lms','009_external_paid','010_products','011_operational_alerts'])
+    '007_admin_edits','008_manual_lms','009_external_paid','010_products','011_operational_alerts',
+      '012_access_checks','013_bill_closure','014_delivery_checks','015_incident_times','016_recipient_verification'])
     await db.exec(readFileSync(new URL('../db/regular/'+migration+'.sql',import.meta.url),'utf8'))
   async function call(body,status=200){
     const res=await request({run:fn=>fn(db)},body)
@@ -56,6 +57,8 @@ test('두 수신 번호를 개별 변경하고 과거 건 발송 방지 시각·
   assert.notEqual(saved.version,initial.version)
   assert.equal(saved.registrationPhone,'01000000001')
   assert.equal(saved.errorPhone,'01000000002')
+  assert.equal(saved.registrationVerified,false)
+  assert.equal(saved.errorVerified,false)
   const since=await start()
   assert.ok(since.a && since.b)
   await call({...first,errorPhone:''},409)
@@ -77,6 +80,7 @@ test('두 수신 번호를 개별 변경하고 과거 건 발송 방지 시각·
     INSERT INTO regular27.students(student_key,name,student_phone) VALUES('R27-008','예시학생','01000000004');
     INSERT INTO regular27.registrations(id,student_key,class_id,class_label,mode,source,state,tuition,textbook_fee,section,web_quote)
       VALUES(gen_random_uuid(),'R27-008','online','온라인','online','web','waiting',39000,0,'{}','{}');
+    UPDATE regular27.alert_settings SET error_verified=true;
     INSERT INTO regular27.alert_deliveries(registration_id,kind,stage,event_key,receipt_id,state,started_at,finished_at)
       SELECT id,'error','billing',event,gen_random_uuid(),state_value,start_at,end_at FROM regular27.registrations
       CROSS JOIN (VALUES ('queued','sending',now(),NULL),('stalled','sending',now()-interval '4 minutes',NULL),

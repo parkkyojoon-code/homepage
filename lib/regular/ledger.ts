@@ -51,6 +51,9 @@ const summary = `SELECT r.id, r.student_key AS "studentKey", s.name AS "studentN
   CASE WHEN l.registration_id IS NOT NULL THEN (SELECT jsonb_build_object(
     'status',l.state,'issue',l.issue,'studentId',l.student_id::text,
     'completed',count(*) FILTER (WHERE g.state='done'),'total',count(*))
+    || CASE WHEN count(*)>0 AND count(to_jsonb(g)->>'first_video_verified')=count(*)
+      THEN jsonb_build_object('firstVideoVerified',bool_and((to_jsonb(g)->>'first_video_verified')::boolean))
+      ELSE '{}'::jsonb END
     FROM regular27.lms_grants g WHERE g.registration_id=r.id) END AS lms
   FROM regular27.registrations r JOIN regular27.students s USING(student_key)
   JOIN regular27.roster_jobs j ON j.registration_id=r.id
@@ -125,13 +128,24 @@ async function replay(c:Client, key:string, hash:string) {
 // No LMS, payment or Sheets calls run inside this transaction.
 async function studentSlot(c:Client, student:RegularStudent) {
   const {studentPhone,guardianPhone,name}=student
-  const {rows}=await c.query(`SELECT s.*,r.id,r.class_id,r.mode,r.state,r.section
-    FROM regular27.students s LEFT JOIN regular27.registrations r USING(student_key)
+  const {rows}=await c.query(`SELECT s.*,r.id,r.class_id,r.mode,r.state,r.section,
+      EXISTS (SELECT 1 FROM regular27.registrations closed
+        WHERE closed.student_key=s.student_key AND closed.state='closed') AS previously_closed
+    FROM regular27.students s LEFT JOIN regular27.registrations r ON r.student_key=s.student_key AND r.state<>'closed'
     WHERE student_phone IN ($1,$2) OR guardian_phone IN ($1,$2)
       OR (student_phone IS NULL AND replace(name,' ','')=replace($3,' ',''))`,
     [studentPhone,guardianPhone,name])
   const old=rows[0]
   if (old) {
+    // Only an explicitly closed, never-paid application can be replaced.
+    // Keep its immutable web quote and receipts. A matching student may
+    // correct the old guardian / payer without absorbing another profile.
+    if (rows.length===1 && !old.preexisting && old.previously_closed && !old.id &&
+        old.student_phone===studentPhone && old.name===name) {
+      if (old.guardian_phone!==guardianPhone)
+        await c.query('UPDATE regular27.students SET guardian_phone=$2 WHERE student_key=$1',[old.student_key,guardianPhone])
+      return {key:String(old.student_key),waiting:null}
+    }
     if (rows.length!==1 || old.student_phone!==studentPhone || old.name!==name ||
         (guardianPhone && old.guardian_phone!==guardianPhone)) throw new IntakeError('IDENTITY_REVIEW')
     if (old.preexisting || old.state==='confirmed') throw new IntakeError('ALREADY_REGISTERED')

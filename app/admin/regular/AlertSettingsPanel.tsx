@@ -14,11 +14,65 @@ const fields = [
   { key:'errorPhone', title:'자동 처리 오류', hint:'등록 처리가 중단되면 학생과 확인이 필요한 단계를 알려 드립니다.' },
 ] as const
 
-function status(number:string, ready:boolean, worker:AlertSettings['workerStatus']) {
+function status(number:string, ready:boolean, verified:boolean, worker:AlertSettings['workerStatus']) {
   if (!number) return '꺼짐'
   if (worker==='stale') return '연결 확인 필요'
   if (worker==='waiting') return '연결 대기'
+  if (!verified) return '번호 인증 필요'
   return ready ? '켜짐' : '템플릿 대기'
+}
+
+function VerifyRecipient({kind,title,saved,refresh}:{
+  kind:'registration'|'error';title:string;saved:AlertSettings;refresh:()=>Promise<void>
+}){
+  const [code,setCode]=useState('')
+  const [busy,setBusy]=useState(false)
+  const [message,setMessage]=useState('')
+  const [error,setError]=useState('')
+  const available=saved.verificationReady && saved.workerStatus==='active'
+  async function submit(check:boolean){
+    if(busy)return
+    setBusy(true)
+    setError('')
+    setMessage('')
+    try{
+      const res=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},
+        cache:'no-store',redirect:'error',signal:AbortSignal.timeout(15000),
+        body:JSON.stringify({kind,version:saved.version,...(check&&{code})})})
+      const data=await res.json()
+      if(!res.ok||!data.ok){
+        setError(data.error||'인증 상태를 확인해 주세요.')
+        return
+      }
+      setCode('')
+      if(check)await refresh()
+      else setMessage('인증번호를 요청했습니다. 알림톡에 있는 6자리를 5분 안에 입력해 주세요.')
+    }catch{setError('요청 결과를 확인하지 못했습니다. 화면을 새로고침해 주세요.')}
+    finally{setBusy(false)}
+  }
+  return <div className="verify">
+    <p>번호 인증 전에는 학생 정보가 전송되지 않습니다.</p>
+    {!available && <p>인증용 알림톡 승인 및 서버 연결 대기 중</p>}
+    <button type="button" disabled={busy||!available} aria-label={title+' 인증번호 받기'}
+      onClick={()=>void submit(false)}>인증번호 받기</button>
+    <div>
+      <input type="text" inputMode="numeric" autoComplete="one-time-code" placeholder="인증번호 6자리"
+        aria-label={title+' 인증번호'} value={code} maxLength={6} disabled={busy}
+        onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();if(code.length===6)void submit(true)}}}
+        onChange={e=>setCode(e.target.value.replace(/\D/g,''))}/>
+      <button type="button" aria-label={title+' 번호 확인'} disabled={busy||code.length!==6}
+        onClick={()=>void submit(true)}>번호 확인</button>
+    </div>
+    {message&&<p role="status">{message}</p>}
+    {error&&<p role="alert">{error}</p>}
+    <style jsx>{`
+      .verify{margin-top:10px;color:#ffe2a4;font-size:14px}
+      .verify div{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+      input,button{border:1px solid #ffffff40;background:#101d30;color:white;padding:9px 10px;border-radius:9px}
+      input{width:145px;max-width:100%}button{cursor:pointer}button:disabled{opacity:.55;cursor:default}
+      p{margin:6px 0}p[role=alert]{color:#ffc1be}
+    `}</style>
+  </div>
 }
 
 export default function AlertSettingsPanel() {
@@ -107,8 +161,8 @@ export default function AlertSettingsPanel() {
       onClick={() => setOpen(!open)}>
       운영 알림톡
       <span className="summary">{!loadError && saved && <>
-        <span>등록 {status(saved.registrationPhone,saved.registrationReady,saved.workerStatus)}</span>
-        <span>오류 {status(saved.errorPhone,saved.errorReady,saved.workerStatus)}</span>
+        <span>등록 {status(saved.registrationPhone,saved.registrationReady,saved.registrationVerified,saved.workerStatus)}</span>
+        <span>오류 {status(saved.errorPhone,saved.errorReady,saved.errorVerified,saved.workerStatus)}</span>
       </>}</span>
       <ChevronDown size={18} aria-hidden />
     </button></h2>
@@ -123,6 +177,7 @@ export default function AlertSettingsPanel() {
     <div hidden={!open} id="alert-settings">
       {saved && <form autoComplete="off" onSubmit={submit}>
         <p>모든 프로세스1 정규반에 적용됩니다. 번호를 비우고 저장하면 해당 알림만 꺼집니다. 일반 문자로 대체 발송하지 않습니다.</p>
+        <p>두 번호를 먼저 저장한 뒤 각각 인증해 주세요. 다시 저장하면 아직 입력하지 않은 인증번호는 만료됩니다.</p>
         <div className="fields">
           {fields.map(({key,title,hint}) => <div key={key}>
             <label>{title} · 알림 받을 번호
@@ -131,10 +186,16 @@ export default function AlertSettingsPanel() {
                 aria-describedby={key + '-hint'} onChange={event => edit(key,event.target.value)} />
             </label>
             <p id={key + '-hint'}>{hint}</p>
+            {!draft && !loadError && saved[key] && (
+              (key==='registrationPhone'?saved.registrationVerified:saved.errorVerified)
+                ? <p>수신 번호 인증 완료</p>
+                : <VerifyRecipient key={saved.version} kind={key==='registrationPhone'?'registration':'error'}
+                    title={title} saved={saved} refresh={sync} />
+            )}
           </div>)}
         </div>
         {(!saved.registrationReady || !saved.errorReady) && <p className="pending">
-          템플릿 승인과 연결이 끝나기 전에도 번호를 저장할 수 있습니다. 준비된 알림만 발송됩니다.
+          번호 저장 후 각 항목의 수신 번호를 인증해 주세요. 인증 시점 이후 건부터 템플릿 승인 후 발송됩니다.
         </p>}
         {stale ? <p role="alert">다른 화면에서 설정을 변경했습니다. 저장된 번호를 불러온 뒤 다시 수정해 주세요.</p>
           : saveError && <p role="alert">{saveError}</p>}

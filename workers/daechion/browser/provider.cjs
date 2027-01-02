@@ -374,11 +374,13 @@ async function applyAndVerify(page,input,lecture,onStage=()=>{},authenticated=as
   await access.waitFor({state:'hidden'})
   if(input.firstOnly&&!input.enrollmentRecorded)await input.recordEnrollment()
 
-  let contentCount=0
+  let contentCount=0,firstVideoVerified=false
   for(const id of input.weeklyLectureIds){
     const url=`${ORIGIN}/crm/lectures/${input.lectureId}/${id}`
     onStage('VERIFY_VIDEO')
-    contentCount+=await verifyCollection(page,url,'영상','video',input)
+    const videos=await verifyCollection(page,url,'영상','video',input)
+    if(input.verifyFirstVideo&&id===lecture.weeklyLectures[0].id)firstVideoVerified=videos>0
+    contentCount+=videos
     onStage('VERIFY_MATERIAL')
     contentCount+=await verifyCollection(page,url,'자료','material',input)
   }
@@ -386,7 +388,8 @@ async function applyAndVerify(page,input,lecture,onStage=()=>{},authenticated=as
   onStage('VERIFY_LIBRARY')
   contentCount+=await verifyLibrary(page,participants,input,onStage)
   if(!contentCount)fail()
-  return {verified:true,lectureId:input.lectureId,studentId:input.studentId,weeklyLectureIds:input.weeklyLectureIds}
+  return {verified:true,lectureId:input.lectureId,studentId:input.studentId,weeklyLectureIds:input.weeklyLectureIds,
+    ...(input.verifyFirstVideo?{firstVideoVerified}:{})}
 }
 
 // A missing row is proof only after the loaded roster explicitly reports zero
@@ -612,9 +615,12 @@ function browserAccessProvider(env,api,{launch,chromium,onStage=()=>{},sessions,
           if(matches.length!==1||!matches[0].opened||!matches[0].weeklyLectures?.length)fail()
         }
       }else if(!refreshOnly&&!tagOnly){
-        const matches=(await step(()=>api.lectures())).filter(item=>item.id===input.lectureId)
+        const matches=(await step(()=>input.verifyFirstVideo?api.lectures([input.lectureId]):api.lectures()))
+          .filter(item=>item.id===input.lectureId)
         if(matches.length!==1)fail()
         lecture=matches[0]
+        const lessonIds=lecture.weeklyLectures.map(week=>week.id)
+        if(new Set(lessonIds).size!==lessonIds.length)fail()
         const names=lecture.weeklyLectures.map(week=>week.name.replace(/\s+/g,' ').trim())
         if(!lecture.opened||!names.length||names.some(name=>!name.trim()||name==='전체 선택'))fail()
         if(input.firstOnly){
