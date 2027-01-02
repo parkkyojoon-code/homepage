@@ -7,6 +7,16 @@ const refreshChecks = new Set(['NAVIGATION','LOGIN_REQUIRED','REDIRECT','HTTP_40
 function sessionCheckpoint(error) {
   return error?.stage==='SESSION_REFRESH' && refreshChecks.has(error.checkpoint) ? error.checkpoint : undefined
 }
+const adminPaths=new Set(['/crm/admin','/crm/admin/ta-list/info'])
+function academyPath(value,path){
+  if(typeof value!=='string'||!value||!['/crm/lectures','/crm/admin'].includes(path))return false
+  try{
+    const url=new URL(value,ORIGIN+'/crm/lectures')
+    if(url.origin!==ORIGIN||url.username||url.password)return false
+    const route=url.pathname.replace(/\/$/,'')
+    return path==='/crm/admin'?adminPaths.has(route):route===path
+  }catch{return false}
+}
 const ACCESS_LABELS = ['차시 내 자료에 접근 권한 부여','차시 내 영상에 접근 권한 부여','강의 자료에 접근 권한 부여']
 const fail = () => { throw Error('CONTENT_ACCESS_UNCONFIRMED') }
 const phone = value => String(value ?? '').replace(/[\s-]/g,'')
@@ -540,13 +550,13 @@ function browserAccessProvider(env,api,{launch,chromium,onStage=()=>{},sessions,
           const admin=page.getByRole('link',{name:'관리자',exact:true})
           await step(()=>admin.waitFor({state:'visible'}))
           checkpoint='ADMIN_HREF'
-          if(await step(()=>admin.getAttribute('href'))!=='/crm/admin')fail()
-          if(page.url()!==target){checkpoint='REDIRECT';fail()}
+          if(!academyPath(await step(()=>admin.getAttribute('href')),'/crm/admin'))fail()
+          if(!academyPath(page.url(),'/crm/lectures')){checkpoint='REDIRECT';fail()}
         }catch{
           try{
             if(await step(()=>page.locator('input[type=password]:visible').count()))checkpoint='LOGIN_REQUIRED'
             else if(rejected)checkpoint=rejected
-            else if(page.url()!==target && checkpoint!=='NAVIGATION')checkpoint='REDIRECT'
+            else if(!academyPath(page.url(),'/crm/lectures') && checkpoint!=='NAVIGATION')checkpoint='REDIRECT'
           }catch{}
           fail()
         }
@@ -640,4 +650,4 @@ function browserAccessProvider(env,api,{launch,chromium,onStage=()=>{},sessions,
     ensureFirstLessonAccess:input=>run({...input,firstOnly:true,weeklyLectureIds:[input.weeklyLectureId]}),
     refreshSession:(lectureId,options={})=>run({lectureId,exerciseExpiredAccess:options.exerciseExpiredAccess===true},true)}
 }
-module.exports={browserAccessProvider,applyAndVerify,inspectRosterOwnership,verifyFile,verifyCollection,verifyLibrary,storageState,exactStudentRow,ACCESS_LABELS,sessionCheckpoint}
+module.exports={browserAccessProvider,applyAndVerify,inspectRosterOwnership,verifyFile,verifyCollection,verifyLibrary,storageState,exactStudentRow,ACCESS_LABELS,sessionCheckpoint,academyPath}
