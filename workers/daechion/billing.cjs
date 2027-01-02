@@ -313,13 +313,17 @@ async function main({ argv = process.argv.slice(2), env = process.env, makeRunti
     try{
       do{
         if(stopping)break
-        let refreshed=false, failureStage
+        let refreshed=false, failureStage, checkpoint
         let restartRequired=false
         try{const result=await service.maintainSession();refreshed=result?.refreshed===true;restartRequired=fatalBrowser(result)}
-        catch(error){failureStage=sessionFailureStage(error);restartRequired=fatalBrowser(error)}
+        catch(error){
+          failureStage=sessionFailureStage(error)
+          if(failureStage==='SESSION_REFRESH')checkpoint=require('./browser/provider.cjs').sessionCheckpoint(error)
+          restartRequired=fatalBrowser(error)
+        }
         if(restartRequired){write({sessionMaintenance:true,browserRestartRequired:true,code:BROWSER_RESTART_REQUIRED,sending:false});throw restartError()}
         const diagnostics=env.DAECHION_DIAGNOSTICS_SHEETS_ENABLED==='true'?await service.syncDiagnostics():undefined
-        write({sessionMaintenance:true,refreshed,sending:false,...(failureStage?{failureStage}:{}),...(diagnostics?{diagnostics}:{})})
+        write({sessionMaintenance:true,refreshed,sending:false,...(failureStage?{failureStage}:{}),...(checkpoint?{checkpoint}:{}),...(diagnostics?{diagnostics}:{})})
         if(argv.includes('--once')||stopping)break
         try{await wait(refreshed?900000:60000,{signal:controller.signal})}catch{if(!stopping)throw Error('SESSION_MAINTENANCE_WAIT_FAILED')}
       }while(!stopping)

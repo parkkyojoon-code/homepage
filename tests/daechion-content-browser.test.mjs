@@ -40,6 +40,35 @@ function refreshFixture(overrides={}){
   return {page,context,browser:{newContext:async()=>context,close:async()=>{},...overrides.browser}}
 }
 
+test('refresh checkpoints distinguish login, page, server and storage failures without exposing page content',async()=>{
+  const safe=provider.sessionCheckpoint
+  for(const checkpoint of ['LOGIN_REQUIRED','REDIRECT','HTTP_401','HTTP_403','HTTP_5XX','LECTURE_HEADING','LECTURE_TAB','ADMIN_LINK','ADMIN_HREF','SESSION_SAVE']){
+    let saves=0
+    const fixture=refreshFixture({page:{
+      on(event,listener){
+        assert.equal(event,'response')
+        const status={HTTP_401:401,HTTP_403:403,HTTP_5XX:503}[checkpoint]??200
+        listener({url:()=>'https://api.daechion.com/private',status:()=>status})
+      },
+      locator:()=>({count:async()=>Number(checkpoint==='LOGIN_REQUIRED')}),
+      getByRole(role){
+        return {waitFor:async()=>{
+          if(({heading:'LECTURE_HEADING',tab:'LECTURE_TAB',link:'ADMIN_LINK'})[role]===checkpoint||
+            (role==='heading'&&(checkpoint.startsWith('HTTP')||checkpoint==='LOGIN_REQUIRED')))throw Error('private')
+        },getAttribute:async()=>checkpoint==='ADMIN_HREF'?'/private':'/crm/admin'}
+      },
+      ...(checkpoint==='REDIRECT'?{url:()=> 'https://parkkyojoon.daechion.com/private'}:{}),
+    }})
+    const sessions={run:work=>work({signal:new AbortController().signal,state:env.DAECHION_BROWSER_STORAGE_STATE,
+      assert:async()=>{},save:async()=>{saves++;throw Error('private')}})}
+    const access=provider.browserAccessProvider(env,api,{sessions,launch:async()=>fixture.browser})
+    await assert.rejects(access.refreshSession(),e=>safe(e)===checkpoint&&!JSON.stringify(e).includes('private'))
+    assert.equal(saves,Number(checkpoint==='SESSION_SAVE'))
+  }
+  assert.equal(safe({stage:'SESSION_REFRESH',checkpoint:'private'}),undefined)
+  assert.equal(safe({stage:'BROWSER_CONTEXT',checkpoint:'ADMIN_LINK'}),undefined)
+})
+
 test('the whole browser lifetime bounds hung lease/API checks, launch, context, routing, page creation, refresh and save',
   {timeout:5000},async()=>{
   for(const at of ['acquire','lease','api','launch','context','route','page','refresh','save','release']){

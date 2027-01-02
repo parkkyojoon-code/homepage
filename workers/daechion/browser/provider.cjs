@@ -1,6 +1,12 @@
 // Runs only inside the optional browser worker image, never in the web server.
 // Replays the observed administrator UI. No private HTTP endpoints or deletion.
 const ORIGIN = 'https://parkkyojoon.daechion.com'
+// Keep the public incident code stable. Only these local labels can reach a worker log.
+const refreshChecks = new Set(['NAVIGATION','LOGIN_REQUIRED','REDIRECT','HTTP_401','HTTP_403','HTTP_5XX',
+  'LECTURE_HEADING','LECTURE_TAB','ADMIN_LINK','ADMIN_HREF','TOKEN_EXPIRY','SESSION_SAVE'])
+function sessionCheckpoint(error) {
+  return error?.stage==='SESSION_REFRESH' && refreshChecks.has(error.checkpoint) ? error.checkpoint : undefined
+}
 const ACCESS_LABELS = ['차시 내 자료에 접근 권한 부여','차시 내 영상에 접근 권한 부여','강의 자료에 접근 권한 부여']
 const fail = () => { throw Error('CONTENT_ACCESS_UNCONFIRMED') }
 const phone = value => String(value ?? '').replace(/[\s-]/g,'')
@@ -400,7 +406,7 @@ function browserAccessProvider(env,api,{launch,chromium,onStage=()=>{},sessions,
     }
   }
   async function execute(input,lease,scope,refreshOnly=false,ownershipOnly=false){
-    let browser,server,context,finished=false,closeBrowser,closeServer,killServer
+    let browser,server,context,finished=false,closeBrowser,closeServer,killServer,checkpoint
     const report=scope.report
     const step=scope.step
     const requestClose=()=>{
@@ -513,17 +519,43 @@ function browserAccessProvider(env,api,{launch,chromium,onStage=()=>{},sessions,
         // Authentication is academy-wide. Deleted courses, empty catalogs and
         // roster changes must never make a valid administrator session fail.
         const target=`${ORIGIN}/crm/lectures`
-        await step(()=>page.goto(target))
-        await step(()=>page.getByRole('heading',{name:'강의 관리',exact:true}).waitFor({state:'visible'}))
-        await step(()=>page.getByRole('tab',{name:'강의 목록',exact:true}).waitFor({state:'visible'}))
-        const admin=page.getByRole('link',{name:'관리자',exact:true})
-        await step(()=>admin.waitFor({state:'visible'}))
-        if(await step(()=>admin.getAttribute('href'))!=='/crm/admin')fail()
-        if(page.url()!==target)fail()
+        let rejected
+        checkpoint='NAVIGATION'
+        // Never retain a response, URL, screenshot, account identifier or page text.
+        page.on?.('response',response=>{
+          try{
+            if(![ORIGIN,'https://api.daechion.com'].includes(new URL(response.url()).origin))return
+            const status=response.status()
+            if(status===401 || status===403)rejected=status===401?'HTTP_401':'HTTP_403'
+            else if(status>=500 && !rejected)rejected='HTTP_5XX'
+          }catch{}
+        })
+        try{
+          await step(()=>page.goto(target))
+          checkpoint='LECTURE_HEADING'
+          await step(()=>page.getByRole('heading',{name:'강의 관리',exact:true}).waitFor({state:'visible'}))
+          checkpoint='LECTURE_TAB'
+          await step(()=>page.getByRole('tab',{name:'강의 목록',exact:true}).waitFor({state:'visible'}))
+          checkpoint='ADMIN_LINK'
+          const admin=page.getByRole('link',{name:'관리자',exact:true})
+          await step(()=>admin.waitFor({state:'visible'}))
+          checkpoint='ADMIN_HREF'
+          if(await step(()=>admin.getAttribute('href'))!=='/crm/admin')fail()
+          if(page.url()!==target){checkpoint='REDIRECT';fail()}
+        }catch{
+          try{
+            if(await step(()=>page.locator('input[type=password]:visible').count()))checkpoint='LOGIN_REQUIRED'
+            else if(rejected)checkpoint=rejected
+            else if(page.url()!==target && checkpoint!=='NAVIGATION')checkpoint='REDIRECT'
+          }catch{}
+          fail()
+        }
         if(input.exerciseExpiredAccess){
+          checkpoint='TOKEN_EXPIRY'
           const expiry=require('./token-state.cjs').accessExpiry(JSON.stringify(await step(()=>context.storageState())))
           if(!expiry||expiry<=Date.now()/1000+30)fail()
         }
+        checkpoint='SESSION_SAVE'
         await authenticated()
         return {refreshed:true,...(input.exerciseExpiredAccess?{expiredAccessExercised:true}:{})}
       }
@@ -569,7 +601,11 @@ function browserAccessProvider(env,api,{launch,chromium,onStage=()=>{},sessions,
       const result=await step(()=>applyAndVerify(page,guardedInput,lecture,report,authenticated))
       await authenticated()
       return result
-    } catch {throw scope.error()}
+    } catch {
+      const error=scope.error()
+      if(refreshOnly&&refreshChecks.has(checkpoint))error.checkpoint=checkpoint
+      throw error
+    }
     finally{
       scope.stop()
       if(!await cleanup()){
@@ -604,4 +640,4 @@ function browserAccessProvider(env,api,{launch,chromium,onStage=()=>{},sessions,
     ensureFirstLessonAccess:input=>run({...input,firstOnly:true,weeklyLectureIds:[input.weeklyLectureId]}),
     refreshSession:(lectureId,options={})=>run({lectureId,exerciseExpiredAccess:options.exerciseExpiredAccess===true},true)}
 }
-module.exports={browserAccessProvider,applyAndVerify,inspectRosterOwnership,verifyFile,verifyCollection,verifyLibrary,storageState,exactStudentRow,ACCESS_LABELS}
+module.exports={browserAccessProvider,applyAndVerify,inspectRosterOwnership,verifyFile,verifyCollection,verifyLibrary,storageState,exactStudentRow,ACCESS_LABELS,sessionCheckpoint}
