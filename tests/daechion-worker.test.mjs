@@ -52,12 +52,14 @@ test('session refresh failures are distinguished from business failures, redacte
 })
 
 test('session-only diagnostics expose only approved stage codes and never start financial work',async()=>{
-  for(const stage of ['SESSION_REFRESH','private cookie']){
+  for(const [stage,checkpoint] of [['SESSION_REFRESH'],['SESSION_REFRESH','LOGIN_REQUIRED'],
+    ['SESSION_REFRESH','private value'],['private cookie','LOGIN_REQUIRED']]){
     const output=[]
     await worker.main({argv:['--session-only','--once'],env:{DAECHION_BILLING_WORKER_ENABLED:'true',DAECHION_SESSION_MAINTENANCE_ENABLED:'true'},
-      makeRuntime:()=>({check:async()=>{},maintainSession:async()=>{throw Object.assign(Error('private key'),{stage})},
+      makeRuntime:()=>({check:async()=>{},maintainSession:async()=>{throw Object.assign(Error('private key'),{stage,checkpoint})},
         cycle:async()=>{throw Error('must not start')}}),write:value=>output.push(value)})
-    assert.deepEqual(output,[{sessionMaintenance:true,refreshed:false,sending:false,...(stage==='SESSION_REFRESH'?{failureStage:stage}:{})}])
+    assert.deepEqual(output,[{sessionMaintenance:true,refreshed:false,sending:false,...(stage==='SESSION_REFRESH'?{failureStage:stage}:{}),
+      ...(stage==='SESSION_REFRESH'&&checkpoint==='LOGIN_REQUIRED'?{checkpoint}:{})}])
     assert.equal(JSON.stringify(output).includes('private'),false)
   }
 })
