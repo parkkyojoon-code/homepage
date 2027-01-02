@@ -34,10 +34,17 @@ async function probe(env){
     rejectUnauthorized:false,signal:AbortSignal.timeout(8000)})
   try{
     await once(socket,'secureConnect')
-    const pin=socket.getPeerCertificate()?.fingerprint256?.replaceAll(':','')
+    const peer=socket.getPeerCertificate(true)
+    const pin=peer?.fingerprint256?.replaceAll(':','')
     if(socket.alpnProtocol!=='postgresql'||!/^[A-F0-9]{64}$/.test(pin||''))throw Error('LINK_PAID_TLS')
     if(mode(env)==='paid' && pin!==env.REGULAR27_LINK_DB_PIN)throw Error('LINK_PAID_TLS_CHANGED')
-    require('node:fs').writeFileSync('/tmp/operon-qa-root.pem',socket.getPeerX509Certificate().toString(),{mode:0o600})
+    // The template sends its own CA after its leaf. Trust that chain only
+    // after matching the pinned leaf for the dedicated database.
+    let root=peer
+    for(let n=0;n<5 && root.issuerCertificate && root.issuerCertificate!==root;n++)root=root.issuerCertificate
+    const ca=new (require('node:crypto').X509Certificate)(root.raw)
+    if(!ca.ca)throw Error('LINK_PAID_CA')
+    require('node:fs').writeFileSync('/tmp/operon-qa-root.pem',ca.toString(),{mode:0o600})
     console.log('LINK_CHECK_DB_CERT '+pin)
   }finally{socket.destroy()}
 }
