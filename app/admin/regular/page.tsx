@@ -8,6 +8,7 @@ import type { DiscordView } from '@/lib/regular/discord-contract'
 import { watchVisibleStatus } from '@/lib/regular/visible-status'
 
 import RegistrationFields from './RegistrationFields'
+import AlertSettingsPanel from './AlertSettingsPanel'
 import AccessChoice from './AccessChoice'
 import { accessScope } from './quick-registration'
 import EditRegistration from './EditRegistration'
@@ -19,9 +20,12 @@ interface ClassOption {
 }
 
 const lmsStatus = { pending: '처리 대기', running: '처리 중', review: '확인 필요', done: '등록 완료', manual: '계정 확인 완료 · 권한 수동 설정' }
+const tagStatus = { pending: '대기', running: '처리 중', review: '확인 필요', done: '적용 완료' }
 
 interface LmsProgress {
   status: keyof typeof lmsStatus
+  tagState?: keyof typeof tagStatus
+  tagName?: string | null
   manualAccess?: boolean
   issue: string | null
   completed: number
@@ -93,7 +97,7 @@ interface Registration {
 
 const registrationFilters: Record<string, (row: Registration) => boolean> = {
   '전체': () => true,
-  '확인 필요': row => row.rosterState === 'review' || !!row.rosterDelayed || row.lms?.status === 'review' ||
+  '확인 필요': row => row.rosterState === 'review' || !!row.rosterDelayed || row.lms?.status === 'review' || row.lms?.tagState === 'review' ||
     ['review', 'expired', 'invite_expired'].includes(row.discord?.status ?? '') ||
     row.recovery?.status === 'review' ||
     row.card?.status === 'review' || row.card?.shipping === 'incomplete' || !!row.card?.issue || row.welcome?.status === 'review',
@@ -273,7 +277,7 @@ export default function RegularAdminPage() {
   const paidCount = bills.filter(bill => bill.status === 'paid').length
   const billingVisible = billingOpen ?? reviews.length > 0
   const delayedRosters = board?.registrations.filter(row => row.rosterDelayed).length ?? 0
-  const lmsReviews = board?.registrations.filter(row => row.lms?.status === 'review').length ?? 0
+  const lmsReviews = board?.registrations.filter(row => row.lms?.status === 'review' || row.lms?.tagState === 'review').length ?? 0
   const discordReviews = board?.registrations.filter(row => row.discord?.status === 'review').length ?? 0
   const [filter, setFilter] = useState('전체')
   const visible = board?.registrations.filter(registrationFilters[filter]) ?? []
@@ -471,6 +475,7 @@ export default function RegularAdminPage() {
       </p>}
       {loadError && <p role="alert">{loadError}{board && ' 이전 목록을 표시하고 있습니다.'}</p>}
       {!board && !loadError && <p role="status">수업과 등록 내역을 불러오는 중입니다.</p>}
+      <AlertSettingsPanel />
       {board && <>
         {board.billing && <section aria-labelledby="billing-title" className="billing">
           <h2 id="billing-title">
@@ -631,6 +636,9 @@ export default function RegularAdminPage() {
                       {item.rosterDelayed ? `${monthLabel(item.month)} 명단 반영 지연 · 월별 탭과 자동 반영 작업을 확인해 주세요.` : `시트 ${sheetStatus[item.rosterState]}`}
                     </p>
                     {item.lms && <p data-lms={item.lms.status}>{lmsSummary(item.lms)}</p>}
+                    {item.lms?.tagState && <p data-lms={item.lms.tagState}>
+                      태그 {tagStatus[item.lms.tagState]}{item.lms.tagName && ' · ' + item.lms.tagName}
+                    </p>}
                     {item.discord && <p data-discord={item.discord.status}>디스코드 {discordStatus[item.discord.status]}</p>}
                     {item.recovery?.paused && <p data-discord="expired">디스코드 연결 중지됨</p>}
                   </div>
@@ -651,6 +659,9 @@ export default function RegularAdminPage() {
                     </button>}
                   </div>
                   {item.lms?.issue && <p className="issue" data-lms={item.lms.status}>대치온 · {item.lms.issue}</p>}
+                  {item.lms?.tagState === 'review' && <p className="issue" data-lms="review">
+                    대치온 학생 목록에서 학생 번호와 태그를 대조한 뒤 누락된 태그만 추가해 주세요.
+                  </p>}
                   {item.discord?.status === 'invite_expired' && <p className="issue">학생에게 연결 화면의 ‘입장 확인’을 눌러 가입 여부와 새 초대를 확인하도록 안내해 주세요.</p>}
                   {item.discord?.issue && <p className="issue" data-discord={item.discord.status}>디스코드 · {item.discord.issue}</p>}
                   {item.card?.issue && <p className="issue">학생카드 · {item.card.issue}</p>}

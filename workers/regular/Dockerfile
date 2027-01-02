@@ -18,7 +18,7 @@ COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/.regular-build ./.regular-build
 COPY workers/daechion/browser/provider.cjs workers/daechion/browser/session-store.cjs workers/daechion/browser/token-state.cjs ./workers/daechion/browser/
 COPY db/regular ./db/regular
-COPY db/regular-ops/product-roles.sql ./db/regular-ops/
+COPY db/regular-ops/product-roles.sql db/regular-ops/alert-candidates.sql db/regular-ops/alert-roles.sql ./db/regular-ops/
 COPY scripts/regular.cjs scripts/regular-billing.cjs scripts/regular-lms.cjs scripts/regular-discord.cjs scripts/regular-followup.cjs scripts/regular-roster-access.cjs scripts/regular-live.cjs ./scripts/
 USER node
 # The default command requires REGULAR27_DATABASE_NAME and never starts a loop.

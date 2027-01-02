@@ -5,7 +5,7 @@ import {billingBoard, confirmRegistration, decidePayment} from './payment'
 export {readReceiptStatus} from './payment'
 import {automationTransaction as transaction} from '../daechion/automation-store'
 import {isExtraProductId, isRegularProductId, operonId} from './public'
-import {enqueueLms, lmsIssues} from './lms-store'
+import {enqueueLms, lmsIssues, regularStudentTag} from './lms-store'
 import {
   confirmWeb, parseOnsite, parseOffer, parseWeb, quoteWeb, RegularPolicyError,
   type RegularStudent, type RegularSection, type RegularOffer,
@@ -44,6 +44,9 @@ const summary = `SELECT r.id, r.student_key AS "studentKey", s.name AS "studentN
   r.class_label AS "classLabel", r.source,
   (r.paid_amount IS NOT NULL OR coalesce(r.evidence->>'kind'='external',false)) AS paid,
   j.state AS "rosterState", (to_jsonb(l)->>'manual_access'='true') AS manual_access,
+  to_jsonb(l)->>'tag_state' AS tag_state,r.section AS tag_section,
+  (to_jsonb(l)->>'tag_state' IN ('pending','running') AND
+    (to_jsonb(l)->>'tag_updated_at')::timestamptz<=now()-interval '10 minutes') AS tag_delayed,
   (j.state='pending' AND (j.next_try<=now()-interval '15 minutes' OR j.attempts>=5)) AS "rosterDelayed",
   CASE WHEN l.registration_id IS NOT NULL THEN (SELECT jsonb_build_object(
     'status',l.state,'issue',l.issue,'studentId',l.student_id::text,
@@ -53,10 +56,13 @@ const summary = `SELECT r.id, r.student_key AS "studentKey", s.name AS "studentN
   JOIN regular27.roster_jobs j ON j.registration_id=r.id
   LEFT JOIN regular27.lms_jobs l ON l.registration_id=r.id WHERE r.state='confirmed'`
 
-function displayRegistration({lms,manual_access,...row}:Record<string,unknown>) {
+function displayRegistration({lms,manual_access,tag_state,tag_section,tag_delayed,...row}:Record<string,unknown>) {
   if (!lms) return row
   const info=lms as {issue:keyof typeof lmsIssues|null}
-  return {...row,lms:{...info,...(manual_access===true && {manualAccess:true}),issue:info.issue ? lmsIssues[info.issue] : null}}
+  return {...row,lms:{...info,...(manual_access===true && {manualAccess:true}),
+    ...(tag_state && typeof tag_state==='string' ? {
+      tagState:tag_delayed===true?'review':tag_state,tagName:regularStudentTag(tag_section),
+    } : {}),issue:info.issue ? lmsIssues[info.issue] : null}}
 }
 
 function staffEnabled(offer:RegularOffer,allowHiddenStaff:boolean) {

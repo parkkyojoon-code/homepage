@@ -35,6 +35,9 @@ const originalCopy = structuredClone(records.get(original))
 const lectures = [{id:'10',name:'정규반 검수',opened:true,lessons:[{id:'12',name:'첫 차시'}]}]
 const requests = []
 const errors = []
+const alerts = {version:randomUUID(),registrationPhone:'',errorPhone:'',registrationReady:true,
+  errorReady:false,workerStatus:'active',reviewCount:0}
+const alertChanges = []
 let browser
 try {
   let ready = false
@@ -56,6 +59,16 @@ try {
     const path=url.pathname
     if(!path.startsWith('/api/'))return req.method()==='GET'?route.continue():route.abort()
     const json=(data,status=200)=>route.fulfill({status,json:data})
+    if(path==='/api/admin/regular')return json({classes:[],registrations:[],billing:[]})
+    if(path==='/api/admin/regular/alerts'){
+      if(req.method()==='PUT'){
+        const draft=req.postDataJSON()
+        if(draft.version!==alerts.version)return json({error:'설정을 다시 확인해 주세요.'},409)
+        alertChanges.push(draft)
+        Object.assign(alerts,draft,{version:randomUUID()})
+      }
+      return json(alerts)
+    }
     const id=url.searchParams.get('productId')??original
     if(req.method()!=='GET')requests.push({path,id,method:req.method()})
     if(path==='/api/admin/classes' && req.method()==='GET')
@@ -158,8 +171,36 @@ try {
   assert.ok(requests.every(r=>r.id===id))
   assert.deepEqual(requests.map(r=>r.method),['POST','PUT','POST','PUT','PATCH'])
   assert.deepEqual(records.get(original),originalCopy)
+  await list()
+  await page.getByRole('link',{name:'운영 알림톡 설정'}).click()
+  const manager=input('실장님 · 신규 등록 완료 수신 번호')
+  const owner=input('원장님 · 자동 처리 오류 수신 번호')
+  const apply=button('알림 설정 저장')
+  await manager.fill('01000000001')
+  await owner.fill('01000000002')
+  await apply.click()
+  await page.getByText('등록 켜짐',{exact:true}).waitFor()
+  await page.getByText('오류 템플릿 대기',{exact:true}).waitFor()
+  assert.ok(await fits(),'mobile alert settings overflow')
+  await manager.fill('')
+  await apply.click()
+  await page.getByText('등록 꺼짐',{exact:true}).waitFor()
+  assert.equal((await owner.inputValue()).replaceAll('-',''),'01000000002')
+  alerts.version=randomUUID()
+  alerts.workerStatus='stale'
+  alerts.reviewCount=1
+  await owner.fill('')
+  await apply.click()
+  await button('다시 불러오기').click()
+  await page.getByText(/3분 넘게/).waitFor()
+  await page.getByText(/운영 알림톡 1건/).waitFor()
+  assert.ok(await apply.isDisabled())
+  assert.equal(await owner.inputValue(),'')
+  await button('최신 설정으로 되돌리기').click()
+  assert.equal((await owner.inputValue()).replaceAll('-',''),'01000000002')
+  assert.equal(alertChanges.length,2)
   assert.deepEqual(errors,[])
-  console.log('정규반 수업 관리 검수 통과 · 원본 보존, 새 상품과 이미지, 공개와 비공개, 모바일, 단과 분리')
+  console.log('정규반 수업 관리 검수 통과 · 원본 보존, 새 상품과 이미지, 공개와 비공개, 모바일, 단과 분리, 운영 알림 설정')
 } finally {
   if(browser)await browser.close()
   if(child.exitCode===null){const stopped=once(child,'exit');child.kill();await stopped}

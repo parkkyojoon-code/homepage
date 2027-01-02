@@ -16,6 +16,7 @@ COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/.regular-build ./.regular-build
 COPY scripts/regular-discord.cjs scripts/regular-discord-setup.cjs scripts/regular-operon-draft.cjs ./scripts/
 COPY db/regular ./db/regular
+COPY db/regular-ops/alert-candidates.sql ./db/regular-ops/
 USER node
 # Default to a single read-only Discord check, even without a database.
 CMD ["node", "scripts/regular-discord.cjs", "inspect"]

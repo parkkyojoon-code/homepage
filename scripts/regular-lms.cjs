@@ -77,10 +77,14 @@ async function run(args, env, deps = {}) {
   // owns its own connection; no transaction is held open during browser/network I/O.
   const sessions = browserSessionStore(env,checked)
   const access = (deps.makeAccess ?? browserAccessProvider)(env,api,{sessions,chromium:deps.chromium})
-  const ports = {tenantId:cfg.tenantId,api,access,payment:{accountId,read}}
+  const ports = {tenantId:cfg.tenantId,api,access,payment:{accountId,read},tagsEnabled:env.REGULAR27_LMS_TAGS_ENABLED==='true'}
   const ready = await checked(async (db,imported) => {
     await db.query('SELECT phase,account,bill_id,paid_at FROM regular27.bills LIMIT 0')
     await db.query('SELECT registration_id,state,manual_access FROM regular27.lms_jobs LIMIT 0')
+    if (ports.tagsEnabled) {
+      if (typeof access.ensureRegularTag!=='function') throw Error('LMS_CONFIGURATION_REQUIRED')
+      await db.query('SELECT tag_state,tag_updated_at FROM regular27.lms_jobs LIMIT 0')
+    }
     await db.query('SELECT registration_id,lecture_id,state FROM regular27.lms_grants LIMIT 0')
     await db.query('SELECT tenant_id,seed_fingerprint,state_ciphertext,revision,updated_at FROM daechion_automation.browser_sessions LIMIT 0')
     return imported

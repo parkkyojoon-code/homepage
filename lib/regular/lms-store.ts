@@ -1,6 +1,16 @@
 import type { LedgerClient } from '../daechion/ledger'
 import { sectionSchema } from './policy'
 
+// A product label, classId or schedule can contain another campus name. Only
+// use the mode and campus pinned to this confirmation, never a substring.
+export function regularStudentTag(raw:unknown) {
+  const parsed=sectionSchema.safeParse(raw)
+  if (!parsed.success || !parsed.data.enabled) return null
+  if (parsed.data.mode==='online') return '수리논술 온라인'
+  const {campus}=parsed.data
+  return ['일산','대치','송도','부산'].includes(campus) ? '수리논술 '+campus : null
+}
+
 // Match the lesson picker in workers/daechion/browser/provider.cjs before
 // allowing publication or writing an enrollment through the full-course API.
 export function canSelectLessons(lessons:readonly {name:string}[],firstOnly:boolean) {

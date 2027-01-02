@@ -11,7 +11,7 @@ const {discordBot}=require('../.regular-build/lib/regular/discord-rest.js')
 const {readOperon}=require('../.regular-build/lib/regular/operon.js')
 const {saveInitialDraft,addDraftCampus,readDraft,summary}=require('./regular-operon-draft.cjs')
 
-const migrations=['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits','008_manual_lms','009_external_paid','010_products']
+const migrations=['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits','008_manual_lms','009_external_paid','010_products','011_operational_alerts']
 const role='regular27_discord'
 const safe=new Set(['INVALID_TARGET','UNSAFE_SETUP','EXISTING_SCHEMA_OR_ROLE','INVALID_INITIAL_ROSTER',
   'DRAFT_MAPPING','DRAFT_NOT_EMPTY_OR_NOT_READY','DRAFT_MISMATCH','INVALID_DRAFT','DRAFT_EXPIRED','DRAFT_CAMPUS_EXISTS',
@@ -31,6 +31,7 @@ async function install(db,entries,target,password) {
     guard(!state.present&&!state.taken,'EXISTING_SCHEMA_OR_ROLE')
     for(const file of migrations)
       await db.query(readFileSync(path.resolve(__dirname,'../db/regular',file+'.sql'),'utf8'))
+    await db.query(readFileSync(path.resolve(__dirname,'../db/regular-ops/alert-candidates.sql'),'utf8'))
     const result=await insertJanuary(db,entries,target)
     // Keep the login secret out of SQL text, process arguments and reports.
     await db.query("SELECT set_config('regular27.init_password',$1,true) IS NOT NULL AS configured",[password])

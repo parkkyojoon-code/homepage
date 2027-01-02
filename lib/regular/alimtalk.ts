@@ -71,26 +71,38 @@ export function solapiAlimtalkProvider(settings:z.input<typeof config> & {fetche
       if (!parsed.success || parsed.data.origin!==origin) return {accepted:false}
       if (parsed.data.kind!=='reissue' && parsed.data.notionUrl!==checked.data.notionUrl) return {accepted:false}
       const {receiptId,phone,kind}=parsed.data
-        const fields=variables(parsed.data)
-        if(Object.entries(fields).some(([key,value])=>key.endsWith('주소}') && ('https://'+value).length>buttonLimit))
-          return {accepted:false}
-      const date=new Date().toISOString(),salt=randomBytes(16).toString('hex')
-      const signature=createHmac('sha256',apiSecret).update(date+salt).digest('hex')
-      const response=await request('https://api.solapi.com/messages/v4/send-many/detail',{
-        method:'POST',redirect:'error',signal:AbortSignal.timeout(15000),
-        headers:{'Content-Type':'application/json',
-          Authorization:`HMAC-SHA256 apiKey=${apiKey}, date=${date}, salt=${salt}, signature=${signature}`},
-        body:JSON.stringify({
-          messages:[{type:'ATA',to:phone,customFields:{pkjmathReceiptId:receiptId},
-            kakaoOptions:{pfId,templateId:templates[kind],disableSms:true,variables:fields}}],
-          showMessageList:true,allowDuplicates:false,strict:true,
-        }),
-      })
-      if (!response.ok) return {accepted:false}
-      const result=receipt.safeParse(await response.json())
-      const row=result.success && result.data.messageList[0]
-      if (!row || row.customFields.pkjmathReceiptId!==receiptId) return {accepted:false}
-      return {accepted:true,messageId:row.messageId}
+      const fields=variables(parsed.data)
+      if(Object.entries(fields).some(([key,value])=>key.endsWith('주소}') && ('https://'+value).length>buttonLimit))
+        return {accepted:false}
+      return await submitAlimtalk({apiKey,apiSecret,pfId,request},templates[kind],receiptId,phone,fields)
     } catch { return {accepted:false} }
   }}
+}
+
+export function solapiAuth({apiKey,apiSecret}:{apiKey:string;apiSecret:string}) {
+  const date=new Date().toISOString(),salt=randomBytes(16).toString('hex')
+  const signature=createHmac('sha256',apiSecret).update(date+salt).digest('hex')
+  return `HMAC-SHA256 apiKey=${apiKey}, date=${date}, salt=${salt}, signature=${signature}`
+}
+
+export async function submitAlimtalk(
+  settings:{apiKey:string;apiSecret:string;pfId:string;request:typeof fetch},
+  templateId:string,receiptId:string,phone:string,fields:Record<string,string>,
+) {
+  const {request,pfId}=settings
+  const response=await request('https://api.solapi.com/messages/v4/send-many/detail',{
+    method:'POST',redirect:'error',signal:AbortSignal.timeout(15000),
+    headers:{'Content-Type':'application/json',
+      Authorization:solapiAuth(settings)},
+    body:JSON.stringify({
+      messages:[{type:'ATA',to:phone,customFields:{pkjmathReceiptId:receiptId},
+        kakaoOptions:{pfId,templateId,disableSms:true,variables:fields}}],
+      showMessageList:true,allowDuplicates:false,strict:true,
+    }),
+  })
+  if (!response.ok) return {accepted:false}
+  const result=receipt.safeParse(await response.json())
+  const row=result.success && result.data.messageList[0]
+  if (!row || row.customFields.pkjmathReceiptId!==receiptId) return {accepted:false}
+  return {accepted:true,messageId:row.messageId}
 }

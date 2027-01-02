@@ -13,6 +13,7 @@ const updates={
   'migrate-welcome':'005_welcome.sql','migrate-recovery':'006_recovery.sql','migrate-admin-edits':'007_admin_edits.sql',
   'migrate-manual-lms':'008_manual_lms.sql','migrate-external-paid':'009_external_paid.sql',
   'migrate-products':'010_products.sql',
+  'migrate-alerts':'011_operational_alerts.sql',
 }
 
 // One operation per connection. A stop finishes the current Sheets write and
@@ -91,6 +92,10 @@ async function run(args,env,deps={}) {
         // service can list another course. A missing role rolls back 010.
         if(command==='migrate-products')
           await db.query(readFileSync(path.resolve(__dirname,'../db/regular-ops/product-roles.sql'),'utf8'))
+        if(command==='migrate-alerts'||command==='migrate')
+          await db.query(readFileSync(path.resolve(__dirname,'../db/regular-ops/alert-candidates.sql'),'utf8'))
+        if(command==='migrate-alerts')
+          await db.query(readFileSync(path.resolve(__dirname,'../db/regular-ops/alert-roles.sql'),'utf8'))
         // A fresh schema has no roster login. Only an explicit upgrade may
         // extend the previous worker's exact set of column permissions.
         if(command==='migrate-admin-edits')

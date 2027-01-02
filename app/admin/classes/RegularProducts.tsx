@@ -88,6 +88,7 @@ export default function RegularProducts() {
     <section className={styles.catalog} aria-label="정규반 목록">
       <div className={styles.heading}>
         <h2>프로세스1 · 정규반</h2>
+        <a className={styles.alerts} href="/admin/regular#alerts">운영 알림톡 설정</a>
         <button type="button" disabled={!!busyId || (!products && !error)} onClick={() => {
           setProducts(null)
           setError('')

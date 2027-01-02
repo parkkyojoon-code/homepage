@@ -23,6 +23,133 @@ const phone = value => String(value ?? '').replace(/[\s-]/g,'')
 const sameIds = (a,b) => Array.isArray(a)&&Array.isArray(b)&&JSON.stringify([...a].sort((x,y)=>x-y))===JSON.stringify([...b].sort((x,y)=>x-y))
 const uniqueIds = ids => Array.isArray(ids)&&ids.length>0&&ids.length<=20&&ids.every(id=>Number.isSafeInteger(id)&&id>0)&&new Set(ids).size===ids.length
 const formattedPhone = value => value.replace(/^(\d{3})(\d{4})(\d{4})$/,'$1-$2-$3')
+const regularTags = new Set(['수리논술 온라인','수리논술 일산','수리논술 대치','수리논술 송도','수리논술 부산'])
+const studentsPage=ORIGIN+'/crm/students/list'
+
+// Search by learner phone, then verify the academy's numeric student ID,
+// name and *student* phone column. Never match a parent or a namesake.
+async function regularTagRow(page,input,load=true){
+  const search=page.locator('input[placeholder="검색어 입력"]')
+  if(load){
+    await page.goto(studentsPage)
+    await search.fill(input.studentPhone)
+    await search.press('Enter')
+  }
+  const row=page.locator('tr[data-row-id="'+input.studentId+'"]')
+  await row.waitFor({state:'visible'})
+  await page.waitForLoadState('networkidle',{timeout:10000})
+  const cells=row.locator('td')
+  if(page.url().split(/[?#]/)[0]!==studentsPage||await page.locator('tr[data-row-id]').count()!==1||
+    phone(await search.inputValue())!==input.studentPhone||await cells.count()<6||
+    (await cells.nth(3).innerText()).normalize('NFC').trim()!==input.studentName.normalize('NFC').trim()||
+    phone(await cells.nth(5).innerText())!==input.studentPhone)fail()
+  return row
+}
+
+async function openRegularTagEditor(page,input){
+  const row=await regularTagRow(page,input)
+  const checkbox=row.locator('td').first().getByRole('checkbox')
+  if(await checkbox.count()!==1||await checkbox.isChecked())fail()
+  await checkbox.check()
+  const edit=page.getByRole('button',{name:'학생 정보 수정',exact:true})
+  await edit.waitFor({state:'visible'})
+  await regularTagRow(page,input,false)
+  if(!await checkbox.isChecked())fail()
+  await edit.click()
+  const dialog=page.getByRole('dialog').filter({hasText:'학생 정보 일괄 수정'})
+  await dialog.waitFor({state:'visible'})
+  await checkTagAddition(dialog)
+  return dialog
+}
+
+async function checkTagAddition(dialog,chosen=false){
+  // The editor also offers replacement and removal. Never select a different
+  // operation or rely on the remembered state of a previous bulk edit.
+  const text=(await dialog.innerText()).replace(/\s+/gu,'')
+  const selection=chosen?'1개선택됨':'태그선택'
+  if(!text.includes('선택된1명의태그에'+selection+'를추가합니다.')||
+    !await dialog.getByRole('button',{name:'태그',exact:true}).isVisible()||
+    !await dialog.getByRole('button',{name:'추가',exact:true}).isVisible())fail()
+}
+
+async function prepareRegularTag(page,input,report,authenticated){
+  if(!regularTags.has(input.tag)||!Number.isSafeInteger(input.studentId)||input.studentId<=0||
+    !/^01\d{9}$/.test(input.studentPhone)||!input.studentName?.trim())fail()
+  report('REGULAR_TAG_EDITOR')
+  const dialog=await openRegularTagEditor(page,input)
+  await authenticated()
+  report('REGULAR_TAG_PICKER')
+  await dialog.getByRole('button',{name:'태그 선택',exact:true}).click()
+  const option=page.getByText(input.tag,{exact:true}).filter({visible:true})
+  await option.waitFor({state:'visible'})
+  if(await option.count()!==1)fail()
+  await option.click()
+  if(await option.isVisible())await page.keyboard.press('Escape')
+  const confirm=dialog.getByRole('button',{name:/^확인(?:\s*Ctrl\+Enter)?$/})
+  await confirm.waitFor({state:'visible'})
+  await checkTagAddition(dialog,true)
+  if(!await confirm.isEnabled())fail()
+  return {dialog,confirm}
+}
+
+async function verifyRegularTag(page,input){
+  // Use the CRM's persisted tag filter on a fresh page, not the success toast
+  // or the state of the edit dialog. Apply one exact tag before searching.
+  await page.goto(studentsPage)
+  const search=page.locator('input[placeholder="검색어 입력"]')
+  await search.waitFor({state:'visible'})
+  if(await search.inputValue()!==''){
+    await search.fill('')
+    await search.press('Enter')
+  }
+  const open=async()=>{
+    await page.getByRole('button',{name:'필터',exact:true}).click()
+    await page.getByText('태그',{exact:true}).filter({visible:true}).click()
+  }
+  await open()
+  const list=page.getByRole('tooltip').filter({hasText:'하나라도 가지고 있으면 표시'})
+  const label=list.getByText(input.tag,{exact:true})
+  await label.waitFor({state:'visible'})
+  const checked=list.locator('input[type="checkbox"]:checked')
+  const target=label.locator('xpath=../..').locator('input[type="checkbox"]')
+  if(await target.count()!==1||await checked.count()!==0)fail()
+  await label.click()
+  await list.getByText('해제',{exact:true}).waitFor({state:'visible'})
+  await page.waitForLoadState('networkidle',{timeout:10000})
+  if(await checked.count()!==1||!await target.isChecked())fail()
+  // The filter covers the search input. Dismiss it on the header or the
+  // modal backdrop at the inert top-left edge of the academy page.
+  try{await page.locator('h1,h2,header').first().click({timeout:1000})}
+  catch{if(await list.isVisible())await page.mouse.click(4,4)}
+  await list.waitFor({state:'hidden'})
+  await search.fill(input.studentPhone)
+  await search.press('Enter')
+  await regularTagRow(page,input,false)
+  await open()
+  await list.getByText('해제',{exact:true}).waitFor({state:'visible'})
+  if(await checked.count()!==1||!await target.isChecked())fail()
+}
+
+// Diagnostics can inspect the exact one-person selection without obtaining the
+// submit control. The caller closes the isolated context without saving.
+async function previewRegularTag(page,input,report=()=>{}){
+  await prepareRegularTag(page,input,report,async()=>{})
+  return {ready:true}
+}
+
+async function applyRegularTag(page,input,report,authenticated){
+  const {dialog,confirm}=await prepareRegularTag(page,input,report,authenticated)
+  report('REGULAR_TAG_SUBMIT')
+  await input.beforeWrite()
+  const selected=await regularTagRow(page,input,false)
+  if(!await selected.locator('td').first().locator('input[type="checkbox"]').isChecked())fail()
+  await checkTagAddition(dialog,true)
+  await confirm.click()
+  await dialog.waitFor({state:'hidden'})
+  report('REGULAR_TAG_VERIFY')
+  await verifyRegularTag(page,input)
+  return {verified:true,studentId:input.studentId,tag:input.tag}
+}
 
 function storageState(value) {
   try {
@@ -415,7 +542,8 @@ function browserAccessProvider(env,api,{launch,chromium,onStage=()=>{},sessions,
       clear(){clearTimeout(workTimer);clearTimeout(lifetimeTimer)},
     }
   }
-  async function execute(input,lease,scope,refreshOnly=false,ownershipOnly=false){
+  async function execute(input,lease,scope,mode){
+    const refreshOnly=mode==='refresh',ownershipOnly=mode==='ownership',tagOnly=mode==='regular-tag'
     let browser,server,context,finished=false,closeBrowser,closeServer,killServer,checkpoint
     const report=scope.report
     const step=scope.step
@@ -462,10 +590,11 @@ function browserAccessProvider(env,api,{launch,chromium,onStage=()=>{},sessions,
       report('API_PREFLIGHT')
       if(ownershipOnly&&(!Array.isArray(input.lectureIds)||input.lectureIds.length<1||input.lectureIds.length>30||
         input.lectureIds.some(id=>!Number.isSafeInteger(id)||id<=0)||new Set(input.lectureIds).size!==input.lectureIds.length))fail()
-      if(!refreshOnly&&!ownershipOnly&&(!Number.isSafeInteger(input.lectureId)||input.lectureId<=0))fail()
+      if(tagOnly&&(env.REGULAR27_LMS_TAGS_ENABLED!=='true'||!regularTags.has(input.tag)||typeof input.beforeWrite!=='function'))fail()
+      if(!refreshOnly&&!ownershipOnly&&!tagOnly&&(!Number.isSafeInteger(input.lectureId)||input.lectureId<=0))fail()
       if(!refreshOnly&&(!Number.isSafeInteger(input.studentId)||input.studentId<=0||
         !/^01\d{9}$/.test(input.studentPhone)||!input.studentName?.trim()))fail()
-      if(!refreshOnly&&!ownershipOnly&&(!uniqueIds(input.weeklyLectureIds)||
+      if(!refreshOnly&&!ownershipOnly&&!tagOnly&&(!uniqueIds(input.weeklyLectureIds)||
         !/^01\d{9}$/.test(input.studentPhone)||!input.studentName?.trim()||typeof input.beforeWrite!=='function'))fail()
       if(String((await step(()=>api.me())).tenantId)!==env.DAECHION_TENANT_ID?.trim())fail()
       let initialProfile
@@ -482,7 +611,7 @@ function browserAccessProvider(env,api,{launch,chromium,onStage=()=>{},sessions,
           const matches=catalog.filter(item=>item.id===id)
           if(matches.length!==1||!matches[0].opened||!matches[0].weeklyLectures?.length)fail()
         }
-      }else if(!refreshOnly){
+      }else if(!refreshOnly&&!tagOnly){
         const matches=(await step(()=>api.lectures())).filter(item=>item.id===input.lectureId)
         if(matches.length!==1)fail()
         lecture=matches[0]
@@ -608,7 +737,8 @@ function browserAccessProvider(env,api,{launch,chromium,onStage=()=>{},sessions,
         await step(()=>lease.assert())
         await step(()=>input.beforeWrite())
       },recordEnrollment:()=>step(()=>input.recordEnrollment())}
-      const result=await step(()=>applyAndVerify(page,guardedInput,lecture,report,authenticated))
+      const result=await step(()=>tagOnly ? applyRegularTag(page,guardedInput,report,authenticated)
+        : applyAndVerify(page,guardedInput,lecture,report,authenticated))
       await authenticated()
       return result
     } catch {
@@ -630,24 +760,25 @@ function browserAccessProvider(env,api,{launch,chromium,onStage=()=>{},sessions,
       lease.signal.removeEventListener('abort',abort)
     }
   }
-  async function run(input,refreshOnly=false,ownershipOnly=false){
+  async function run(input,mode='grant'){
     if(quarantined)throw Object.assign(Error('CONTENT_ACCESS_UNCONFIRMED'),{stage:'BROWSER_CONTEXT',browserTerminationUnconfirmed:true})
-    const scope=operation(ownershipOnly?Math.min(operationTimeoutMs,60000):operationTimeoutMs)
+    const scope=operation(mode==='ownership'||mode==='regular-tag'?Math.min(operationTimeoutMs,60000):operationTimeoutMs)
     if(sessions){
-      try{return await Promise.race([Promise.resolve().then(()=>sessions.run(lease=>execute(input,lease,scope,refreshOnly,ownershipOnly))),scope.callerFailure])}
+      try{return await Promise.race([Promise.resolve().then(()=>sessions.run(lease=>execute(input,lease,scope,mode))),scope.callerFailure])}
       finally{scope.clear()}
     }
     // Isolated tests/local tooling only. Production injects durable sessions.
     if(memoryBusy){scope.clear();throw Error('CONTENT_SESSION_BUSY')}
     memoryBusy=true
-    const work=execute(input,{state:JSON.stringify(state),signal:new AbortController().signal,assert:async()=>{},save:async value=>{state=storageState(value)}},scope,refreshOnly,ownershipOnly)
+    const work=execute(input,{state:JSON.stringify(state),signal:new AbortController().signal,assert:async()=>{},save:async value=>{state=storageState(value)}},scope,mode)
       .finally(()=>{memoryBusy=false})
     try{return await Promise.race([work,scope.callerFailure])}
     finally{scope.clear()}
   }
   return {isAvailable:()=>!quarantined,ensureContentAccess:input=>run(input),
-    inspectOwnership:input=>run(input,false,true),
+    inspectOwnership:input=>run(input,'ownership'),
+    ...(env.REGULAR27_LMS_TAGS_ENABLED==='true'&&{ensureRegularTag:input=>run(input,'regular-tag')}),
     ensureFirstLessonAccess:input=>run({...input,firstOnly:true,weeklyLectureIds:[input.weeklyLectureId]}),
-    refreshSession:(lectureId,options={})=>run({lectureId,exerciseExpiredAccess:options.exerciseExpiredAccess===true},true)}
+    refreshSession:(lectureId,options={})=>run({lectureId,exerciseExpiredAccess:options.exerciseExpiredAccess===true},'refresh')}
 }
-module.exports={browserAccessProvider,applyAndVerify,inspectRosterOwnership,verifyFile,verifyCollection,verifyLibrary,storageState,exactStudentRow,ACCESS_LABELS,sessionCheckpoint,academyPath}
+module.exports={browserAccessProvider,applyAndVerify,inspectRosterOwnership,verifyFile,verifyCollection,verifyLibrary,storageState,exactStudentRow,ACCESS_LABELS,sessionCheckpoint,academyPath,previewRegularTag,verifyRegularTag}

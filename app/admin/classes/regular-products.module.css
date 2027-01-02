@@ -15,11 +15,12 @@
 
 .picker { background: #4d8bf50b; border-color: #4d8bf54d; }
 .heading, .title, .controls, .item { display: flex; align-items: center; gap: 8px; }
-.heading { justify-content: space-between; margin-bottom: 12px; }
+.heading { justify-content: space-between; flex-wrap: wrap; margin-bottom: 12px; }
 .heading h2 { font-size: 16px; font-weight: 700; }
 .picker button, .catalog button { cursor: pointer; }
 .catalog button:disabled { cursor: default; opacity: .6; }
-.heading button, .original { font-size: 13px; color: #9cc5ff; }
+.heading button, .original, .alerts { font-size: 13px; color: #9cc5ff; }
+.alerts { margin-left: auto; padding-right: 8px; }
 .options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .options button {
   text-align: left;

@@ -10,12 +10,13 @@ import { frozenJob } from './billing'
 import { decidePayment } from './payment'
 import { parseStudent } from './policy'
 import { operonId } from './public'
-import { canSelectLessons, pinnedTargets, type lmsIssues } from './lms-store'
+import { canSelectLessons, pinnedTargets, regularStudentTag, type lmsIssues } from './lms-store'
 import { RegularIdentityError, resolveRegularStudent } from './lms-identity'
 
 type Course=Omit<LessonCourse,'weeklyLectures'> & {weeklyLectures:{id:number;name:string}[]}
 interface Ports {
   tenantId:string
+  tagsEnabled?:boolean
   payment:PaymentProvider
   api:StudentPort & {
     me():Promise<{tenantId:string|number}>
@@ -25,6 +26,9 @@ interface Ports {
   access:{
     isAvailable():boolean
     refreshSession():Promise<{refreshed:true}>
+    ensureRegularTag?(input:{
+      studentId:number;studentName:string;studentPhone:string;tag:string;beforeWrite():Promise<void>
+    }):Promise<{studentId:number;tag:string;verified:true}>
     ensureFirstLessonAccess(input:FirstLessonAccessInput):Promise<FirstLessonAccessResult>
     ensureContentAccess(input:{
       lectureId:number;studentId:number;studentName:string;studentPhone:string
@@ -251,7 +255,7 @@ async function runJob(db:LedgerClient,ports:Ports,work:Claim) {
     try {
       // The resolver performs a second lookup after reserving creation. Guard
       // the POST itself as well, even if that lookup was unusually slow.
-      const {student}=await resolveRegularStudent({
+      const {student,created}=await resolveRegularStudent({
         students:(phone,name)=>api.students(phone,name),student:id=>api.student(id),
         async createStudent(data) {
           try {
@@ -267,8 +271,15 @@ async function runJob(db:LedgerClient,ports:Ports,work:Claim) {
           await update(extend)
         },
       })
-      await update(`student_id=$3,linked_at=coalesce(linked_at,now()),${extend}`,student.id)
-      return student
+      // A matching account found after a lost POST response is sufficient to
+      // reconcile the login, but does not prove the worker created the account.
+      const uncertain=job.creation_attempted && !job.student_id && !created
+      const tagState=ports.tagsEnabled && (created || uncertain)
+        ? (created ? 'pending' : 'review') : null
+      const link=`student_id=$3,linked_at=coalesce(linked_at,now()),${extend}`
+      if (tagState) await update(link+',tag_state=$4,tag_updated_at=now()',student.id,tagState)
+      else await update(link,student.id)
+      return {student,tagState:tagState ?? job.tag_state}
     } catch (error) {
       if (blocked) throw blocked
       if (error instanceof RegularIdentityError)
@@ -278,14 +289,39 @@ async function runJob(db:LedgerClient,ports:Ports,work:Claim) {
     }
   })
 
-  const studentId=profile.id
+  const studentId=profile.student.id
+  if (ports.tagsEnabled && (profile.tagState==='pending'||profile.tagState==='running')) {
+    // The LMS enrollment is independent of tagging. An interrupted submission
+    // must be inspected rather than toggled a second time on a later attempt.
+    const tag=regularStudentTag(row.section)
+    let verified=false
+    if (tag && profile.tagState==='pending' && access.ensureRegularTag) {
+      await update(`tag_state='running',tag_updated_at=now(),${extend}`)
+      let blocked:unknown
+      try {
+        const result=await access.ensureRegularTag({studentId,studentName:profile.student.name,
+          studentPhone:input.studentPhone,tag,async beforeWrite(){
+            try { await checkLogin(api,input,studentId); await recheck() }
+            catch(error) {blocked=error;throw error}
+          }})
+        verified=result.verified===true && result.tag===tag && result.studentId===studentId
+      } catch {
+        // Do not swallow a changed identity, payment or expired lease.
+        if (blocked) {
+          await update("tag_state='review',tag_updated_at=now()")
+          throw blocked
+        }
+      }
+    }
+    await update('tag_state=$3,tag_updated_at=now()',verified?'done':'review')
+  }
   if (manual) {
     await recheck()
     return 'manual' as const
   }
   for (const {lectureId,firstLessonId,ids,state} of plans) {
     if (state==='done') continue
-    const common={lectureId,studentId,studentName:profile.name,studentPhone:input.studentPhone}
+    const common={lectureId,studentId,studentName:profile.student.name,studentPhone:input.studentPhone}
     let stage=state
     const move=async(next:string)=>{
       await advance(lectureId,stage,next,ids,studentId)
