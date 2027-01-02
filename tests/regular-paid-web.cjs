@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-require-imports -- Network-isolated Docker build test. */
+/* eslint-disable @typescript-eslint/no-require-imports -- Socket and loopback Docker build test. */
 'use strict'
 const assert=require('node:assert/strict')
 const {once}=require('node:events')
@@ -123,6 +123,18 @@ async function exercise(db,web) {
 }
 
 async function main(){
+  // Railway rejects RUN --network. Restrict the test process to the disposable
+  // PostgreSQL socket and the one local HTTP listener, even on a connected builder.
+  const {Socket}=require('node:net')
+  const connect=Socket.prototype.connect
+  Socket.prototype.connect=function(...args){
+    const address=Array.isArray(args[0])?args[0][0]:args[0]
+    const local=address==='/tmp/.s.PGSQL.5432' || address?.path==='/tmp/.s.PGSQL.5432' ||
+      (address?.host==='127.0.0.1' && Number(address.port)===8080)
+    if(!local) throw Error('PAID_WEB_UNEXPECTED_CONNECT')
+    return connect.apply(this,args)
+  }
+  globalThis.fetch=async()=>{throw Error('PAID_WEB_UNEXPECTED_FETCH')}
   const {prepareWebEnvironment,listen}=require('../workers/regular/link-check/server.cjs')
   const {Client}=require('pg')
   const db=new Client({host:'/tmp',port:5432,database:'regular27_link_check',user:'postgres',ssl:false,connectionTimeoutMillis:5000})

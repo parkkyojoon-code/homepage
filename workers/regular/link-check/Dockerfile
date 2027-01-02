@@ -43,7 +43,7 @@ ENTRYPOINT ["/bin/sh","/app/workers/regular/link-check/launch.sh"]
 FROM runtime AS rehearsal
 COPY workers/regular/qa/first-payment.cjs ./workers/regular/qa/
 COPY tests/regular-paid-web.cjs ./tests/
-RUN --network=none env -i PATH=/usr/lib/postgresql/17/bin:/usr/local/bin:/usr/bin:/bin \
+RUN env -i PATH=/usr/lib/postgresql/17/bin:/usr/local/bin:/usr/bin:/bin \
     HOME=/var/lib/postgresql LANG=C.UTF-8 NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 \
     /bin/sh -ec 'umask 077; data="$(mktemp -d)"; \
       initdb --auth-local=peer --auth-host=reject --locale=C.UTF-8 -E UTF8 -D "$data" >/dev/null; \
