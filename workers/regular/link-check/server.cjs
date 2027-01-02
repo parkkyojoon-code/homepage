@@ -23,14 +23,13 @@ function allowed(method,url) {
     /^\/_next\/static\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_.~-]+\.(?:js|css|woff2?)$/.test(path)
 }
 
-async function start() {
-  prepareWebEnvironment(process.env)
+async function listen() {
   const host=process.env.RAILWAY_PUBLIC_DOMAIN
   const port=Number(process.env.PORT||8080)
   const app=require('next')({dev:false,hostname:'0.0.0.0',port})
   await app.prepare()
   const handle=app.getRequestHandler()
-  createServer(async(req,res)=>{
+  return createServer(async(req,res)=>{
     res.setHeader('X-Robots-Tag','noindex, nofollow')
     if (req.url==='/health' && req.method==='GET') return res.writeHead(200).end('ok')
     if (req.headers.host!==host || !allowed(req.method,req.url) || req.headers['next-action'])
@@ -42,5 +41,8 @@ async function start() {
     }
   }).listen(port,'0.0.0.0',()=>console.log('LINK_CHECK_WEB_READY'))
 }
-if (require.main===module) start().catch(()=>{console.error('LINK_CHECK_WEB_FAILED');process.exitCode=1})
-module.exports={allowed,prepareWebEnvironment}
+if (require.main===module) {
+  prepareWebEnvironment(process.env)
+  listen().catch(()=>{console.error('LINK_CHECK_WEB_FAILED');process.exitCode=1})
+}
+module.exports={allowed,prepareWebEnvironment,listen}
