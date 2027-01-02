@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { LedgerClient } from '../daechion/ledger'
 import { sectionSchema } from './policy'
-import { DiscordProviderError, type DiscordConfig, type DiscordPort, type RoomTarget } from './discord-contract'
+import { DiscordProviderError, validInviteWindow, type DiscordConfig, type DiscordPort, type RoomTarget } from './discord-contract'
 
 const id=z.string().regex(/^[1-9]\d{16,19}$/)
 const fallbackCategoryIds=z.array(id).max(49).optional()
@@ -155,9 +155,8 @@ async function provision(job:Job,cfg:DiscordSettings,makeProvider:Provider):Prom
         }
         throw new DiscordProviderError('invite')
       })
-      const expiry=Date.parse(invite.expiresAt)
-      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(invite.code) || !Number.isFinite(expiry) ||
-          expiry<=Date.now() || expiry>Date.now()+900000) throw new DiscordProviderError('invite')
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(invite.code) ||
+          !validInviteWindow(invite.createdAt,invite.expiresAt)) throw new DiscordProviderError('invite')
       await save(`invite_code=$5,invite_until=$6,issue=NULL,failures=0,
         next_try=now()+interval '20 seconds'`,[invite.code,invite.expiresAt],true)
     } else if (row.active_invite) {

@@ -721,7 +721,7 @@ describe('오페론 최초 수강 확정과 대치온 연결', () => {
           async member() { return membership },
           async invite(who) {
             writes.push(['invite', who])
-            return { code: 'fixture', expiresAt: new Date(Date.now() + 600000).toISOString() }
+            return { code: 'fixture', createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 600000).toISOString() }
           },
           async planRoom(_target, ids) { return ids[0] },
           async addRole(who, role) { writes.push(['role', who, role]); membership = 'assigned' },

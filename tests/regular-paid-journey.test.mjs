@@ -152,7 +152,7 @@ test('오페론 1,200원 검수용 한 건으로 결제부터 알림톡 링크, 
   let membership='absent'
   const writes=[]
   const bot={member:async()=>membership,planRoom:async(_target,ids)=>ids[0],findRoom:async()=>null,
-    async invite(who){writes.push(['invite',who]);return {code:'fixture',expiresAt:new Date(Date.now()+600000).toISOString()}},
+    async invite(who){writes.push(['invite',who]);return {code:'fixture',createdAt:new Date().toISOString(),expiresAt:new Date(Date.now()+600000).toISOString()}},
     async addRole(who,role){writes.push(['role',who,role]);membership='assigned'},
     async createRoom(room){writes.push(['room',room.userId,room.marker]);return id(11)},
     verifyRoom:async(room,roomId)=>roomId===id(11)&&room.userId===account.id}

@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { DiscordProviderError, type DiscordConfig, type DiscordIssue, type DiscordPort, type RoomTarget } from './discord-contract'
+import { DiscordProviderError, discordInviteMaxAgeSeconds, validInviteWindow, type DiscordConfig, type DiscordIssue, type DiscordPort, type RoomTarget } from './discord-contract'
 
 // Keep Discord snowflakes as strings. Permission flags extend beyond 32 bits.
 const snowflake=z.string().regex(/^[1-9]\d{16,19}$/)
@@ -14,7 +14,7 @@ const overwrite=z.object({id:snowflake,type:z.union([z.literal(0),z.literal(1)])
 const channel=z.object({id:snowflake,guild_id:snowflake,type:z.int(),name:z.string(),topic:z.string().nullish(),
   parent_id:snowflake.nullish(),permission_overwrites:z.array(overwrite).optional()})
 const reference=z.object({id:snowflake})
-const metadata=z.object({max_age:z.int().min(1).max(900),max_uses:z.literal(1),uses:z.literal(0),
+const metadata=z.object({max_age:z.int().min(1).max(discordInviteMaxAgeSeconds),max_uses:z.literal(1),uses:z.literal(0),
   temporary:z.literal(false),created_at:z.iso.datetime({offset:true})})
 const inviteData=z.object({code:z.string().regex(/^[\w-]{1,128}$/),type:z.literal(0).optional(),
   guild:reference,guild_id:snowflake.optional(),channel:reference,inviter:reference.optional(),
@@ -201,9 +201,9 @@ export function discordBot(config:DiscordConfig,token:string,fetcher:typeof fetc
     await preflight(checkRecipient(userId))
     const path='/channels/'+entryChannelId+'/invites'
     const data=inviteScope(await request(path,'invite','POST',
-      {target_user_ids:[userId],max_age:900,max_uses:1,unique:true,temporary:false}))
+      {target_user_ids:[userId],max_age:discordInviteMaxAgeSeconds,max_uses:1,unique:true,temporary:false}))
     const expires=Date.parse(data.expires_at)
-    if (expires<=Date.now() || expires>Date.now()+900000) throw new DiscordProviderError('invite')
+    if (expires<=Date.now()) throw new DiscordProviderError('invite')
     // POST may omit invite metadata. Only accept the same code from the channel's
     // metadata-bearing list. This and the CSV check occur AFTER the write.
     let details=data
@@ -214,15 +214,15 @@ export function discordBot(config:DiscordConfig,token:string,fetcher:typeof fetc
       details=inviteScope(matches[0])
     }
     const limits=checked(metadata,details,'invite')
-    const created=Date.parse(limits.created_at)
     if (expires!==Date.parse(details.expires_at) || (data.max_age!==undefined && data.max_age!==limits.max_age) ||
-        (data.created_at && Date.parse(data.created_at)!==created) || expires<=created || expires-created>limits.max_age*1000)
+        (data.created_at && Date.parse(data.created_at)!==Date.parse(limits.created_at)) ||
+        !validInviteWindow(limits.created_at,data.expires_at,limits.max_age))
       throw new DiscordProviderError('invite')
     // Discord returns a one-column CSV. A missing, additional or wrong row blocks delivery.
     const targets=await request('/invites/'+data.code+'/target-users','invite')
     if (typeof targets!=='string' || targets.replace(/\r\n/g,'\n').trimEnd()!=='user_id\n'+userId || expires<=Date.now())
       throw new DiscordProviderError('invite')
-    return {code:data.code,expiresAt:new Date(expires).toISOString()}
+    return {code:data.code,createdAt:limits.created_at,expiresAt:new Date(expires).toISOString()}
   }
 
   async function room(target:RoomTarget,writing=false) {

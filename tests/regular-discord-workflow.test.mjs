@@ -34,7 +34,7 @@ function fakeBot() {
     async invite(who){
       this.invites++
       assert.equal(who,user.id)
-      return {code:'example',expiresAt:new Date(Date.now()+890000).toISOString()}
+      return {code:'example',createdAt:new Date().toISOString(),expiresAt:new Date(Date.now()+890000).toISOString()}
     },
     async addRole(who,role){
       this.roles++
@@ -332,6 +332,41 @@ describe('정규반 디스코드 입장과 개인관리방',()=>{
     const other=await onsite({name:'다른 학생',studentPhone:'01000002222'})
     await assert.rejects(connect(other),{code:'conflict'})
     assert.equal((await db.query('SELECT count(*)::int n FROM regular27.discord_links WHERE bound_at IS NOT NULL')).rows[0].n,1)
+  })
+
+  it('작업자보다 디스코드 시계가 앞서도 정확한 만료 시각으로 한 번만 초대하고 입장 후 한 번만 등록한다',async()=>{
+    const session=await connect(await onsite())
+    const created=Date.now()+2000
+    const expiresAt=new Date(created+900000).toISOString()
+    bot.invite=async()=>{
+      bot.invites++
+      return {code:'only_once',createdAt:new Date(created).toISOString(),expiresAt}
+    }
+    assert.equal(await run(),'invite')
+    const view=await readDiscord(db,session)
+    assert.equal(view.inviteUrl,'https://discord.gg/only_once')
+    assert.equal(view.expiresAt,expiresAt)
+    await due()
+    assert.equal(await run(),'invite')
+    bot.status='member'
+    await due()
+    assert.equal(await run(),'ready')
+    assert.equal(await run(),'empty')
+    assert.deepEqual([bot.invites,bot.roles,bot.rooms],[1,1,1])
+  })
+
+  it('수명이 15분을 초과한 초대는 저장하거나 다시 발급하지 않는다',async()=>{
+    const session=await connect(await onsite())
+    bot.invite=async()=>{
+      bot.invites++
+      const created=Date.now()-1000
+      return {code:'invalid',createdAt:new Date(created).toISOString(),expiresAt:new Date(created+900001).toISOString()}
+    }
+    assert.equal(await run(),'review')
+    assert.equal((await readDiscord(db,session)).inviteUrl,undefined)
+    await checkDiscord(db,session)
+    assert.equal(await run(),'empty')
+    assert.deepEqual([bot.invites,bot.roles,bot.rooms],[1,0,0])
   })
 
   it('초대 만료 후 자동 재발급하지 않고 학생의 확인 요청에서만 한 번 더 발급한다',async()=>{

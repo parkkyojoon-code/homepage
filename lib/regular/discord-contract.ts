@@ -1,3 +1,14 @@
+export const discordInviteMaxAgeSeconds=900
+const clockSkewMs=5000
+
+// Measure lifetime on Discord's clock. A small difference between machines
+// can put created_at just ahead of the worker, but never extend expires_at.
+export function validInviteWindow(createdAt:string,expiresAt:string,maxAge=discordInviteMaxAgeSeconds) {
+  const created=Date.parse(createdAt),expires=Date.parse(expiresAt),now=Date.now()
+  return Number.isInteger(maxAge) && maxAge>0 && maxAge<=discordInviteMaxAgeSeconds &&
+    created<=now+clockSkewMs && expires>now && expires>created && expires-created<=maxAge*1000
+}
+
 export interface DiscordConfig {
   guildId:string
   botId:string
@@ -21,7 +32,7 @@ export interface DiscordPort {
   }>
   planRoom(target:RoomTarget,categoryIds:string[]):Promise<string>
   member(userId:string,roleId:string):Promise<'absent'|'rules'|'member'|'assigned'>
-  invite(userId:string):Promise<{code:string;expiresAt:string}>
+  invite(userId:string):Promise<{code:string;createdAt:string;expiresAt:string}>
   addRole(userId:string,roleId:string):Promise<void>
   findRoom(target:RoomTarget):Promise<string|null>
   createRoom(target:RoomTarget):Promise<string>

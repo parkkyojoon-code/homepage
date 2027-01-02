@@ -139,11 +139,45 @@ test('지정 계정 한 명의 15분·1회 초대만 요청하고 별도 CSV 검
   const f=fixture()
   f.replies[student]=unknown
   f.replies[postInvite]={...f.invite,roles:null}
-  assert.deepEqual(await f.issue(),{code:f.invite.code,expiresAt:f.invite.expires_at})
+  assert.deepEqual(await f.issue(),{code:f.invite.code,createdAt:f.invite.created_at,expiresAt:f.invite.expires_at})
   assert.deepEqual(f.writes(),[{key:postInvite,body:{target_user_ids:[target.userId],max_age:900,
     max_uses:1,unique:true,temporary:false}}])
   assert.equal(f.calls.at(-1)?.key,targets)
   assert.ok(!f.calls.some(c=>c.key===entry+'/invites'))
+})
+
+test('서버 시계 차이로 남은 시간이 15분을 조금 넘어 보여도 디스코드의 실제 발급 기간을 검사한다',async t=>{
+  t.mock.method(Date,'now',()=>Date.parse('2027-01-02T13:14:59.178Z'))
+  const f=fixture()
+  f.replies[student]=unknown
+  const created_at='2027-01-02T13:15:00.961264+00:00',expires_at='2027-01-02T13:30:00+00:00'
+  const full={...f.invite,created_at,expires_at}
+  f.replies[postInvite]=full
+  const expected=new Date(expires_at).toISOString()
+  assert.deepEqual(await f.issue(),{code:full.code,createdAt:created_at,expiresAt:expected})
+  assert.equal(f.writes().length,1)
+  assert.equal(f.calls.at(-1)?.key,targets)
+
+  const partial=fixture()
+  partial.replies[student]=unknown
+  partial.replies[postInvite]={...full,created_at:undefined,max_uses:undefined}
+  partial.replies[entry+'/invites']=[{...full,created_at:'2027-01-02T13:15:00.961000+00:00'}]
+  assert.equal((await partial.issue()).expiresAt,expected)
+  assert.equal(partial.writes().length,1)
+  assert.equal(partial.calls.at(-1)?.key,targets)
+})
+
+test('초대 수명이 실제로 15분을 넘거나 발급 시각이 과도하게 앞서면 표시하지 않는다',async t=>{
+  const now=Date.now()
+  t.mock.method(Date,'now',()=>now)
+  for (const [start,end] of [[0,900000],[2000,902000],[-2000,898001],[6000,899000],[1000,1000],[-900000,0]]) {
+    const f=fixture()
+    f.replies[student]=unknown
+    f.replies[postInvite]={...f.invite,created_at:new Date(now+start).toISOString(),expires_at:new Date(now+end).toISOString()}
+    if (end-start===900000 && end>0) await f.issue()
+    else await assert.rejects(f.issue(),{code:'invite',beforeWrite:false})
+    assert.equal(f.writes().length,1)
+  }
 })
 
 test('초대 생성 응답에 사용 조건이 없으면 같은 채널·코드의 메타데이터와 대상까지 확인한다',async()=>{
@@ -152,7 +186,7 @@ test('초대 생성 응답에 사용 조건이 없으면 같은 채널·코드�
   const {code,guild,channel,expires_at}=f.invite
   f.replies[postInvite]={type:0,code,guild,guild_id:cfg.guildId,channel,expires_at,roles:null}
   f.replies[entry+'/invites']=[{code:'another',max_uses:0},{...f.invite,roles:null}]
-  assert.deepEqual(await f.issue(),{code,expiresAt:expires_at})
+  assert.deepEqual(await f.issue(),{code,createdAt:f.invite.created_at,expiresAt:expires_at})
   assert.deepEqual(f.calls.slice(-3).map(c=>c.key),[postInvite,entry+'/invites',targets])
   for (const entries of [[],[f.invite,f.invite],[{...f.invite,code:'another'}],
     [{...f.invite,max_uses:0}],[{...f.invite,guild_id:id(18)}],[{...f.invite,inviter:{id:id(18)}}],
