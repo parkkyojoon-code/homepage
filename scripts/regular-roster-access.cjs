@@ -18,6 +18,15 @@ const editReads={...originalReads,
 }
 const reads={...editReads,registrations:editReads.registrations+',external_paid'}
 const writes=originalWrites+',previous_entry'
+const trackedWrites=writes+',write_started'
+const trackedReads={...reads,roster_jobs:reads.roster_jobs+',write_started'}
+
+async function supportedWrites(db){
+  const {rows:[row]}=await db.query(`SELECT EXISTS(SELECT 1 FROM pg_attribute
+    WHERE attrelid=to_regclass('regular27.roster_jobs') AND attname='write_started'
+      AND atttypid='boolean'::regtype AND NOT attisdropped) AS tracked`)
+  return row.tracked?trackedWrites:writes
+}
 
 function guard(ok,reason='UNEXPECTED_ACCESS'){
   if(!ok)throw Error(reason)
@@ -56,9 +65,10 @@ async function install(db,password){
           current_setting('regular27.init_password'));
       END $role$`)
     await db.query('GRANT USAGE ON SCHEMA regular27 TO regular27_roster')
-    for(const [table,columns] of Object.entries(reads))
+    const allowed=await supportedWrites(db)
+    for(const [table,columns] of Object.entries(allowed===trackedWrites?trackedReads:reads))
       await db.query(`GRANT SELECT(${columns}) ON regular27.${table} TO regular27_roster`)
-    await db.query(`GRANT UPDATE(${writes}) ON regular27.roster_jobs TO regular27_roster`)
+    await db.query(`GRANT UPDATE(${allowed}) ON regular27.roster_jobs TO regular27_roster`)
     await assertScope(db)
   })
 }
@@ -108,7 +118,15 @@ async function checkColumns(db,allowedReads,allowedWrites){
 }
 
 async function assertScope(db){
-  await checkColumns(db,reads,writes)
+  const allowed=await supportedWrites(db)
+  await checkColumns(db,allowed===trackedWrites?trackedReads:reads,allowed)
+}
+
+async function upgradeWriteTracking(db){
+  if(!(await db.query("SELECT 1 FROM pg_roles WHERE rolname='regular27_roster'")).rows.length)return
+  const oid=await checkColumns(db,reads,writes)
+  await db.query('GRANT SELECT(write_started),UPDATE(write_started) ON regular27.roster_jobs TO regular27_roster')
+  guard(await checkColumns(db,trackedReads,trackedWrites)===oid)
 }
 
 // Called inside the 007 transaction. Never create/reset a login, repair other
@@ -131,4 +149,4 @@ async function upgradeExternalPaid(db){
   guard(await checkColumns(db,reads,writes)===oid)
 }
 
-module.exports={install,assertScope,upgradeRosterAccess,upgradeExternalPaid}
+module.exports={install,assertScope,upgradeRosterAccess,upgradeExternalPaid,upgradeWriteTracking}

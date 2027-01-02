@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash,randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import type { LedgerClient } from '../daechion/ledger'
@@ -8,8 +8,8 @@ import { firstLessonTarget, type FirstLessonAccessInput, type FirstLessonAccessR
 import type { PaymentProvider } from '../daechion/payssam'
 import { frozenJob } from './billing'
 import { decidePayment } from './payment'
-import { parseStudent } from './policy'
-import { operonId } from './public'
+import { parseStudent,parseWeb,type WebQuote } from './policy'
+import { isExtraProductId,operonId,regularProductPattern } from './public'
 import { canSelectLessons, pinnedTargets, regularStudentTag, type lmsIssues } from './lms-store'
 import { RegularIdentityError, resolveRegularStudent } from './lms-identity'
 
@@ -52,7 +52,7 @@ class Stale extends Error {}
 const current="registration_id=$1 AND lease=$2 AND state='running' AND lease_until>now()"
 const extend="lease_until=now()+interval '10 minutes'"
 
-async function claim(db:LedgerClient,scope:Scope,includeTags:boolean) {
+async function claim(db:LedgerClient,scope:Scope,includeTags:boolean,guard:boolean) {
   const lease=randomUUID()
   // Recover exhausted read-only failures, including pre-upgrade jobs. Respect
   // the worker's original date/ID scope and never restart an ambiguous write.
@@ -66,6 +66,8 @@ async function claim(db:LedgerClient,scope:Scope,includeTags:boolean) {
        AND NOT EXISTS (SELECT 1 FROM regular27.lms_grants g
          WHERE g.registration_id=l.registration_id AND (g.state<>'pending' OR g.lesson_ids IS NOT NULL))))
       AND ((r.student_key=$1 AND r.id=$2::uuid) OR r.confirmed_at>=$3::timestamptz)
+      ${guard ? `AND (r.source='web' OR EXISTS(SELECT FROM regular27.lms_guard g
+          WHERE g.registration_id=l.registration_id AND g.reason IS NULL))` : ''}
     ORDER BY l.next_try,l.registration_id LIMIT 1 FOR UPDATE OF l SKIP LOCKED)
     UPDATE regular27.lms_jobs l SET state='running',lease=$4,${extend},attempts=attempts+1,
       issue=CASE WHEN l.attempts>=5 THEN l.issue END
@@ -83,11 +85,14 @@ async function claim(db:LedgerClient,scope:Scope,includeTags:boolean) {
   }
   async function evidence() {
     const {rows:[row]}=await db.query(`SELECT r.*,s.name,s.student_phone,s.guardian_phone,s.preexisting,
+      ${guard ? '(SELECT binding FROM regular27.lms_guard g WHERE g.registration_id=r.id) AS lms_binding,' : ''}
       b.account,b.bill_id,b.reserved_at,b.paid_at,b.phase,
       EXISTS(SELECT 1 FROM regular27.requests a WHERE a.registration_id=r.id AND a.source=r.source) AS has_request
       FROM regular27.registrations r JOIN regular27.students s USING(student_key)
       LEFT JOIN regular27.bills b ON b.registration_id=r.id
-      WHERE r.id=$1 AND EXISTS(SELECT 1 FROM regular27.lms_jobs WHERE ${current})`,args)
+      WHERE r.id=$1 AND EXISTS(SELECT 1 FROM regular27.lms_jobs WHERE ${current})
+        ${guard ? `AND (r.source='web' OR EXISTS(SELECT FROM regular27.lms_guard g
+          WHERE g.registration_id=r.id AND g.reason IS NULL))` : ''}`,args)
     if (!row) throw new Stale()
     if(row.source==='web' && row.edit_version){
       const {rows}=await db.query(`SELECT 1 FROM regular27.admin_edits a WHERE a.registration_id=$1 AND a.version=$2
@@ -104,6 +109,8 @@ async function claim(db:LedgerClient,scope:Scope,includeTags:boolean) {
       WHERE g.registration_id=$1 AND g.lecture_id=$3 AND g.state=$4
         AND (g.lesson_ids IS NULL OR g.lesson_ids=$6::jsonb)
         AND EXISTS(SELECT 1 FROM regular27.lms_jobs WHERE ${current} AND student_id=$7)
+        ${guard ? `AND ($5 NOT IN ('writing','applying') OR NOT EXISTS (SELECT FROM regular27.lms_guard u
+          WHERE u.registration_id=$1 AND u.reason IS NOT NULL))` : ''}
       RETURNING lecture_id`,[...args,lectureId,prior,state,JSON.stringify(ids),studentId,...(saveVideo?[video]:[])])
     if (!result.rows.length) {
       // A replaced lease belongs to the new worker. A mismatch under our
@@ -112,13 +119,16 @@ async function claim(db:LedgerClient,scope:Scope,includeTags:boolean) {
       throw new Halt('unconfirmed')
     }
   }
-  return {job,args,update,evidence,advance}
+  return {job,args,update,evidence,advance,guard}
 }
 type Claim=NonNullable<Awaited<ReturnType<typeof claim>>>
 
 async function reserveCreation(db:LedgerClient,work:Claim) {
   const {rows}=await db.query(`UPDATE regular27.lms_jobs SET creation_attempted=true,${extend}
-    WHERE ${current} AND student_id IS NULL AND NOT creation_attempted RETURNING registration_id`,work.args)
+    WHERE ${current} AND student_id IS NULL AND NOT creation_attempted
+      ${work.guard ? `AND NOT EXISTS (SELECT FROM regular27.lms_guard g
+        WHERE g.registration_id=$1 AND g.reason IS NOT NULL)` : ''}
+    RETURNING registration_id`,work.args)
   if (rows.length!==1) throw new Stale()
 }
 
@@ -190,6 +200,74 @@ function selectLessons(courses:Course[],lectureId:number,firstLessonId:number|nu
   catch {throw new Halt('lesson')}
   if (!canSelectLessons(course.weeklyLectures,firstLessonId!==null)) throw new Halt('lesson')
   return firstLessonId ? [firstLessonId] : course.weeklyLectures.map(week=>week.id)
+}
+
+type ReadonlyCatalog={tenantId:string;api:Pick<Ports['api'],'me'|'lectures'>}
+type CheckIssue='tenant'|'course'|'lesson'|'catalog'|'legacy'|'quote'
+async function verifyOffer(row:Row,ports:ReadonlyCatalog):Promise<CheckIssue|null> {
+  if (row.held) return 'legacy'
+  if (!row.offered || !frozenJob(row,'80000000000000000000')) return 'quote'
+  const q=row.web_quote as WebQuote
+  const original=parseWeb({student:q.student,classId:q.classId,payerPhone:q.payerPhone,noticePhone:q.noticePhone})
+  const request=['web',q.snapshot,original,...(isExtraProductId(q.productId)?[q.productId]:[])]
+  if (row.web_request!==createHash('sha256').update(JSON.stringify(request)).digest('hex')) return 'quote'
+  let pinned
+  try {pinned=pinnedTargets(row.section)} catch {return 'course'}
+  if (pinned.tenantId!==ports.tenantId) return 'tenant'
+  try {
+    if (String((await ports.api.me()).tenantId)!==pinned.tenantId) return 'tenant'
+    const courses=await ports.api.lectures(pinned.targets.map(t=>t.lectureId))
+    for (const target of pinned.targets) selectLessons(courses,target.lectureId,target.firstLessonId)
+    return null
+  } catch(error) {
+    if (error instanceof Halt && (error.issue==='course' || error.issue==='lesson')) return error.issue
+    if (error instanceof DaechionError && ['ambiguous_lecture','invalid_lecture'].includes(error.code)) return 'lesson'
+    return 'catalog'
+  }
+}
+
+// Only this worker has the Daechion API credential. Check the pinned order
+// on a short lease. Do not hold any DB lock during external reads. Any edit
+// to the original request, quote, class or identity invalidates the approval.
+export async function checkWaitingLms(db:LedgerClient,ports:ReadonlyCatalog,scope:Scope) {
+  const target=scopeSchema.parse(scope)
+  const lease=randomUUID()
+  const {rows:[row]}=await db.query(`WITH candidate AS (
+    SELECT r.*,s.name,s.student_phone,s.guardian_phone,s.preexisting,i.binding,i.held,i.offered,i.web_request,
+      EXISTS(SELECT FROM regular27.requests a WHERE a.registration_id=r.id AND a.source='web') AS has_request
+    FROM regular27.registrations r JOIN regular27.students s USING(student_key)
+    JOIN regular27.lms_bill_input i ON i.registration_id=r.id
+    LEFT JOIN regular27.lms_bill_checks c ON c.registration_id=r.id
+    WHERE r.source='web' AND r.state='waiting' AND r.web_quote->>'productId' ~ $1
+      AND ((r.student_key=$2 AND r.id=$3::uuid) OR r.created_at>=$4::timestamptz)
+      AND (c.registration_id IS NULL OR c.next_try<=now() OR c.binding<>i.binding
+        OR (c.state='ready' AND i.held) OR (c.state='review' AND c.issue='legacy' AND NOT i.held))
+      AND NOT EXISTS(SELECT FROM regular27.bills b WHERE b.registration_id=r.id)
+    ORDER BY c.next_try NULLS FIRST,r.created_at,r.id LIMIT 1
+  ), reserved AS (
+    INSERT INTO regular27.lms_bill_checks AS c(registration_id,binding,state,checked_at,next_try,lease)
+      SELECT id,binding,'checking',now(),now()+interval '90 seconds',$5 FROM candidate
+    ON CONFLICT (registration_id) DO UPDATE SET binding=excluded.binding,state='checking',
+      checked_at=excluded.checked_at,next_try=excluded.next_try,lease=excluded.lease
+      WHERE c.next_try<=now() OR c.binding<>excluded.binding
+        OR (c.state='ready' AND (SELECT held FROM candidate))
+        OR (c.state='review' AND c.issue='legacy' AND NOT (SELECT held FROM candidate))
+    RETURNING registration_id
+  ) SELECT candidate.* FROM candidate JOIN reserved ON registration_id=id`,
+  [regularProductPattern,'studentKey' in target ? target.studentKey : null,
+    'registrationId' in target ? target.registrationId : null,'from' in target ? target.from : null,lease])
+  if (!row) return 'empty'
+  const issue=await verifyOffer(row,ports)
+  const result=await db.query(`UPDATE regular27.lms_bill_checks AS c SET
+    state=CASE WHEN $3::text IS NULL THEN 'ready' ELSE 'review' END,
+    issue=$3,issue_since=CASE WHEN $3 IS NOT NULL THEN
+      CASE WHEN c.issue=$3 THEN c.issue_since ELSE now() END END, lease=NULL,
+    next_try=CASE WHEN $3 IS NULL THEN c.checked_at+interval '100 seconds'
+                  WHEN $3='catalog' THEN now()+interval '30 seconds' ELSE now()+interval '2 minutes' END
+    FROM regular27.lms_bill_input i
+    WHERE c.registration_id=$1 AND c.lease=$2 AND i.registration_id=c.registration_id
+      AND c.binding=i.binding AND c.next_try>now() RETURNING c.state`,[row.id,lease,issue])
+  return result.rows.length ? (issue ? 'review' : 'ready') : 'stale'
 }
 
 async function checkLogin(api:Ports['api'],contact:StudentInput,knownId:number) {
@@ -397,8 +475,10 @@ async function runJob(db:LedgerClient,ports:Ports,work:Claim) {
 }
 
 // The caller owns one dedicated database connection for this entire invocation.
-export async function runNextLms(db:LedgerClient,ports:Ports,scope:Scope):Promise<Outcome> {
-  const work=await claim(db,scopeSchema.parse(scope),ports.tagsEnabled===true)
+export async function runNextLms(db:LedgerClient,ports:Ports,scope:Scope,requireGuard=false):Promise<Outcome> {
+  const target=scopeSchema.parse(scope)
+  const guard=requireGuard || (await db.query("SELECT to_regclass('regular27.lms_guard') IS NOT NULL AS present")).rows[0].present===true
+  const work=await claim(db,target,ports.tagsEnabled===true,guard)
   if (!work) return 'empty'
   let issue:Issue|null=null
   let status:'done'|'manual'|'pending'|'review'

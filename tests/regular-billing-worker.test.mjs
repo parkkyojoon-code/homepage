@@ -46,6 +46,10 @@ describe('정규 첫 청구 작업자 중복·장애 격리',()=>{
   before(async()=>{
     for(const file of ['001_initial.sql','002_billing.sql','003_lms.sql'])
       await db.exec(readFileSync(new URL('../db/regular/'+file,import.meta.url),'utf8'))
+    // This 003 fixture tests the billing CLI independently of the LMS. The
+    // real 018 worker, views and role boundaries run in regular-lms-safeguards.
+    await db.exec(`CREATE VIEW regular27.lms_source_check AS SELECT false AS missing;
+      CREATE VIEW regular27.lms_bill_ready AS SELECT id AS registration_id FROM regular27.registrations;`)
     dbName=(await one('SELECT current_database() AS name')).name
   })
   after(async()=>db.close())

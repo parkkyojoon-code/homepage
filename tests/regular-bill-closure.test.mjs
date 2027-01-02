@@ -51,6 +51,9 @@ const onsite=async()=>confirmOnsite(db,randomUUID(),{student,classId:(await admi
   checkedBy:'검수',evidence:{kind:'roster',reference:'검수 1행'}})
 const bill=async()=>{
   const order=await submit()
+  await db.query(`INSERT INTO regular27.lms_bill_checks(registration_id,binding,state,checked_at,next_try)
+    SELECT registration_id,binding,'ready',now(),now()+interval '100 seconds'
+      FROM regular27.lms_bill_input WHERE registration_id=$1`,[order.id])
   assert.equal(await asWorker(()=>sendNextBill(db,provider,{from:'2001-01-01T00:00:00Z'})),'sent')
   await db.exec("UPDATE regular27.bills SET next_check=now() WHERE phase='waiting'")
   assert.equal(await asWorker(()=>pollNextPayment(db,provider,{all:true})),'review')
@@ -73,8 +76,10 @@ describe('미수납 파기 신청의 명시적 종결',()=>{
       CREATE TABLE daechion_automation.identity_phone_claims (phone text);
       CREATE TABLE daechion_automation.browser_sessions
         (tenant_id text,seed_fingerprint text,state_ciphertext text,revision int,updated_at timestamptz);`)
+    await db.exec('CALL regular27.refresh_lms_claim_sources()')
     await db.exec(sql('regular-ops/worker-roles.sql'))
     await db.exec(sql('regular-ops/reliability-roles.sql'))
+    await db.exec(sql('regular-ops/safeguard-roles.sql'))
     await db.query('INSERT INTO regular27.products(product_id,offer) VALUES ($1,$2)',[extra.productId,JSON.stringify(extra)])
   })
   after(()=>db.close())

@@ -11,6 +11,18 @@ import { handleRecipientCheck,sendNextCode } from '../.regular-build/lib/regular
 import { requestBillClosure,verifyNextBillClosure } from '../.regular-build/lib/regular/bill-closure.js'
 
 const sql=name=>readFileSync(new URL('../db/'+name+'.sql',import.meta.url),'utf8')
+test('배포 이미지에 정규반 변경 명령이 사용하는 운영 SQL을 모두 포함한다',()=>{
+  const entry=readFileSync(new URL('../scripts/regular.cjs',import.meta.url),'utf8')
+  const docker=readFileSync(new URL('../workers/regular/Dockerfile',import.meta.url),'utf8')
+  const copies=docker.split(/\r?\n/).filter(line=>line.startsWith('COPY ')&&line.endsWith(' ./db/regular-ops/'))
+    .flatMap(line=>line.split(/\s+/).slice(1,-1))
+  const paths=entry.match(/db\/regular-ops\/[\w-]+\.sql/g)
+  assert.ok(paths?.includes('db/regular-ops/safeguard-roles.sql'))
+  for(const path of paths) {
+    assert.ok(copies.includes(path),path)
+    assert.ok(readFileSync(new URL('../'+path,import.meta.url),'utf8').trim(),path)
+  }
+})
 const paid=randomUUID(),reserved=randomUUID(),bill='80000000000000000002'
 const api={accountId:'fixture',async read(billId,options){
   assert.equal(billId,bill)
@@ -110,6 +122,7 @@ test('운영 DB 011에서 정규반 신뢰성 보완을 적용하고 기존 권�
   await installRoster(db,randomBytes(24).toString('hex'))
   const dbName=(await rows('SELECT current_database() AS name'))[0].name
   const migrate=(name=dbName)=>run(['migrate-reliability',name],{},{withClient:fn=>fn(db)})
+  const upgrade=()=>run(['migrate-safeguards',dbName],{},{withClient:fn=>fn(db)})
   const history=()=>rows(`SELECT r.id,r.student_key,r.state,r.paid_amount,r.paid_on,b.bill_id,b.phase,
     a.receipt_id,a.kind,a.event_key,a.message_id,a.finished_at,w.message_id AS welcome
     FROM regular27.registrations r JOIN regular27.bills b ON b.registration_id=r.id
@@ -119,6 +132,7 @@ test('운영 DB 011에서 정규반 신뢰성 보완을 적용하고 기존 권�
 
   await t.test('마지막 권한 부여 실패 시 012부터 뷰 변경까지 한 번에 되돌린다',async()=>{
     await assert.rejects(migrate('wrong'),/DATABASE_MISMATCH/)
+    await assert.rejects(upgrade(),/SAFEGUARDS_REQUIRE_SCHEMA_016/)
     await pg.exec('ALTER ROLE regular27_billing RENAME TO inactive_billing')
     await assert.rejects(migrate(),{code:'42704'})
     assert.deepEqual(await rows(`SELECT to_regclass('regular27.bill_closures') AS closure,
@@ -213,5 +227,24 @@ test('운영 DB 011에서 정규반 신뢰성 보완을 적용하고 기존 권�
       ['discord','SELECT * FROM regular27.delivery_receipts'],
       ['roster','SELECT registration_phone FROM regular27.alert_settings'],
     ]) await assert.rejects(role(name,()=>rows(query)),{code:'42501'})
+  })
+
+  await t.test('016에서 019로 업그레이드할 때 청구·등록 이력과 명단 작업자의 최소 권한을 보존한다',async()=>{
+    const snapshot=await history()
+    await pg.exec('ALTER ROLE regular27_billing RENAME TO disabled_billing')
+    await assert.rejects(upgrade(),{code:'42704'})
+    await pg.exec('ALTER ROLE disabled_billing RENAME TO regular27_billing')
+    assert.equal((await rows(`SELECT to_regclass('regular27.lms_guard') AS v`))[0].v,null)
+    await assertScope(db)
+    await upgrade()
+    await assert.rejects(upgrade(),/SAFEGUARDS_REQUIRE_SCHEMA_016/)
+    await assertScope(db)
+    assert.deepEqual(await history(),snapshot)
+    await role('roster',()=>rows('UPDATE regular27.roster_jobs SET write_started=write_started RETURNING write_started'))
+    await role('billing',()=>rows('SELECT registration_id FROM regular27.lms_bill_ready'))
+    await role('lms',()=>rows('SELECT * FROM regular27.lms_guard'))
+    await role('lms',()=>rows('SELECT * FROM regular27.lms_bill_input'))
+    await assert.rejects(role('billing',()=>rows('SELECT * FROM regular27.lms_legacy_holds')),{code:'42501'})
+    await assert.rejects(role('roster',()=>rows('SELECT * FROM regular27.lms_actions')),{code:'42501'})
   })
 })

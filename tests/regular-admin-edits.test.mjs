@@ -38,7 +38,7 @@ describe('실장님 직접 등록과 확인 후 수정',()=>{
   const rosterJob=async()=> (await rows('SELECT * FROM regular27.roster_jobs'))[0]
 
   before(async()=>{
-    for(const name of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits','008_manual_lms','009_external_paid'])
+    for(const name of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits','008_manual_lms','009_external_paid','017_roster_writes','019_notice_holds'])
       await db.exec(readFileSync(new URL('../db/regular/'+name+'.sql',import.meta.url),'utf8'))
   })
   after(()=>db.close())
@@ -139,6 +139,45 @@ describe('실장님 직접 등록과 확인 후 수정',()=>{
     await db.query("UPDATE regular27.lms_jobs SET state='running',lease=$1,lease_until=now()+interval '1 minute'",[randomUUID()])
     await call('PATCH',change(),randomUUID(),409)
     assert.equal((await call('GET',id)).version,0)
+  })
+  test('첫 조회 다섯 번만 실패한 경우에도 수신자 정정 후 수정한 번호만 기록한다',async()=>{
+    f.flags.readFailure=true
+    for(let n=0;n<5;n++){
+      await db.query('UPDATE regular27.roster_jobs SET next_try=now()')
+      assert.equal(await sync(),n===4?'review':'pending')
+    }
+    assert.equal(f.writes.length,0)
+    assert.equal((await rosterJob()).write_started,false)
+    const corrected='01000000999'
+    await call('PATCH',change({noticePhone:corrected,evidence:roster}))
+    f.flags.readFailure=false
+    assert.equal(await sync(),'synced')
+    assert.equal(f.month[1][12],corrected)
+    assert.ok(!JSON.stringify(f.writes).includes(noticePhone))
+  })
+  test('POST 응답 유실 후 재조회가 실패해도 이미 쓴 명단은 재대조 전 정정하지 않는다',async()=>{
+    f.flags.lostReply=true
+    assert.equal(await sync(),'pending')
+    assert.equal((await rosterJob()).write_started,true)
+    f.flags.readFailure=true
+    await db.query('UPDATE regular27.roster_jobs SET next_try=now()')
+    assert.equal(await sync(),'pending')
+    assert.equal((await rosterJob()).write_started,true)
+    await call('PATCH',change(),randomUUID(),409)
+    f.flags.readFailure=f.flags.lostReply=false
+    await db.query('UPDATE regular27.roster_jobs SET next_try=now()')
+    assert.equal(await sync(),'synced')
+    assert.equal((await rosterJob()).write_started,false)
+    assert.equal(f.writes.length,1)
+  })
+  test('시트 조회 중 임대가 끝나면 쓰기 요청을 하지 않는다',async()=>{
+    const api={async call(...args){
+      await db.exec("UPDATE regular27.roster_jobs SET next_try=clock_timestamp()-interval '1 second'")
+      return f.api.call(...args)
+    }}
+    assert.equal(await syncOne(db,api,targets),'pending')
+    assert.equal(f.writes.length,0)
+    assert.equal((await rosterJob()).write_started,false)
   })
   test('두 번 정정해도 명단 한 줄 유지, 시트에서 변경한 금액은 덮어쓰지 않음',async()=>{
     assert.equal(await sync(),'synced')

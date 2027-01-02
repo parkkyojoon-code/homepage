@@ -12,6 +12,9 @@ import {
 } from './policy'
 
 type Client = LedgerClient
+export class GuardianMismatch extends Error {
+  constructor(readonly review:string,readonly previous:string|null) {super('GUARDIAN_MISMATCH')}
+}
 export class IntakeError extends Error {
   constructor(readonly code: 'NOT_READY'|'REPLAY_CONFLICT'|'IDENTITY_REVIEW'|'ALREADY_REGISTERED'|
     'BILL_REVIEW'|'INVALID_KEY'|'CHECK_DATE'|'PAYMENT_REVIEW'|'CLASS_CHANGED'|'PAYER_BUSY') {
@@ -126,7 +129,7 @@ async function replay(c:Client, key:string, hash:string) {
 // All first-registration writers take the singleton row lock before identity lookup.
 // This serializes even cross-role phone collisions when neither record exists yet.
 // No LMS, payment or Sheets calls run inside this transaction.
-async function studentSlot(c:Client, student:RegularStudent) {
+async function studentSlot(c:Client, student:RegularStudent, onsite?:{key:string;classId:string;review?:string}) {
   const {studentPhone,guardianPhone,name}=student
   const {rows}=await c.query(`SELECT s.*,r.id,r.class_id,r.mode,r.state,r.section,
       EXISTS (SELECT 1 FROM regular27.registrations closed
@@ -142,16 +145,24 @@ async function studentSlot(c:Client, student:RegularStudent) {
     // correct the old guardian / payer without absorbing another profile.
     if (rows.length===1 && !old.preexisting && old.previously_closed && !old.id &&
         old.student_phone===studentPhone && old.name===name) {
+      if(onsite?.review)throw new IntakeError('IDENTITY_REVIEW')
       if (old.guardian_phone!==guardianPhone)
         await c.query('UPDATE regular27.students SET guardian_phone=$2 WHERE student_key=$1',[old.student_key,guardianPhone])
       return {key:String(old.student_key),waiting:null}
     }
     if (rows.length!==1 || old.student_phone!==studentPhone || old.name!==name ||
-        (guardianPhone && old.guardian_phone!==guardianPhone)) throw new IntakeError('IDENTITY_REVIEW')
+        (!onsite && guardianPhone && old.guardian_phone!==guardianPhone)) throw new IntakeError('IDENTITY_REVIEW')
     if (old.preexisting || old.state==='confirmed') throw new IntakeError('ALREADY_REGISTERED')
     if (old.state!=='waiting') throw new IntakeError('BILL_REVIEW')
+    if(onsite && old.guardian_phone!==guardianPhone) {
+      // Bind the second confirmation to the exact pending application and both
+      // numbers. A blank field is an explicit removal, never implicit consent.
+      const token=digest([onsite.key,onsite.classId,old.id,old.guardian_phone,student])
+      if(onsite.review!==token)throw new GuardianMismatch(token,old.guardian_phone as string|null)
+    } else if(onsite?.review)throw new IntakeError('IDENTITY_REVIEW')
     return {key:String(old.student_key), waiting:old}
   }
+  if(onsite?.review)throw new IntakeError('IDENTITY_REVIEW')
   const {rows:[seq]}=await c.query('UPDATE regular27.intake SET next_number=next_number+1 WHERE singleton RETURNING next_number-1 AS n')
   const key='R27-'+String(seq.n).padStart(3,'0')
   await c.query('INSERT INTO regular27.students(student_key,name,student_phone,guardian_phone) VALUES($1,$2,$3,$4)',
@@ -181,7 +192,7 @@ export async function confirmOnsite(c:Client,key:string,raw:unknown,now=Date.now
     const confirmedDay = dayKST(now)
     const rosterMonth = confirmedDay.slice(0,7)
     if(receipt && receipt.paidOn>confirmedDay)throw new IntakeError('CHECK_DATE')
-    const slot=await studentSlot(c,intake.student)
+    const slot=await studentSlot(c,intake.student,{key,classId:intake.classId,review:intake.guardianReview})
     const id=slot.waiting ? String(slot.waiting.id) : randomUUID()
     const evidence=[JSON.stringify(intake.evidence),intake.checkedBy,receipt?.amount??null,receipt?.paidOn??null]
     if(slot.waiting) {
@@ -195,6 +206,9 @@ export async function confirmOnsite(c:Client,key:string,raw:unknown,now=Date.now
           AND NOT EXISTS(SELECT 1 FROM regular27.bills WHERE registration_id=$1) RETURNING id`,
         [id,...evidence,JSON.stringify(section),tuition,offer.productId,confirmedAt,rosterMonth])
       if(!result.rows.length)throw new IntakeError('BILL_REVIEW')
+      // The immutable web quote retains the original guardian for audit.
+      if(intake.guardianReview)await c.query('UPDATE regular27.students SET guardian_phone=$2 WHERE student_key=$1',
+        [slot.key,intake.student.guardianPhone])
     } else {
       await c.query(`INSERT INTO regular27.registrations(id,student_key,class_id,class_label,month,mode,
         source,state,tuition,textbook_fee,section,confirmed_at,evidence,checked_by,paid_amount,paid_on)

@@ -21,12 +21,13 @@
 
 ## 서버 연결과 한 건 검수
 
-1. [정규반 최초 등록](./regular-intake.md)의 검수용 DB 준비, 001~003 적용, 명단 대조, 검수 상품 설정을 먼저 끝낸다. 003까지 적용한 뒤 새 관리자 화면과 작업자를 배포한다. 기존 주문과 청구 이력은 그대로 둔다.
+1. [정규반 최초 등록](./regular-intake.md)의 검수용 DB 준비, 최신 DB 변경과 [대치온 청구 전 점검](./regular-lms-safeguards.md) 권한 설정, 명단 대조, 검수 상품 설정을 먼저 끝낸다. 기존 주문과 청구 이력은 그대로 둔다.
 2. 작업자에서 `npm ci`와 `npm run build:regular`을 실행한다. `DAECHION_DATABASE_URL`과 최초 명단의 `REGULAR27_SHEET_ID`를 지정한다. 작업자가 DB 이름과 명단 파일 ID를 모두 대조한다. 결제 작업자에는 Google 계정, 대치온 관리자 세션, 학생카드 접근 권한이 필요 없다.
 3. 결제선생 설정 `PAYSSAM_API_KEY`, `PAYSSAM_MEMBER`, `PAYSSAM_MERCHANT`는 비공개 참조로 연결한다. `REGULAR27_ORIGIN`은 해당 환경의 HTTPS 홈페이지 주소다. `DAECHION_BILLING_CALLBACK_URL`은 이 주소 뒤에 `/api/daechion/payssam/notification`을 붙인 값이어야 한다. 웹에서는 동일한 `PAYSSAM_API_KEY`와 기존 `DAECHION_PAYSSAM_CALLBACK_ENABLED=true`를 확인한다. 기존 프로세스2가 쓰는 설정은 유지한다.
 4. `node scripts/regular-billing.cjs check <DB명>`으로 설정 형식, DB와 명단 준비 상태를 확인한다. 이 명령은 결제선생에 통신하지 않으므로 실제 인증·발송 성공 여부는 별도로 확인한다.
 5. 한 건 검수에서는 반복 실행을 끄고, 검수 홈페이지에서 본인 번호로 한 건만 접수한다. 금액과 수신 번호를 확인한 후에만 `REGULAR27_PAYMENT_ENABLED=true`, `REGULAR27_BILLING_ENABLED=true`를 설정한다. **아래 send-one은 실제 발송 명령이다.** 발송 대기 목록의 관리번호와 ‘접수 번호’를 함께 사용한다.
-   - 발송은 `node scripts/regular-billing.cjs send-one <DB명> <관리번호> <접수번호>`로 한 번 실행한다.
+   - 대치온 작업자에서 `REGULAR27_LMS_ENABLED=true`로 `node scripts/regular-lms.cjs check-one <DB명> <관리번호> <접수번호>`를 실행한다. 결과가 `ready`이면 해당 신청의 청구 전 점검이 완료된 상태다.
+   - 점검 시작 시각 기준 2분 이내에 `node scripts/regular-billing.cjs send-one <DB명> <관리번호> <접수번호>`로 한 번만 발송한다. 점검이 만료되면 청구 내역을 먼저 조회한다.
    - 발송 후 10초 이상 지난 뒤 `node scripts/regular-billing.cjs poll-one <DB명> <관리번호> <접수번호>`로 조회한다. 다음 조회 시각이 오지 않았거나 관리번호와 접수번호가 한 건을 가리키지 않으면 `empty`가 반환될 수 있다. 이때 재발송하지 않는다. 검수자가 직접 결제하면 같은 명령으로 조회하고 승인일과 금액, 명단 작업 한 건을 대조한다. 이전 관리번호 단독 조회 명령도 지원하지만 단건 검수에는 두 번호를 모두 지정한다.
    - 검수 후 실발송을 다시 끈다. 승인 내역을 확인하기 전에는 추가 발송하지 않는다.
 

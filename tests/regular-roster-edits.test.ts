@@ -29,10 +29,8 @@ test('현장 온라인 접수 수정은 별도로 정렬된 두 명단의 해당
   assert.deepEqual(month.slice(0,8),[entry.studentKey,after.studentName,'온라인','온라인',400000,'홈페이지 청구 없음','확인','수동 확인'])
   assert.deepEqual([student[11],month[11]],['공통 메모','1월 메모'])
   assert.deepEqual([f.inputs.get(student)![10],f.inputs.get(month)![1]],formulas)
-  assert.deepEqual(f.writes[1].map(r=>r.updateCells!.start),[
-    ...[1,2,3,5].map(columnIndex=>({sheetId:target.masterGid,rowIndex:3,columnIndex})),
-    {sheetId:target.monthGid,rowIndex:2,columnIndex:6},
-  ])
+  assert.ok(f.writes[1].every(r=>!r.updateCells))
+  assert.deepEqual(f.history[2].slice(0,7),[entry.studentKey,entry.studentKey+'#2',after.studentName,after.studentPhone,'','별도 수납','확인'])
   assert.equal(await edit(f),'synced')
   assert.equal(f.writes.length,2)
   assert.equal(await edit(f,{...after,paid:false},after),'synced')
@@ -49,7 +47,8 @@ test('홈페이지 결제 건은 학생·보호자 정정 후에도 결제 내�
   assert.equal(f.all[1][3],revised.guardianPhone)
   assert.equal(f.all[1][5],'홈페이지 결제')
   assert.deepEqual(f.month[1].slice(4,7),[400000,'발송 완료','확인'])
-  assert.deepEqual(f.inputs.get(f.all[1])![1],{userEnteredValue:{stringValue:revised.studentName}})
+  assert.deepEqual(f.inputs.get(f.history[2])![2],{userEnteredValue:{stringValue:revised.studentName}})
+  assert.ok(!f.inputs.get(f.all[1])![1].userEnteredValue?.formulaValue?.includes(revised.studentName))
   assert.equal(await edit(f,{...revised,paid:false},revised),'review')
   assert.equal(f.writes.length,2)
 })
@@ -105,4 +104,99 @@ test('마지막 조회 시점에 행이 바뀌면 다른 학생에게 쓰지 않
   assert.equal(await publishRoster(shifted,target,after,before),'review')
   assert.equal(f.writes.length,1)
   assert.equal(f.all[2][1],before.studentName)
+})
+
+test('마지막 조회 뒤 두 탭을 정렬해도 수납액·연락처는 같은 관리번호에만 반영된다',async()=>{
+  const f=fixture()
+  const initial={...before,paid:true,noticePhone:'01000005555',paidAmount:839000,paidOn:'2027-01-03'}
+  const next={...after,paid:false,noticePhone:'01000006666',paidAmount:null,paidOn:null}
+  const other={...before,studentKey:'R27-009',id:otherId,studentName:'학생2',studentPhone:'01000007890',
+    guardianPhone:null,noticePhone:'01000007890',paid:true,paidAmount:123000,paidOn:'2027-01-04'}
+  assert.equal(await f.publish(initial),'synced')
+  assert.equal(await f.publish(other),'synced')
+  const original=structuredClone([f.all[2],f.month[2]])
+  const shifted={async call(...args:Parameters<typeof f.api.call>){
+    if(args[0]==='POST'){
+      for(const rows of [f.all,f.month]) [rows[1],rows[2]]=[rows[2],rows[1]]
+      // No address targeting a user row, no second write of the receipt.
+      const {requests}=args[2] as {requests:Book['writes'][number]}
+      assert.ok(requests.every(r=>!r.updateCells))
+      assert.equal(requests.filter(r=>r.appendCells).length,1)
+    }
+    return f.api.call(...args)
+  }}
+  assert.equal(await publishRoster(shifted,target,next,initial),'synced')
+  assert.deepEqual([f.all[1],f.month[1]],original)
+  assert.equal(f.all[2][2],next.studentPhone)
+  assert.equal(f.month[2][6],'미확인')
+  assert.deepEqual(f.month[2].slice(12),[next.noticePhone,'',''])
+  assert.equal(f.writes.length,3)
+  assert.equal(await edit(f,next,initial),'synced')
+  assert.equal(f.writes.length,3)
+})
+
+test('수납액과 수납 상태의 일괄 쓰기에 실패하면 둘 다 그대로 두고 상세정보 수동 변경 시 보류한다',async()=>{
+  const f=fixture()
+  const initial={...before,paid:true,noticePhone:'01000005555',paidAmount:839000,paidOn:'2027-01-03'}
+  const next={...initial,paid:false,paidAmount:null,paidOn:null}
+  assert.equal(await f.publish(initial),'synced')
+  const fail={async call(...args:Parameters<typeof f.api.call>){
+    if(args[0]==='POST') throw Error('가상 장애')
+    return f.api.call(...args)
+  }}
+  for(let n=0;n<5;n++)await assert.rejects(publishRoster(fail,target,next,initial),/WRITE_UNCONFIRMED/)
+  assert.equal(f.month[1][6],'확인')
+  assert.equal(f.month[1][13],839000)
+  f.month[1][13]=999999
+  assert.equal(await edit(f,next,initial),'review')
+  assert.equal(f.month[1][6],'확인')
+  assert.equal(f.writes.length,1)
+})
+
+test('자동 기록 원본이나 수납 상세 수식이 손상되면 정정하지 않는다',async()=>{
+  for (const alter of [
+    (f:Book)=>{f.history.splice(1,1)},
+    (f:Book)=>{f.history.push([...f.history[1]])},
+    (f:Book)=>{f.history[1][1]='R27-009#1'},
+    (f:Book)=>{f.history[1][2]='다른 학생'},
+    (f:Book)=>{f.inputs.get(f.month[1])![13]={userEnteredValue:{formulaValue:'=0'}}},
+    (f:Book)=>{f.month[0][12]='기타'},
+  ]){
+    const f=await inserted()
+    alter(f)
+    assert.equal(await edit(f),'review')
+    assert.equal(f.writes.length,1)
+  }
+})
+
+test('기존 방식의 자동 행은 직접 덮어쓰지 않고 운영자가 두 탭에서 대조한 뒤에만 확인한다',async()=>{
+  const f=await inserted()
+  f.history.splice(1)
+  f.ranges.splice(f.ranges.findIndex(m=>m.name.startsWith('regular_log_')),1)
+  const master=f.all[1], month=f.month[1]
+  for(const i of [1,2,3,5])f.inputs.get(master)![i]={}
+  for(const i of [6,12,13,14])f.inputs.get(month)![i]={}
+  assert.equal(await edit(f),'review')
+  assert.equal(master[2],before.studentPhone)
+  master[1]=month[1]=after.studentName
+  master[2]=after.studentPhone
+  master[3]=''
+  master[5]='별도 수납'
+  assert.equal(await edit(f),'review')
+  month[6]='확인'
+  assert.equal(await edit(f),'synced')
+  assert.equal(f.writes.length,1)
+})
+
+test('월별 수납 열에 기존 입력이나 빈칸을 표시하는 수식이 있으면 제목을 덮어쓰지 않는다',async()=>{
+  for(const existing of ['기존 수납 내역','']){
+    const f=fixture()
+    f.info[1].gridProperties.columnCount=18
+    const row=['R27-001']
+    row[12]=existing
+    f.month.push(row)
+    if(!existing)f.inputs.set(row,Array.from({length:13},(_,i)=>i===12?{userEnteredValue:{formulaValue:'=""'}}:{}))
+    assert.equal(await f.publish(before),'review')
+    assert.equal(f.writes.length,0)
+  }
 })

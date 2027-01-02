@@ -53,10 +53,16 @@ async function run(args, env, deps = {}) {
     // A paid bill must be able to queue its access work in the same transaction.
     await db.query('SELECT registration_id FROM regular27.lms_jobs LIMIT 0')
     await db.query('SELECT registration_id,lecture_id FROM regular27.lms_grants LIMIT 0')
+    if (cfg.command==='check' || cfg.command==='send-one') {
+      await db.query('SELECT registration_id FROM regular27.lms_bill_ready LIMIT 0')
+      if ((await db.query('SELECT missing FROM regular27.lms_source_check')).rows[0]?.missing!==false)
+        throw Error('REGULAR_LMS_CLAIM_SOURCES_REQUIRED')
+    }
     return imported
   })
   if (cfg.command === 'check') return {schema:'regular27',configured:true,rosterReady:ready}
-  const send = () => checked(db => sendNextBill(db,provider,cfg.sendScope))
+  // Missing gates fail dispatch closed without stopping receipt polling.
+  const send = () => checked(db => sendNextBill(db,provider,cfg.sendScope,true))
   const poll = () => checked(db => pollNextPayment(db,provider,cfg.pollScope))
   if (cfg.command === 'send-one') return {dispatch:await send()}
   if (cfg.command === 'poll-one') return {payment:await poll()}
@@ -91,7 +97,7 @@ if (require.main === module) {
   run(process.argv.slice(2),process.env,{signal:controller.signal})
     .then(result=>console.log(JSON.stringify(result)))
     .catch(error=>{
-      const safe = ['INVALID_COMMAND','LOOP_DISABLED','PAYMENT_DISABLED','BILLING_DISABLED',
+      const safe = ['INVALID_COMMAND','LOOP_DISABLED','PAYMENT_DISABLED','BILLING_DISABLED','REGULAR_LMS_CLAIM_SOURCES_REQUIRED',
         'START_TIME_REQUIRED','INVALID_BILLING_CALLBACK','BILLING_PROVIDER_NOT_CONFIGURED',
         'DATABASE_MISMATCH','REGULAR_NOT_READY','ROSTER_FILE_MISMATCH','DAECHION_DATABASE_NOT_CONFIGURED']
       console.error(safe.includes(error?.message) ? error.message : 'REGULAR_BILLING_FAILED')

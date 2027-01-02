@@ -9,6 +9,7 @@ const {parseOffer}=require('../.regular-build/lib/regular/policy.js')
 const {seedJanuary,rosterTargets,syncOne,requeueReview,checkRoster,missingRosterMonths}=require('../.regular-build/lib/regular/worker.js')
 
 const reliability=['012_access_checks.sql','013_bill_closure.sql','014_delivery_checks.sql','015_incident_times.sql','016_recipient_verification.sql']
+const safeguards=['017_roster_writes.sql','018_lms_safeguards.sql','019_notice_holds.sql']
 const updates={
   'migrate-billing':'002_billing.sql','migrate-lms':'003_lms.sql','migrate-discord':'004_discord.sql',
   'migrate-welcome':'005_welcome.sql','migrate-recovery':'006_recovery.sql','migrate-admin-edits':'007_admin_edits.sql',
@@ -16,6 +17,7 @@ const updates={
   'migrate-products':'010_products.sql',
   'migrate-alerts':'011_operational_alerts.sql',
   'migrate-reliability':reliability,
+  'migrate-safeguards':safeguards,
 }
 
 // One operation per connection. A stop finishes the current Sheets write and
@@ -39,8 +41,8 @@ async function rosterLoop(checked,api,targets,deps) {
       }
       const idle=result.status==='empty'||result.status==='missing-month'
       if(!idle)console.log(JSON.stringify({roster:result.status}))
-      // A normal append requires four Google reads. Pace the single replica.
-      delay=idle?10000:5000
+      // Up to six reads per correction. Leave room for metadata checks.
+      delay=idle?10000:7000
       backoff=5000
     } catch (error) {
       if(['DATABASE_MISMATCH','ROSTER_FILE_MISMATCH','DAECHION_DATABASE_NOT_CONFIGURED'].includes(error?.message))
@@ -91,12 +93,21 @@ async function run(args,env,deps={}) {
       await db.query('BEGIN')
       try{
         await db.query("SET LOCAL lock_timeout='5s'")
+        if(command==='migrate-safeguards'){
+          const {rows:[schema]}=await db.query(`SELECT to_regclass('regular27.recipient_checks') IS NOT NULL
+            AND to_regclass('regular27.lms_bill_checks') IS NULL AS ready`)
+          if(!schema.ready)throw Error('SAFEGUARDS_REQUIRE_SCHEMA_016')
+        }
         for(const file of files)await db.query(readFileSync(path.resolve(__dirname,'../db/regular',file),'utf8'))
+        if(command==='migrate-safeguards'){
+          await db.query(readFileSync(path.resolve(__dirname,'../db/regular-ops/safeguard-roles.sql'),'utf8'))
+          await require('./regular-roster-access.cjs').upgradeWriteTracking(db)
+        }
         // The upgraded workers need their new column grants before the web
         // service can list another course. A missing role rolls back 010.
         if(command==='migrate-products')
           await db.query(readFileSync(path.resolve(__dirname,'../db/regular-ops/product-roles.sql'),'utf8'))
-        if(upgrade||command==='migrate')
+        if(upgrade||command==='migrate'||command==='migrate-safeguards')
           await db.query(readFileSync(path.resolve(__dirname,'../db/regular-ops/alert-candidates.sql'),'utf8'))
         if(upgrade){
           await db.query(readFileSync(path.resolve(__dirname,'../db/regular-ops/alert-roles.sql'),'utf8'))

@@ -36,7 +36,10 @@ export type AlertWindow = { registrationSince: Date | null; errorSince: Date | n
 // Do not forward a provider response, an exception or a user-entered note.
 const reasons: Record<Stage, Record<string,string>> = {
   paid: { paid: '홈페이지 결제 확인 완료' },
-  billing: { quote: '신청 정보 또는 금액 불일치', send_unknown: '발송 결과 미확인' },
+  billing: { quote: '신청 정보 또는 금액 불일치', send_unknown: '발송 결과 미확인',
+    preflight_legacy:'기존 주문의 계정 생성 기록 대조 필요',preflight_quote:'청구 전 신청 내용 대조 필요',
+    preflight_course:'청구 전 강의 개설 상태 확인 필요',preflight_lesson:'청구 전 차시 구성 확인 필요',
+    preflight_tenant:'청구 전 대치온 사업장 대조 필요',preflight_catalog:'청구 전 대치온 조회 실패' },
   payment: {
     account: '결제선생 사업장 설정 확인 필요', reference: '청구번호 불일치',
     quote: '신청 정보 또는 금액 불일치', cancelled: '결제 취소 확인 필요',
@@ -44,6 +47,7 @@ const reasons: Record<Stage, Record<string,string>> = {
     read_failed: '결제선생 조회 3회 이상 실패',
   },
   lms: {
+    stale:'직접 등록 건의 수납과 수강 의사 재확인 필요',
     tenant: '대치온 사업장 설정 확인 필요', identity: '학생 이름 또는 연락처 대조 필요',
     binding: '기존 대치온 계정 대조 필요', lookup: '학생 조회 실패',
     create_unknown: '계정 생성 결과 미확인', payment: '수납 기록 대조 필요',

@@ -23,6 +23,32 @@ const clean = (v: string) => v.replace(/[ -]/g, '')
 const phone = (v: string) => /^010\d{8}$/.test(v)
 export const displayPhone = (value: string) => value.replace(/^(010)(\d{4})(\d{4})$/, '$1-$2-$3')
 
+// Keep the exact acknowledgement on transport retries. A new draft always
+// receives a new key, even when the same student is entered twice.
+export async function postRegistration(endpoint:string, key:string, input:{student:Student},
+  ack:{current:{key:string;token:string}|null}) {
+  const post=(token?:string)=>fetch(endpoint,{
+    method:'POST',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(30000),
+    headers:{'Content-Type':'application/json','Idempotency-Key':key},
+    body:JSON.stringify({...input,...(token && {guardianReview:token})}),
+  })
+  if(ack.current?.key===key)return post(ack.current.token)
+  const response=await post()
+  if(response.status!==409)return response
+  const conflict=await response.clone().json()
+  if(typeof conflict?.guardianReview!=='string')return response
+  const next=input.student.guardianPhone
+  const before=conflict.previousGuardian ? displayPhone(conflict.previousGuardian) : '미입력'
+  if(!window.confirm([
+    input.student.name+' 학생의 청구 전 홈페이지 신청과 보호자 번호가 다릅니다.',
+    '홈페이지 신청 · '+before, '직접 등록 · '+(next ? displayPhone(next) : '보호자 번호 삭제'),
+    '기존 번호를 유지하려면 취소하고 입력값을 수정하세요.',
+    '학생에게 확인한 직접 등록 정보로 대치온 연결을 진행할까요?',
+  ].join('\n')))return response
+  ack.current={key,token:conflict.guardianReview}
+  return post(ack.current.token)
+}
+
 export function fieldsForEdit({ student, noticePhone, evidence }: RecordDetail): Fields {
   const recipient = noticePhone === student.studentPhone ? 'student' :
     noticePhone === student.guardianPhone ? 'guardian' : 'other'

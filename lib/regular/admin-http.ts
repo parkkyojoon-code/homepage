@@ -1,5 +1,5 @@
 import type {LedgerClient} from '../daechion/ledger'
-import {adminBoard, adminClasses, confirmOnsite, IntakeError} from './ledger'
+import {adminBoard, adminClasses, confirmOnsite, GuardianMismatch, IntakeError} from './ledger'
 import {RegularPolicyError} from './policy'
 import { z } from 'zod'
 import { DiscordFlowError } from './discord-contract'
@@ -7,6 +7,7 @@ import { issueDiscord, requireRoster, withDiscordBoard } from './discord-store'
 import { withFollowupBoard } from './followup'
 import { recheckDiscordRoom, setRecoveryPaused, withRecoveryBoard } from './recovery-admin'
 import { editDetails, editRegistration, EditError } from './admin-edits'
+import { closedDetails, correctClosed } from './closed-edit'
 
 export interface AdminPorts {
   enabled:boolean
@@ -69,6 +70,8 @@ export async function regularAdmin(request:Request,ports:AdminPorts) {
     const params=new URL(request.url).searchParams
     const ids=params.getAll('id')
     if(request.method==='GET' && params.has('view')){
+      if(ids.length===1 && params.getAll('view').length===1 && params.get('view')==='closed')
+        return json(await ports.run(db=>closedDetails(db,ids[0])))
       if(ids.length || params.getAll('view').length!==1 || params.get('view')!=='classes')
         return error('등록 조회 범위를 확인해 주세요.',400)
       return json(await ports.run(db=>adminClasses(db,ports.allowHiddenStaff)))
@@ -108,10 +111,18 @@ export async function regularAdmin(request:Request,ports:AdminPorts) {
     if('failure' in body)return body.failure
     const input=body.data
     const key=request.headers.get('Idempotency-Key')??''
-    if(request.method==='PATCH')return json(await ports.run(c=>editRegistration(c,key,input)))
+    if(request.method==='PATCH'){
+      if(input && typeof input==='object' && 'action' in input && input.action==='correctClosed')
+        return json(await ports.run(c=>correctClosed(c,key,input)))
+      return json(await ports.run(c=>editRegistration(c,key,input)))
+    }
     const result=await ports.run(c=>confirmOnsite(c,key,input,Date.now(),ports.allowHiddenStaff))
     return json(result,result.duplicate?200:201)
   }catch(e){
+    if(e instanceof GuardianMismatch)return json({
+      guardianReview:e.review,previousGuardian:e.previous,
+      error:'홈페이지 신청과 보호자 번호가 다릅니다. 학생에게 확인한 뒤 변경해 주세요.',
+    },409)
     if(e instanceof EditError)return error(e.message,e.status)
     if(e instanceof RegularPolicyError)return error(e.message,e.code==='OFFER_UNAVAILABLE'?409:400)
     if(e instanceof IntakeError)return error(errors[e.code],e.code==='NOT_READY'?503:['INVALID_KEY','CHECK_DATE'].includes(e.code)?400:409)
@@ -123,7 +134,7 @@ const linkRequest=z.strictObject({
   registrationId:z.uuidv4(),studentKey:z.string().regex(/^R27-\d{3,10}$/),reissue:z.boolean(),
 })
 const recheckRequest=linkRequest.omit({reissue:true}).extend({recheck:z.literal(true)})
-const pauseRequest=linkRequest.omit({reissue:true}).extend({paused:z.boolean()})
+const pauseRequest=linkRequest.omit({reissue:true}).extend({paused:z.boolean(),beforeIssue:z.literal(true).optional()})
 
 export async function regularDiscordAdmin(request:Request,ports:AdminPorts) {
   try {
@@ -149,7 +160,7 @@ export async function regularDiscordAdmin(request:Request,ports:AdminPorts) {
       const {registrationId,studentKey,paused}=input.data
       await ports.run(async db=>{
         await requireRoster(db,ports.discordSheet)
-        await setRecoveryPaused(db,registrationId,studentKey,paused)
+        await setRecoveryPaused(db,registrationId,studentKey,paused,input.data.beforeIssue)
       })
       return json({paused})
     }

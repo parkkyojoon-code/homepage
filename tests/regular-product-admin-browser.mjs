@@ -38,6 +38,9 @@ const errors = []
 const alerts = {version:randomUUID(),registrationPhone:'',errorPhone:'',registrationReady:true,
   errorReady:false,workerStatus:'active',reviewCount:0,verificationReady:true,registrationVerified:false,errorVerified:false}
 const alertChanges = []
+const directHold={id:randomUUID(),binding:'a'.repeat(64),studentKey:'R27-999',classLabel:'검수 · 온라인',
+  source:'onsite',message:'자동 등록 대기',action:'pause',lastAction:null,holds:[]}
+const actions=[]
 let browser
 try {
   let ready = false
@@ -61,6 +64,17 @@ try {
     const json=(data,status=200)=>route.fulfill({status,json:data})
     if(path==='/api/admin/regular')return json({classes:[],registrations:[],billing:[]})
     if(path==='/api/admin/regular/deliveries')return json({healthy:true,issues:[],lastSeen:new Date().toISOString()})
+    if(path==='/api/admin/regular/lms-safeguards'){
+      if(req.method()==='POST'){
+        const {id,binding,action,lastAction}=directHold
+        assert.deepEqual(req.postDataJSON(),{id,binding,lastAction,action,checkedBy:'검수',confirmed:true})
+        actions.push(action)
+        directHold.action=action==='pause'?'resume':'pause'
+        directHold.lastAction=randomUUID()
+        return json({ok:true})
+      }
+      return json([directHold])
+    }
     if(path==='/api/admin/regular/alerts'){
       if(req.method()==='POST'){
         const {version,kind,code}=req.postDataJSON()
@@ -183,6 +197,20 @@ try {
   assert.deepEqual(records.get(original),originalCopy)
   await list()
   await page.getByRole('link',{name:'운영 알림톡 설정'}).click()
+  const board=page.getByRole('region',{name:'대치온 처리 점검'})
+  await board.locator('summary').click()
+  for(const name of ['자동 등록 중지','수납 재확인 후 재개']){
+    page.once('dialog',async dialog=>{
+      assert.equal(dialog.type(),'prompt')
+      page.once('dialog',confirm=>confirm.accept())
+      await dialog.accept('검수')
+    })
+    await board.getByRole('button',{name,exact:true}).click()
+  }
+  await board.getByText('R27-999 수납을 재확인했습니다.').waitFor()
+  assert.deepEqual(actions,['pause','resume'])
+  assert.ok(await fits(),'mobile direct enrollment controls overflow')
+  await board.locator('summary').click()
   const registrationPhone=input('신규 등록 완료 · 알림 받을 번호')
   const errorPhone=input('자동 처리 오류 · 알림 받을 번호')
   const apply=button('알림 설정 저장')
@@ -217,7 +245,7 @@ try {
   assert.equal((await errorPhone.inputValue()).replaceAll('-',''),'01000000002')
   assert.equal(alertChanges.length,2)
   assert.deepEqual(errors,[])
-  console.log('정규반 수업 관리 검수 통과 · 원본 보존, 새 상품과 이미지, 공개와 비공개, 모바일, 단과 분리, 운영 알림 설정')
+  console.log('정규반 수업 관리 검수 통과 · 원본 보존, 새 상품과 이미지, 공개와 비공개, 모바일, 단과 분리, 직접 등록 중지와 재개, 운영 알림 설정')
 } finally {
   if(browser)await browser.close()
   if(child.exitCode===null){const stopped=once(child,'exit');child.kill();await stopped}

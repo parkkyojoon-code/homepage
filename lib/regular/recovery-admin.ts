@@ -3,14 +3,15 @@ import type { LedgerClient } from '../daechion/ledger'
 import { DiscordFlowError } from './discord-contract'
 
 export async function withRecoveryBoard(db:LedgerClient,rows:Record<string,unknown>[]) {
-  const result=await db.query(`SELECT d.registration_id,p.paused_at IS NOT NULL AS paused,
+  const result=await db.query(`SELECT e.registration_id,p.paused_at IS NOT NULL AS paused,
+    d.registration_id IS NULL AS before_issue,
     (d.state='review' AND p.paused_at IS NULL AND d.discord_id IS NOT NULL
       AND d.guild_id IS NOT NULL AND d.role_id IS NOT NULL AND d.category_id IS NOT NULL
       AND (d.room_id IS NOT NULL OR d.room_started)) AS can_recheck,
     CASE WHEN q.state='sending' AND q.reserved_at<=now()-interval '2 minutes' THEN 'review'
       WHEN q.state='queued' AND q.requested_at<=now()-interval '5 minutes' THEN 'cancelled'
       ELSE q.state END AS status,q.requested_at
-    FROM regular27.confirmed_enrollments e JOIN regular27.discord_links d USING(registration_id)
+    FROM regular27.confirmed_enrollments e LEFT JOIN regular27.discord_links d USING(registration_id)
     LEFT JOIN regular27.discord_pauses p USING(registration_id)
     LEFT JOIN LATERAL (SELECT state,requested_at,reserved_at FROM regular27.discord_reissues
       WHERE registration_id=d.registration_id ORDER BY requested_at DESC LIMIT 1) q ON true`)
@@ -19,6 +20,7 @@ export async function withRecoveryBoard(db:LedgerClient,rows:Record<string,unkno
     const info=byId.get(row.id)
     if (!info) return row
     return {...row,recovery:{paused:info.paused,status:info.status,
+      ...(info.before_issue===true && {beforeIssue:true}),
       ...(info.can_recheck===true && {canRecheck:true}),
       at:info.requested_at?new Date(String(info.requested_at)).toISOString():null}}
   })
@@ -40,13 +42,17 @@ export async function recheckDiscordRoom(db:LedgerClient,id:string,key:string){
 
 // A stop applies to the academy connection flow only. Discord moderation and
 // withdrawals stay manual. Reopening does not recreate an invite, role or room.
-export async function setRecoveryPaused(db:LedgerClient,id:string,key:string,paused:boolean) {
+export async function setRecoveryPaused(db:LedgerClient,id:string,key:string,paused:boolean,beforeIssue=false) {
   await transaction(db,async()=>{
-    const {rows:[row]}=await db.query(`SELECT d.lease_until>now() AS busy
+    const registration=await db.query(`SELECT r.id
       FROM regular27.confirmed_enrollments e JOIN regular27.registrations r ON r.id=e.registration_id
-      JOIN regular27.discord_links d ON d.registration_id=e.registration_id
-      WHERE e.registration_id=$1 AND e.student_key=$2 FOR UPDATE OF r,d`,[id,key])
-    if (!row) throw new DiscordFlowError('invalid')
+      WHERE e.registration_id=$1 AND e.student_key=$2 FOR UPDATE OF r`,[id,key])
+    if (!registration.rows.length) throw new DiscordFlowError('invalid')
+    // Re-read after acquiring the registration lock. The sender may have
+    // committed a reservation while the staff member had the screen open.
+    const {rows:[row]}=await db.query(`SELECT lease_until>now() AS busy FROM regular27.discord_links
+      WHERE registration_id=$1 FOR UPDATE`,[id])
+    if (beforeIssue && row) throw new DiscordFlowError('conflict')
     if (!paused) {
       const resumed=await db.query('DELETE FROM regular27.discord_pauses WHERE registration_id=$1 RETURNING registration_id',[id])
       if (!resumed.rows.length) return
@@ -57,7 +63,7 @@ export async function setRecoveryPaused(db:LedgerClient,id:string,key:string,pau
           AND (state IN ('checking','creating') OR (state IN ('invite','rules') AND failures>0))`,[id])
       return
     }
-    if (row.busy || (await db.query(`SELECT 1 FROM regular27.discord_reissues
+    if (row?.busy || (await db.query(`SELECT 1 FROM regular27.discord_reissues
       WHERE registration_id=$1 AND state='sending' AND reserved_at>now()-interval '2 minutes'
       UNION ALL SELECT 1 FROM regular27.welcome_messages
       WHERE registration_id=$1 AND state='sending' AND reserved_at>now()-interval '2 minutes'`,[id])).rows.length)

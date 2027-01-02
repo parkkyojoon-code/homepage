@@ -3,7 +3,6 @@ import {automationTransaction as transaction} from '../daechion/automation-store
 import type {LedgerClient} from '../daechion/ledger'
 import type {SheetsApi} from '../daechion/sheets-publisher'
 import {checkRosterHeaders,januaryRoster,publishRoster,type RosterEntry,type RosterTarget} from './sheets'
-import {publishDetails} from './roster-details'
 
 export async function seedJanuary(db:LedgerClient,api:SheetsApi,target:RosterTarget) {
   const entries=await januaryRoster(api,target)
@@ -27,7 +26,7 @@ export async function insertJanuary(db:LedgerClient,entries:Awaited<ReturnType<t
   return {imported:entries.length,missingStudentPhone:entries.filter(e=>!e.studentPhone).length}
 }
 
-type Job=RosterEntry & {attempts:number;previousEntry:RosterEntry|null;noticePhone:string|null}
+type Job=RosterEntry & {attempts:number;previousEntry:RosterEntry|null}
 type Targets=Record<string,RosterTarget>
 export function rosterTargets(spreadsheetId:string, raw:string):Targets {
   let map:unknown
@@ -95,13 +94,19 @@ export async function syncOne(db:LedgerClient,api:SheetsApi,targets:Targets) {
   let state:'pending'|'review'|'synced'
   try{
     const target=targets[job.month]
-    state=target ? await publishRoster(api,target,job,job.previousEntry) : 'review'
-    if(state==='synced' && job.noticePhone)
-      state=await publishDetails(api,target,job,job.previousEntry)
+    state=target ? await publishRoster(api,target,job,job.previousEntry,async()=>{
+      // Persist before crossing the network. A lost POST response, a crash or
+      // subsequent GET failure must never look like a read-only failure.
+      const reserved=await db.query(`UPDATE regular27.roster_jobs SET write_started=true
+        WHERE registration_id=$1 AND lease=$2 AND state='pending' AND next_try>clock_timestamp()
+        RETURNING registration_id`,[job.id,lease])
+      if(!reserved.rows.length)throw Error('ROSTER_LEASE_EXPIRED')
+    }) : 'review'
   }catch{
     state=job.attempts<5?'pending':'review'
   }
   const saved=await db.query(`UPDATE regular27.roster_jobs SET state=$3,lease=NULL,
+      write_started=CASE WHEN $3='synced' THEN false ELSE write_started END,
       previous_entry=CASE WHEN $3='synced' THEN NULL ELSE previous_entry END,
       synced_at=CASE WHEN $3='synced' THEN now() ELSE NULL END,
       next_try=now()+interval '1 minute'*least(attempts,5)

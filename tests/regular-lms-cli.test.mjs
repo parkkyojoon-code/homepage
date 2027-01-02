@@ -21,6 +21,7 @@ function fixture(ready=true) {
   const queries=[]
   const db={async query(sql,args) {
     queries.push(sql)
+    if (sql==='SELECT missing FROM regular27.lms_source_check') return {rows:[{missing:false}]}
     if (sql.includes('current_database()')) {
       return {rows:[{name:dbName,matched:args[0]===env.REGULAR27_SHEET_ID,ready}]}
     }
@@ -28,7 +29,7 @@ function fixture(ready=true) {
     return {rows:[]}
   }}
   const deps={withClient:fn=>fn(db),chromium:{},fetcher:()=>assert.fail('unexpected network'),
-    runNext:()=>assert.fail('unexpected registration')}
+    checkWaiting:()=> 'empty',runNext:()=>assert.fail('unexpected registration')}
   return {db,deps,queries}
 }
 
@@ -79,6 +80,23 @@ test('지정 실행은 공유 세션과 읽기 전용 결제 조회로 접수 �
   assert.equal(calls,1)
   deps.runNext=async()=> 'manual'
   assert.deepEqual(await run(one,loop,deps),{lms:'manual'})
+})
+
+test('개별 청구 점검은 지정 신청만 조회하고 미설치된 과거 주문 연결을 보고한다',async()=>{
+  const {deps,db}=fixture()
+  deps.checkWaiting=async(client,ports,scope)=>{
+    assert.equal(client,db)
+    assert.deepEqual(scope,{studentKey,registrationId})
+    assert.equal(ports.payment.send,undefined)
+    return 'ready'
+  }
+  const args=['check-one',dbName,studentKey,registrationId]
+  await assert.rejects(run(args.slice(0,3),enabled,deps),/INVALID_COMMAND/)
+  assert.deepEqual(await run(args,enabled,deps),{preflight:'ready'})
+  const query=db.query
+  db.query=async(sql,args)=>sql.includes('lms_source_check') ? {rows:[{missing:true}]} : query(sql,args)
+  await assert.rejects(run(['check'],env,deps),/REGULAR_LMS_CLAIM_SOURCES_REQUIRED/)
+  await assert.rejects(run(args,enabled,deps),/REGULAR_LMS_CLAIM_SOURCES_REQUIRED/)
 })
 
 test('장애 후 대기 시간을 늘리고 정상 복귀 후 종료 요청을 따른다',async t=>{

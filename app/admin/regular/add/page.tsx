@@ -6,7 +6,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { ArrowLeft, CheckCircle2 } from 'lucide-react'
 import AccessChoice from '../AccessChoice'
 import RegistrationFields from '../RegistrationFields'
-import { displayPhone, emptyFields } from '../registration-form'
+import { displayPhone, emptyFields, postRegistration } from '../registration-form'
 import { accessScope, campusOptions, quickRequest, type Campus } from '../quick-registration'
 
 type Review = Exclude<ReturnType<typeof quickRequest>, string> & { key: string }
@@ -30,6 +30,7 @@ export default function AddRegularStudent() {
   const [saving, setSaving] = useState(false)
   const [uncertain, setUncertain] = useState(false)
   const submitting = useRef(false)
+  const guardianAck = useRef<{key:string;token:string}|null>(null)
   const campus = choices.find(c => c.courses[0]?.classId === group)
   const heading = useRef<HTMLHeadingElement>(null)
 
@@ -84,17 +85,13 @@ export default function AddRegularStudent() {
     setSaving(true)
     setError('')
     try {
-      const res = await fetch(endpoint, {
-        method: 'POST', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(30000),
-        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': review.key },
-        body: JSON.stringify(review.payload),
-      })
+      const res = await postRegistration(endpoint,review.key,review.payload,guardianAck)
       if (res.status === 401) return router.replace('/admin')
       if (res.status >= 500 || res.status === 408) throw new Error()
       const data = await res.json()
       if (!res.ok) {
         setError(data?.error || '등록할 학생 정보와 반을 다시 확인해 주세요.')
-        setReloadClasses(res.status === 409)
+        setReloadClasses(res.status === 409 && !data?.guardianReview)
         setUncertain(false)
         return
       }

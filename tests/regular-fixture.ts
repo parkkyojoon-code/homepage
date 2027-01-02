@@ -13,6 +13,8 @@ type Marker = { namedRangeId: string; name: string; range: { sheetId: number } }
 type Cell = { userEnteredValue?: { stringValue?: string; numberValue?: number; formulaValue?: string } }
 type Change = {
   addNamedRange?: { namedRange: Marker }
+  addSheet?: {properties: {sheetId:number;title:string;hidden:boolean;gridProperties:{rowCount:number;columnCount:number}}}
+  addProtectedRange?: {protectedRange:{range:{sheetId:number};warningOnly:boolean}}
   appendCells?: { sheetId: number; rows: { values: Cell[] }[] }
   appendDimension?: {sheetId:number;dimension:string;length:number}
   updateCells?: {
@@ -29,6 +31,7 @@ export function fixture(monthCount = 1) {
     properties: { title, sheetId: i ? target.monthGid+i-1 : target.masterGid, gridProperties: { rowCount: 1000, columnCount: 12 } },
     rows: [[...(i ? monthly : master)]] as (string | number)[][],
   }))
+  const history:(string|number)[][]=[]
   const ranges: Marker[] = []
   const writes: Change[][] = []
   const flags = { lostReply: false, readFailure: false, silentlyLost: false, staleHeader: false, delayLookup:false }
@@ -41,6 +44,27 @@ export function fixture(monthCount = 1) {
       if(value===''||value===undefined||value===null)return {}
       return {userEnteredValue:typeof value==='number'?{numberValue:value}:{stringValue:value}}
     })
+  }
+  function recalculate(affected:Set<string|number>){
+    for(const tab of tabs){
+      for(const row of tab.rows){
+        const key=row[0]
+        const raw=inputs.get(row)
+        if(!raw||!affected.has(key))continue
+        const count=history.filter(r=>r[0]===key).length
+        const source=history.find(r=>r[1]===key+'#'+count)
+        raw.forEach((cell,i)=>{
+          const formula=cell.userEnteredValue?.formulaValue
+          if(!formula)return
+          if(formula.includes('정규반 자동 기록 원본')){
+            const index=Number(/\$B\$2:\$J,(\d+),FALSE/.exec(formula)?.[1])
+            assert.ok(index>=2&&index<=9)
+            row[i]=formula.includes('<>"'+key+'"') && source ? source[index]??'' : '번호 대조'
+          }else if(tab===tabs[0])row[i]='입력됨'
+          else if(i!==1||!flags.delayLookup)row[i]=tabs[0].rows.find(r=>r[0]===key)?.[i]??'번호 대조'
+        })
+      }
+    }
   }
   let calls = 0
   const api: SheetsApi = {
@@ -73,11 +97,17 @@ export function fixture(monthCount = 1) {
         const query = new URLSearchParams(path.split('?')[1])
         assert.equal(query.get('valueRenderOption'), 'UNFORMATTED_VALUE')
         const requested = query.getAll('ranges')
-        assert.equal(requested.length, 2)
+        assert.ok(requested.length===2||requested.length===3)
         return { spreadsheetId: target.spreadsheetId, valueRanges: requested.map((range,i) => {
-          const tab=tabs.find(t=>range==="'" + t.properties.title + "'!A2:L1000")
+          const match = /^'([^']+)'!A([12]):([JLMNO])(\d+)$/.exec(range)
+          assert.ok(match)
+          const tab=tabs.find(t=>t.properties.title===match[1])
           assert.ok(tab && (i===0)===(tab===tabs[0]))
-          return { range: flags.staleHeader ? "'다른 월'!A2:L1000" : range, values:tab.rows.map(row=>row.slice(0,12)) }
+          assert.equal(Number(match[2]),i===2?1:2)
+          assert.equal(Number(match[4]),tab.properties.gridProperties.rowCount)
+          const end=match[3].charCodeAt(0)-64
+          assert.ok(end<=tab.properties.gridProperties.columnCount)
+          return { range: flags.staleHeader ? "'다른 월'!A2:L1000" : range, values:tab.rows.map(row=>row.slice(0,end)) }
         }) }
       }
       assert.equal(method, 'POST')
@@ -90,17 +120,13 @@ export function fixture(monthCount = 1) {
       }
       if (!flags.silentlyLost) {
         ranges.push(...updates)
-        for (const { appendCells: change } of requests) {
-          if (!change) continue
-          const tab = tabs.find(t => t.properties.sheetId === change.sheetId)!
-          const cells = change.rows[0].values
-          const key = cells[0].userEnteredValue?.stringValue
-          // Return calculated values as the Sheets API does.
-          const values = cells.map(({ userEnteredValue: v }, i) => v?.formulaValue
-            ? tab === tabs[0] ? '입력됨' : tabs[0].rows.find(r => r[0] === key)?.[i] ?? '번호 대조'
-            : v?.stringValue ?? v?.numberValue ?? '')
-          tab.rows.push(values)
-          inputs.set(values,structuredClone(cells))
+        const affected=new Set<string|number>()
+        for(const {addSheet,addProtectedRange} of requests){
+          if(addSheet){
+            assert.ok(addSheet.properties.hidden)
+            tabs.push({properties:addSheet.properties,rows:history})
+          }
+          if(addProtectedRange)assert.equal(addProtectedRange.protectedRange.warningOnly,false)
         }
         for(const {appendDimension:expand,updateCells: change} of requests) {
           if(expand){
@@ -134,11 +160,23 @@ export function fixture(monthCount = 1) {
             }
           })
         }
+        for (const { appendCells: change } of requests) {
+          if (!change) continue
+          const tab=tabs.find(t=>t.properties.sheetId===change.sheetId)!
+          for(const {values:cells} of change.rows){
+            assert.ok(cells.length<=tab.properties.gridProperties.columnCount)
+            const values=cells.map(({userEnteredValue:v})=>v?.stringValue??v?.numberValue??'')
+            tab.rows.push(values)
+            inputs.set(values,structuredClone(cells))
+            affected.add(values[0])
+          }
+        }
+        recalculate(affected)
       }
       if (flags.lostReply) throw Error('attempt ' + entry.studentName + entry.studentPhone)
       return { spreadsheetId: target.spreadsheetId, replies: requests.map(() => ({})) }
     },
   }
-  return { api, info: tabs.map(t => t.properties), all: tabs[0].rows, month: tabs[1].rows, months:tabs.slice(1).map(t=>t.rows), ranges,
+  return { api, history, info: tabs.map(t => t.properties), all: tabs[0].rows, month: tabs[1].rows, months:tabs.slice(1).map(t=>t.rows), ranges,
     calls: () => calls, writes, flags, inputs, publish: (e: Partial<RosterEntry> = {}) => publishRoster(api, target, { ...entry, ...e }) }
 }

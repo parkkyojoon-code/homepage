@@ -29,7 +29,7 @@ describe('정규반 최초 등록 명단 작업자',()=>{
   },when)
   let dbName, f
   before(async()=>{
-    for(const file of ['001_initial.sql','002_billing.sql','003_lms.sql','004_discord.sql','005_welcome.sql','006_recovery.sql','007_admin_edits.sql','008_manual_lms.sql','009_external_paid.sql'])
+    for(const file of ['001_initial.sql','002_billing.sql','003_lms.sql','004_discord.sql','005_welcome.sql','006_recovery.sql','007_admin_edits.sql','008_manual_lms.sql','009_external_paid.sql','017_roster_writes.sql'])
       await db.exec(readFileSync(new URL('../db/regular/'+file,import.meta.url),'utf8'))
     dbName=(await rows('SELECT current_database() AS name'))[0].name
   })
@@ -134,10 +134,11 @@ describe('정규반 최초 등록 명단 작업자',()=>{
     assert.equal(await pollNextPayment(db,provider,{all:true}),'paid')
     await onsite(2)
     await submit(3)
-    assert.deepEqual(await cycles(3),[5000,5000,10000])
+    assert.deepEqual(await cycles(3),[7000,7000,10000])
     assert.deepEqual(await states(),[
       {student_key:'R27-008',state:'synced',attempts:1},{student_key:'R27-009',state:'synced',attempts:1}])
-    assert.deepEqual([f.all.slice(0,8),f.month.slice(0,8)],original)
+    assert.deepEqual([f.all.slice(0,8),[f.month[0].slice(0,12),...f.month.slice(1,8)]],original)
+    assert.deepEqual(f.month[0].slice(12),['알림톡 수신 번호','실제 수납액(원)','수납일'])
     assert.deepEqual(f.month.slice(8).map(row=>row.slice(0,8)).sort(),[
       ['R27-008','검수 온라인 1','온라인','온라인',10000,'발송 완료','확인','관리자 화면 참조'],
       ['R27-009','검수 현강 2','현강','검수관 · 토',24000,'홈페이지 청구 없음','미확인','관리자 화면 참조']])

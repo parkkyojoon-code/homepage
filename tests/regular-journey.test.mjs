@@ -31,7 +31,7 @@ async function database(t){
     db=new PGlite()
     t.after(()=>db.close())
   }
-  for(const name of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits','008_manual_lms','009_external_paid']){
+  for(const name of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits','008_manual_lms','009_external_paid','017_roster_writes']){
     const sql=readFileSync(new URL('../db/regular/'+name+'.sql',import.meta.url),'utf8')
     if(db.exec)await db.exec(sql)
     else await db.query(sql)

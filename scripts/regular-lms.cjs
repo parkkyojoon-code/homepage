@@ -13,13 +13,13 @@ const fatal = value => value?.browserTerminationUnconfirmed === true ||
 const safe = new Set(['INVALID_COMMAND','LOOP_DISABLED','LMS_DISABLED','START_TIME_REQUIRED',
   'INVALID_BILLING_CALLBACK','BILLING_PROVIDER_NOT_CONFIGURED','LMS_CONFIGURATION_REQUIRED',
   'CONTENT_BROWSER_DISABLED','CONTENT_BROWSER_AUTH_REQUIRED','DATABASE_MISMATCH','REGULAR_NOT_READY',
-  'ROSTER_FILE_MISMATCH','DAECHION_DATABASE_NOT_CONFIGURED',restart])
+  'ROSTER_FILE_MISMATCH','DAECHION_DATABASE_NOT_CONFIGURED','REGULAR_LMS_CLAIM_SOURCES_REQUIRED',restart])
 
 function settings(args, env) {
   const [command, dbName, studentKey, registrationId] = args.length === 1 && args[0] === 'check'
     ? ['check',env.REGULAR27_DATABASE_NAME] : args
-  if (!['check','one','worker'].includes(command) || !dbName?.trim() ||
-      (command === 'one' ? args.length !== 4 || !/^R27-\d{3,10}$/.test(studentKey) ||
+  if (!['check','check-one','one','worker'].includes(command) || !dbName?.trim() ||
+      (command === 'one' || command === 'check-one' ? args.length !== 4 || !/^R27-\d{3,10}$/.test(studentKey) ||
         !z.uuidv4().safeParse(registrationId).success : args.length > 2)) throw Error('INVALID_COMMAND')
   if (command !== 'check' && env.REGULAR27_LMS_ENABLED !== 'true') throw Error('LMS_DISABLED')
   const from = env.REGULAR27_LMS_FROM
@@ -81,6 +81,11 @@ async function run(args, env, deps = {}) {
   const ready = await checked(async (db,imported) => {
     await db.query('SELECT phase,account,bill_id,paid_at FROM regular27.bills LIMIT 0')
     await db.query('SELECT registration_id,state,manual_access FROM regular27.lms_jobs LIMIT 0')
+    await db.query('SELECT registration_id,binding,reason FROM regular27.lms_guard LIMIT 0')
+    await db.query('SELECT registration_id,binding,state FROM regular27.lms_bill_checks LIMIT 0')
+    await db.query('SELECT registration_id,binding,held,offered,web_request FROM regular27.lms_bill_input LIMIT 0')
+    if (cfg.command.startsWith('check') && (await db.query('SELECT missing FROM regular27.lms_source_check')).rows[0]?.missing!==false)
+      throw Error('REGULAR_LMS_CLAIM_SOURCES_REQUIRED')
     if (ports.tagsEnabled) {
       if (typeof access.ensureRegularTag!=='function') throw Error('LMS_CONFIGURATION_REQUIRED')
       await db.query('SELECT tag_state,tag_updated_at FROM regular27.lms_jobs LIMIT 0')
@@ -93,9 +98,35 @@ async function run(args, env, deps = {}) {
   const runNext = deps.runNext ?? require('../.regular-build/lib/regular/lms.js').runNextLms
   const {signal} = deps
   const once = () => monitored(access, () => checked(db =>
-    signal?.aborted ? 'empty' : runNext(db,ports,cfg.scope)))
+    signal?.aborted ? 'empty' : runNext(db,ports,cfg.scope,true)))
   if (cfg.command === 'one') return {lms:await once()}
 
+  // A slow browser job or a failed catalog read must not serialise unrelated
+  // registration work. Only API reads, never browser or payment calls, here.
+  const checkWaiting=deps.checkWaiting ?? require('../.regular-build/lib/regular/lms.js').checkWaitingLms
+  if (cfg.command==='check-one') return {preflight:await checked(db=>checkWaiting(db,ports,cfg.scope))}
+  const stop=new AbortController()
+  const checking=signal ? AbortSignal.any([signal,stop.signal]) : stop.signal
+  const catalog=async()=>{
+    while (!checking.aborted) {
+      let wait=5000
+      try {
+        const status=await checked(db=>checking.aborted ? 'empty' : checkWaiting(db,ports,cfg.scope))
+        if (status!=='empty') wait=500
+      } catch {console.error('REGULAR_LMS_BILL_CHECK_FAILED')}
+      if (!checking.aborted) await pause(wait,undefined,{signal:checking}).catch(()=>{})
+    }
+  }
+  const pending=catalog()
+  try {return await enrollmentLoop(once,signal,deps.pause ?? pause)}
+  finally {
+    stop.abort()
+    // The browser restart path must not wait for a hung network call.
+    if (access.isAvailable()) await pending
+  }
+}
+
+async function enrollmentLoop(once,signal,delay) {
   let retryMs = 5000
   while (!signal?.aborted) {
     let wait
@@ -111,7 +142,7 @@ async function run(args, env, deps = {}) {
       retryMs = Math.min(60000,retryMs * 2)
     }
     if (signal?.aborted) break
-    try { await (deps.pause ?? pause)(wait,undefined,{signal}) }
+    try { await delay(wait,undefined,{signal}) }
     catch (error) { if (!signal?.aborted) throw error }
   }
   return {stopped:true}

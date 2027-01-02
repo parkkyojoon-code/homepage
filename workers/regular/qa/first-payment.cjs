@@ -38,7 +38,7 @@ async function initialize(db,catalog,pin){
   requireQA(state.empty)
   await db.query('BEGIN')
   try{
-    for(const file of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits','008_manual_lms','009_external_paid'])
+    for(const file of ['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits','008_manual_lms','009_external_paid','017_roster_writes','019_notice_holds'])
       await db.exec(readFileSync(resolve(__dirname,'../../../db/regular',file+'.sql'),'utf8'))
     await db.query("ALTER TABLE regular27.students ADD CHECK (student_key='R27-990028')")
     await db.query("CREATE UNIQUE INDEX qa_one_registration ON regular27.registrations ((true))")

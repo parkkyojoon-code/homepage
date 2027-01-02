@@ -275,7 +275,7 @@ export async function verifyCardSource(api: SheetsApi, config: CardConfig) {
 }
 
 // Keep only the outcome for each registration. Neither a row nor an address
-// leaves this lookup. A second candidate always requires a human comparison.
+// leaves this lookup. A name alone must never override a unique learner phone.
 function matchCards(config: CardConfig, students: CardStudent[],
   columns: Map<Header, GridData['rowData']>, now: number, sections:unknown) {
   const start = Date.parse(config.startsAt)
@@ -321,7 +321,12 @@ function matchCards(config: CardConfig, students: CardStudent[],
     const phone = mobile(read(h.studentPhone))
     const guardian = mobile(read(h.guardianPhone))
     const answer = read(h.class)
-    const matches = new Set(identityKeys(name, phone, guardian).flatMap(key => candidates.get(key) ?? []))
+    const learners = phone ? candidates.get(phone)?.filter(s => s.studentPhone === phone) : undefined
+    // An exact name + unique learner number rules out name-only homonyms.
+    // Keep every phone collision (including role swaps and shared guardians)
+    // and fall back to all candidates on a missing, ambiguous or wrong identity.
+    const identified = learners?.length === 1 && normalized(learners[0].name) === name
+    const matches = new Set(identityKeys(identified ? '' : name, phone, guardian).flatMap(key => candidates.get(key) ?? []))
     for (const student of matches) {
       const { studentKey, mode } = student
       const previous = results.get(studentKey)!

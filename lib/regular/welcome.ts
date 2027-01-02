@@ -54,6 +54,10 @@ export async function runNextWelcome(db:LedgerClient,provider:AlimtalkProvider,s
       r.section->>'productName' AS product_name,s.name ${eligible}
       ORDER BY e.confirmed_at,r.id LIMIT 1 FOR UPDATE OF r,s SKIP LOCKED`,params)
     if (!row) return null
+    // A pause can be committed while the locking SELECT still has an older
+    // snapshot of the eligibility view. Recheck with the registration locked.
+    if(!(await db.query('SELECT 1 FROM regular27.discord_eligible WHERE registration_id=$1',[row.id])).rows.length)
+      return null
     const id=String(row.id),receiptId=randomUUID()
     const {token}=await mintDiscordLink(db,id)
     const kind=row.mode==='online'?'online' as const:'offline' as const

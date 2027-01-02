@@ -19,9 +19,12 @@ test('one atomic onsite confirmation appends to both tabs, with no payment or ac
   assert.deepEqual(f.all[1], [entry.studentKey,entry.studentName,entry.studentPhone,entry.guardianPhone,
     '2027년 1월','명단 확인','미확인','','미확인','미확인','입력됨',''])
   assert.deepEqual(f.month[1], [entry.studentKey,entry.studentName,'현강',entry.classLabel,'','홈페이지 청구 없음',
-    '미확인','미등록','미확인','미확인','입력됨',''])
-  const written = f.writes[0].flatMap(c => c.appendCells ? [c.appendCells.rows[0].values] : [])
-  assert.deepEqual(written.map(cells => cells.flatMap((v, i) => v.userEnteredValue?.formulaValue ? [i] : [])), [[10],[1,8,9,10]])
+    '미확인','미등록','미확인','미확인','입력됨','','','',''])
+  const written = f.writes[0].flatMap(c => c.appendCells && [target.masterGid,target.monthGid].includes(c.appendCells.sheetId)
+    ? [c.appendCells.rows[0].values] : [])
+  assert.equal(f.history.length,2)
+  assert.equal(f.history[1][1],entry.studentKey+'#1')
+  assert.deepEqual(written.map(cells => cells.flatMap((v, i) => v.userEnteredValue?.formulaValue ? [i] : [])), [[1,2,3,5,10],[1,6,8,9,10,12,13,14]])
   for (const i of [1,8,9,10]) {
     const formula = written[1][i].userEnteredValue?.formulaValue ?? ''
     assert.ok(formula.includes('ROW()') && formula.includes('COUNTIF(') && formula.includes(',' + (i + 1) + ',FALSE)'))
@@ -38,7 +41,7 @@ test('paid website entries and separate onsite receipts preserve literal text an
       studentName: name, classLabel: label, tuition: 290000, paid: true }), 'synced')
     assert.equal(f.all[1][5], web ? '홈페이지 결제' : '별도 수납')
     assert.deepEqual(f.month[1].slice(2, 7), [web ? '온라인' : '현강',label,290000,web ? '발송 완료' : '홈페이지 청구 없음','확인'])
-    const cells = f.writes[0].flatMap(r => r.appendCells?.rows[0].values ?? [])
+    const cells = f.writes[0].flatMap(r => r.appendCells?.rows.flatMap(row=>row.values) ?? [])
     for (const value of [name, label, entry.studentPhone]) assert.ok(cells.some(c => c.userEnteredValue?.stringValue === value))
   }
 })
@@ -70,8 +73,9 @@ test('reuses a matching existing master only, leaving staff columns and the prev
   assert.equal(await f.publish({ guardianPhone: null }), 'synced')
   assert.equal(f.all.length, 2)
   assert.deepEqual(f.all[1], prior)
-  assert.equal(f.writes[0].length, 2)
-  assert.equal(f.writes[0].find(x => x.appendCells)?.appendCells?.sheetId, target.monthGid)
+  assert.equal(f.writes.length, 1)
+  assert.ok(f.writes[0].some(x=>x.appendCells?.sheetId===target.monthGid))
+  assert.ok(f.writes[0].every(x=>x.appendCells?.sheetId!==target.masterGid))
 })
 
 test('재시도 시 첫 수강월이 같은 시트 날짜만 인정하고 다른 월이나 숫자 문자열은 덮어쓰지 않는다', async () => {

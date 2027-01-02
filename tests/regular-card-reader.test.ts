@@ -152,6 +152,23 @@ test('a guardian, swapped roles, a name or an ambiguous response cannot establis
   assert.deepEqual(Array.from(shared.values(), r => r.reason), ['identity', 'identity'])
 })
 
+test('동명이인도 본인 번호가 다르면 각자의 카드와 배송지만 판정하고 실제 충돌은 보류한다', async () => {
+  const other = { ...student, studentKey: 'R27-010', studentPhone: '01000000003', guardianPhone: '01000000004' }
+  const otherResponse = { ...response, studentPhone: other.studentPhone, guardianPhone: other.guardianPhone,
+    deliveryPhone: other.studentPhone }
+  const pair = async (rows: Row[], b = other) =>
+    Array.from((await readCards(fixture(rows).api, config, [student, b])).values())
+  assert.deepEqual(await pair([response]), [submitted, missing])
+  assert.deepEqual(await pair([otherResponse, response]), [submitted, submitted])
+  assert.deepEqual(await pair([response, otherResponse, otherResponse]), [
+    submitted, { status: 'review', reason: 'duplicate', shipping: 'pending' },
+  ])
+  const hold = { status: 'review', reason: 'identity', shipping: 'pending' }
+  assert.deepEqual(await pair([{ ...response, guardianPhone: other.guardianPhone }]), [hold, hold])
+  assert.deepEqual(await pair([response], { ...other, studentPhone: student.studentPhone }), [hold, hold])
+  assert.deepEqual(await pair([{ ...response, deliveryPhone: other.studentPhone }]), [hold, missing])
+})
+
 test('연결 검수는 확정 학생 없이도 원본을 읽고 공백 행을 제외한 집계만 돌려준다', async () => {
   const old = { ...response, timestamp: 46200 }
   const empty = { ...second, timestamp: null, name: null, studentPhone: null }

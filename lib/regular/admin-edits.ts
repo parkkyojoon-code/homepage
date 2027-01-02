@@ -34,6 +34,12 @@ async function contactGuards(db:LedgerClient,id:string,identity:boolean) {
   const {rows:[link]}=await db.query('SELECT state,lease FROM regular27.discord_links WHERE registration_id=$1 FOR UPDATE',[id])
   if(link?.lease)throw new EditError('디스코드 연결을 처리 중입니다. 완료 후 다시 확인해 주세요.')
   if(link){
+    // Never resend after a lost acknowledgement. Retire only interrupted
+    // reservations, using the same two-minute boundary as the status board.
+    await db.query(`UPDATE regular27.welcome_messages SET state='review',reason='interrupted',finished_at=now()
+      WHERE registration_id=$1 AND state='sending' AND reserved_at<=now()-interval '2 minutes'`,[id])
+    await db.query(`UPDATE regular27.discord_reissues SET state='review',finished_at=now(),token_hash=NULL
+      WHERE registration_id=$1 AND state='sending' AND reserved_at<=now()-interval '2 minutes'`,[id])
     for(const table of ['welcome_messages','discord_reissues']){
       const sending=await db.query(`SELECT 1 FROM regular27.${table} WHERE registration_id=$1 AND state='sending' FOR UPDATE`,[id])
       if(sending.rows.length)throw new EditError('알림톡 발송 처리 중입니다. 발송 결과를 확인한 후 수정해 주세요.')
@@ -59,7 +65,7 @@ export async function editRegistration(db:LedgerClient,key:string,raw:unknown,no
   const input=parsed.data
   const {id,student,noticePhone,evidence,checkedBy,reason}=input
   const fingerprint=createHash('sha256').update(JSON.stringify(input)).digest('hex')
-  return transaction(db,async()=>{
+  const result=await transaction(db,async()=>{
     // Same registration / identity lock order as the intake and card workers.
     const ready=await db.query('SELECT 1 FROM regular27.intake WHERE singleton AND roster_imported_at IS NOT NULL FOR UPDATE')
     if(!ready.rows.length)throw new EditError('명단 연결을 확인해 주세요.',503)
@@ -70,7 +76,8 @@ export async function editRegistration(db:LedgerClient,key:string,raw:unknown,no
     }
     const {rows:[row]}=await db.query<Detail & Record<string,unknown>>(select+`,
       r.student_key,r.month,r.class_label,r.tuition,r.mode,r.paid_amount,r.paid_on::text AS paid_date,
-      r.notice_phone AS sheet_phone,j.state AS sync,j.attempts,j.lease,j.previous_entry`+from+' FOR UPDATE OF r,s,j',[id])
+      r.notice_phone AS sheet_phone,j.state AS sync,j.attempts,j.lease,j.previous_entry,
+      (to_jsonb(j)->>'write_started')::boolean AS write_started`+from+' FOR UPDATE OF r,s,j',[id])
     if(!row || row.version!==input.version)throw new EditError('등록 내용이 변경됐습니다. 최신 정보를 다시 불러와 주세요.')
     if((row.source==='onsite')!==!!evidence)throw new EditError('직접 등록 건의 수납 내역만 수정할 수 있습니다.',400)
     if(evidence?.kind==='receipt' && evidence.paidOn>new Date(now+9*3600000).toISOString().slice(0,10))
@@ -78,16 +85,26 @@ export async function editRegistration(db:LedgerClient,key:string,raw:unknown,no
     const changed=!isDeepStrictEqual(row.student,student)
     const recipient=row.noticePhone!==noticePhone
     if(!changed && !recipient && isDeepStrictEqual(row.evidence,evidence??null))throw new EditError('수정할 내용이 없습니다.',400)
-    if(row.lease || row.sync==='review' || (row.sync==='pending' && Number(row.attempts)>0))
-      throw new EditError('이전 시트 반영 결과를 먼저 확인해 주세요. 반영 완료 후 수정할 수 있습니다.')
+    async function holdOnConflict(message:string) {
+      if((changed||recipient) && row.write_started!=null) {
+        const hold=await db.query(`INSERT INTO regular27.discord_pauses(registration_id)
+          SELECT registration_id FROM regular27.confirmed_enrollments e WHERE e.registration_id=$1
+            AND NOT EXISTS (SELECT 1 FROM regular27.discord_links WHERE registration_id=$1)
+          ON CONFLICT DO NOTHING RETURNING registration_id`,[id])
+        if(hold.rows.length)return {held:true as const,message}
+      }
+      throw new EditError(message)
+    }
+    if(row.lease || (row.sync!=='synced' && (row.write_started ?? (row.sync==='review'|| Number(row.attempts)>0))))
+      return holdOnConflict('이전 시트 반영 결과를 먼저 확인해 주세요. 반영 완료 후 수정할 수 있습니다.')
     if(changed && (await db.query(`SELECT 1 FROM regular27.students
       WHERE student_key<>$1 AND (student_phone IN ($2,$3) OR guardian_phone IN ($2,$3)
         OR (student_phone IS NULL AND replace(name,' ','')=replace($4,' ','')))`,
     [row.student_key,student.studentPhone,student.guardianPhone,student.name])).rows.length)
-      throw new EditError('기존 명단의 다른 학생 또는 보호자 정보와 겹칩니다. 연락처를 다시 확인해 주세요.')
+      return holdOnConflict('기존 명단의 다른 학생 또는 보호자 정보와 겹칩니다. 연락처를 다시 확인해 주세요.')
     const {rows:[lms]}=await db.query(`SELECT state,student_id,creation_attempted FROM regular27.lms_jobs
       WHERE registration_id=$1 FOR UPDATE`,[id])
-    if(lms?.state==='running')throw new EditError('대치온 등록을 처리 중입니다. 완료 후 다시 확인해 주세요.')
+    if(lms?.state==='running')return holdOnConflict('대치온 등록을 처리 중입니다. 완료 후 다시 확인해 주세요.')
     if(changed && lms?.state==='pending' && (lms.student_id || lms.creation_attempted))
       await db.query("UPDATE regular27.lms_jobs SET state='review',issue='binding' WHERE registration_id=$1",[id])
     if(changed||recipient)await contactGuards(db,id,changed)
@@ -113,4 +130,7 @@ export async function editRegistration(db:LedgerClient,key:string,raw:unknown,no
       previous_entry=$2,synced_at=NULL WHERE registration_id=$1`,[id,before?JSON.stringify(before):null])
     return {ok:true,duplicate:false}
   })
+  // The hold must commit even when the edit itself is declined.
+  if('held' in result)throw new EditError(result.message+' 첫 안내 발송을 보류했습니다. 번호 정정 후 첫 안내를 다시 허용해 주세요.')
+  return result
 }

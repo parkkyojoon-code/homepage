@@ -118,6 +118,9 @@ jobs:
           docker run --rm --network none regular-worker:ci node -e "
             require('./.regular-build/lib/regular/lms.js')
             require('./scripts/regular.cjs')
+            const fs=require('node:fs')
+            for(const file of fs.readFileSync('./scripts/regular.cjs','utf8').match(/db\/regular-ops\/[\w-]+\.sql/g))
+              fs.accessSync(file,fs.constants.R_OK)
             require('./scripts/regular-billing.cjs')
             require('./scripts/regular-lms.cjs')
             require('./scripts/regular-discord.cjs')

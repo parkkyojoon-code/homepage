@@ -1,5 +1,26 @@
 -- Install after 015. The sender sees only currently actionable rows. Keep
 -- links, Discord IDs, contents of quotes, payer numbers and receipts private.
+-- Keep the same alert contract on 016 and 019. A hold overrides a generic
+-- delay only while it is actionable, with a stable clock across polling.
+DO $holds$
+BEGIN
+  IF to_regclass('regular27.lms_guard') IS NULL THEN
+    CREATE OR REPLACE VIEW regular27.processing_holds AS
+      SELECT NULL::uuid AS registration_id,NULL::text AS problem,NULL::timestamptz AS since WHERE false;
+  ELSE
+    CREATE OR REPLACE VIEW regular27.processing_holds AS
+      SELECT c.registration_id,'preflight_' || c.issue AS problem,c.issue_since AS since
+        FROM regular27.lms_bill_checks c JOIN regular27.registrations r ON r.id=c.registration_id
+        WHERE r.state='waiting' AND c.issue IS NOT NULL
+      UNION ALL
+      SELECT g.registration_id,g.reason,
+        CASE WHEN g.reason='stale' AND g.event_at<=now()-interval '24 hours'
+             THEN g.event_at+interval '24 hours' ELSE g.event_at END
+        FROM regular27.lms_guard g WHERE g.can_manage AND g.reason IS NOT NULL;
+  END IF;
+END
+$holds$;
+REVOKE ALL ON regular27.processing_holds FROM PUBLIC;
 CREATE OR REPLACE VIEW regular27.alert_candidates WITH (security_barrier=true) AS
 WITH last_card AS (
   SELECT registration_id, max(checked_at) OVER () + interval '15 minutes' AS due
@@ -17,6 +38,7 @@ SELECT r.id AS registration_id, s.student_key, s.name AS student_name,
        -- Keep legacy keys stable. A retry within the same incident must not
        -- advance its clock, even when the provider changes the next poll time.
        CASE
+         WHEN a.stage IN ('billing','lms') AND a.problem=hold.problem THEN hold.since
          WHEN a.stage='cards' AND a.problem<>'delayed' THEN c.alert_since
          WHEN a.stage='cardSync' THEN file.due
          WHEN a.stage='discord' AND a.problem='invite_pending' THEN d.invite_started_at
@@ -31,6 +53,7 @@ SELECT r.id AS registration_id, s.student_key, s.name AS student_name,
 FROM regular27.registrations r
 JOIN regular27.students s USING (student_key)
 LEFT JOIN regular27.bills b ON b.registration_id=r.id
+LEFT JOIN regular27.processing_holds hold ON hold.registration_id=r.id
 LEFT JOIN regular27.confirmed_enrollments e ON e.registration_id=r.id
 LEFT JOIN regular27.lms_jobs l ON l.registration_id=r.id
 LEFT JOIN regular27.roster_jobs j ON j.registration_id=r.id
@@ -70,10 +93,12 @@ CROSS JOIN LATERAL (SELECT
 CROSS JOIN LATERAL (VALUES
   ('paid', CASE WHEN r.source='web' AND e.registration_id IS NOT NULL THEN 'paid' END, r.confirmed_at),
   ('billing', CASE
+    WHEN r.state='waiting' AND hold.problem IS NOT NULL THEN hold.problem
     WHEN r.state='waiting' AND b.registration_id IS NULL AND f.bill_overdue<=now() THEN 'delayed'
     WHEN b.phase='review' AND b.reason='quote' AND b.sent_at IS NULL THEN 'quote'
     WHEN b.phase='sending' AND f.bill_overdue<=now() THEN 'send_unknown' END,
-    CASE WHEN b.phase='review' THEN coalesce(b.alert_since,b.reserved_at) ELSE f.bill_overdue END),
+    CASE WHEN r.state='waiting' AND hold.problem IS NOT NULL THEN hold.since
+         WHEN b.phase='review' THEN coalesce(b.alert_since,b.reserved_at) ELSE f.bill_overdue END),
   ('payment', CASE WHEN r.state='reserved' THEN CASE
     WHEN b.phase='review' AND (b.reason<>'quote' OR b.sent_at IS NOT NULL) THEN b.reason
     WHEN b.phase IN ('waiting','uncertain') AND b.reason='account' THEN 'account'
@@ -82,10 +107,13 @@ CROSS JOIN LATERAL (VALUES
     CASE WHEN b.phase='review' OR b.reason='account' OR b.read_failures>=3
          THEN coalesce(b.alert_since,b.checked_at,b.reserved_at) ELSE f.bill_overdue END),
   ('lms', CASE WHEN r.state='confirmed' THEN CASE
+    WHEN hold.problem='paused' THEN NULL
+    WHEN hold.problem='stale' THEN 'stale'
     WHEN l.state='review' OR (l.state='running' AND l.attempts>5 AND l.issue IS NOT NULL) THEN l.issue
     WHEN l.state IS NULL AND f.lms_overdue<=now() THEN 'missing'
     WHEN l.state IN ('pending','running') AND f.lms_overdue<=now() THEN 'delayed' END END,
-    CASE WHEN l.alert_since IS NOT NULL THEN l.alert_since
+    CASE WHEN hold.problem='stale' THEN hold.since
+         WHEN l.alert_since IS NOT NULL THEN l.alert_since
           WHEN l.state='review' OR (l.state='running' AND l.attempts>5 AND l.issue IS NOT NULL)
             THEN coalesce(l.linked_at,r.confirmed_at)
          ELSE f.lms_overdue END),

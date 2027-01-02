@@ -47,7 +47,8 @@ export function frozenJob(r:Row, billId:string): BillSendJob | null {
   } catch {return null}
 }
 
-export async function sendNextBill(db:LedgerClient, provider:BillingProvider, scope:Target | z.infer<typeof batch>) {
+export async function sendNextBill(db:LedgerClient, provider:BillingProvider, scope:Target | z.infer<typeof batch>,
+  requireGate=false) {
   const target = z.union([one,batch]).parse(scope)
   const accountId = account.parse(provider.accountId)
   const job = await transaction(db, async () => {
@@ -55,17 +56,38 @@ export async function sendNextBill(db:LedgerClient, provider:BillingProvider, sc
     // switch to onsite until this transaction commits, never after it.
     const ready = await db.query('SELECT singleton FROM regular27.intake WHERE singleton AND roster_imported_at IS NOT NULL FOR UPDATE')
     if (!ready.rows.length) throw Error('REGULAR_NOT_READY')
-    const {rows:[row]} = await db.query(`SELECT r.*,s.name,s.student_phone,s.guardian_phone,s.preexisting,
+    const gated=requireGate || (await db.query("SELECT to_regclass('regular27.lms_bill_ready') IS NOT NULL AS present")).rows[0].present===true
+    const skipped:string[]=[]
+    let row:Row
+    for (;;) {
+      const {rows:[candidate]} = await db.query(`SELECT r.*,s.name,s.student_phone,s.guardian_phone,s.preexisting,
         EXISTS(SELECT 1 FROM regular27.requests a WHERE a.registration_id=r.id AND a.source='web') AS has_request
       FROM regular27.registrations r JOIN regular27.students s USING(student_key)
       WHERE r.state='waiting' AND r.source='web' AND (r.web_quote->>'productId') ~ $1
         AND (($2::text IS NOT NULL AND r.student_key=$2) OR r.created_at >= $3::timestamptz)
         AND ($4::uuid IS NULL OR r.id=$4)
+        AND NOT (r.id=ANY($5::uuid[]))
+        ${gated ? 'AND EXISTS(SELECT FROM regular27.lms_bill_ready ok WHERE ok.registration_id=r.id)' : ''}
         AND NOT EXISTS(SELECT 1 FROM regular27.bills b WHERE b.registration_id=r.id)
       ORDER BY r.created_at,r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED`,
       [regularProductPattern,'studentKey' in target ? target.studentKey : null,'from' in target ? target.from : null,
-        'registrationId' in target ? target.registrationId : null])
-    if (!row) return null
+        'registrationId' in target ? target.registrationId : null,skipped])
+      if (!candidate) return null
+      if (!gated) {row=candidate;break}
+      // Process 2 reserves login numbers under the same advisory keys. Never
+      // wait on another order while holding the shared intake lock. Re-read
+      // after acquiring both keys so a just-committed claim is also visible.
+      let busy=false
+      for (const phone of [candidate.student_phone,candidate.guardian_phone].filter(Boolean).sort()) {
+        const lock=await db.query('SELECT pg_try_advisory_xact_lock(61131,hashtext($1)) AS ok',[phone])
+        if (!lock.rows[0]?.ok) {busy=true;break}
+      }
+      if (!busy && (await db.query('SELECT FROM regular27.lms_bill_ready WHERE registration_id=$1',[candidate.id])).rows.length) {
+        row=candidate
+        break
+      }
+      skipped.push(String(candidate.id))
+    }
     const billId = allocateId()
     const payload = frozenJob(row,billId)
     const reason = !payload ? 'quote' : null

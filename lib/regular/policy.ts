@@ -28,7 +28,7 @@ const singleLine = z.string().regex(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]*$/u).normalize
 const id = singleLine.min(1).max(100).regex(/^\S+$/u)
 const won = z.number().int().positive().max(2147483647)
 const phone = singleLine.max(40).transform(s => s.replace(/[ -]/g, '')).pipe(z.string().regex(/^010\d{8}$/))
-const studentSchema = z.strictObject({
+export const studentSchema = z.strictObject({
   name: singleLine.trim().transform(s => s.replace(/\s+/gu, ' ')).pipe(z.string().max(80).regex(/\p{L}/u)),
   studentPhone: phone,
   guardianPhone: z.union([phone, singleLine.trim().length(0)]).nullish().transform(value => value || null),
@@ -52,6 +52,7 @@ const checkedBy = singleLine.trim().min(1).max(40)
 const onsiteSchema = z.strictObject({
   student: studentSchema, classId: id, checkedBy, evidence, noticePhone: phone.optional(),
   manualAccess: z.boolean().optional(),
+  guardianReview: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 })
 export type OnsiteRegistration = z.output<typeof onsiteSchema>
 export type OnsiteEvidence = OnsiteRegistration['evidence']
@@ -65,6 +66,11 @@ export function parseOnsite(raw: unknown): OnsiteRegistration {
 export const editSchema = z.strictObject({
   id:z.uuidv4(), version:z.number().int().nonnegative(), student:studentSchema,
   noticePhone:phone, checkedBy, reason:reference, evidence:evidence.optional(), acknowledged:z.literal(true),
+})
+
+export const closedEditSchema=z.strictObject({
+  action:z.literal('correctClosed'),id:z.uuidv4(),version:z.number().int().nonnegative(),
+  student:studentSchema,checkedBy,reason:reference,identityChecked:z.literal(true),
 })
 
 const lmsId = id.regex(/^[1-9]\d*$/).refine(value => Number.isSafeInteger(Number(value)))

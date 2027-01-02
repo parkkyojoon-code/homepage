@@ -37,6 +37,8 @@ export async function issueDiscord(db:DB,id:string,key:string,reissue:boolean) {
       JOIN regular27.registrations r ON r.id=e.registration_id
       WHERE e.registration_id=$1 AND e.student_key=$2 FOR UPDATE OF r`,[id,key])
     if (!eligible) throw new DiscordFlowError('invalid')
+    if (!(await db.query('SELECT 1 FROM regular27.discord_eligible WHERE registration_id=$1',[id])).rows.length)
+      throw new DiscordFlowError('conflict')
     if (reissue && (await db.query("SELECT to_regclass('regular27.welcome_messages') AS messages")).rows[0]?.messages) {
       const {rows:[active]}=await db.query("SELECT reserved_at>now()-interval '2 minutes' AS recent FROM regular27.welcome_messages WHERE registration_id=$1 AND state='sending' FOR UPDATE",[id])
       if (active?.recent) throw new DiscordFlowError('conflict')

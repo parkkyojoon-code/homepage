@@ -21,6 +21,7 @@ function fixture(ready=true) {
   const db={async query(sql) {
     assert.match(sql,/^SELECT /)
     queries.push(sql)
+    if (sql.includes('regular27.lms_source_check')) return {rows:[{missing:false}]}
     return {rows:[{name:'fixture',matched:true,ready,db:'fixture',imported:'123.45'}]}
   }}
   const unexpected=()=>assert.fail('unexpected request')

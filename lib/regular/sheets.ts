@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { appendVersion, detailHeadings, details, formula, key, literal, projected, source, sourceValues } from './roster-details'
 import type { SheetsApi } from '../daechion/sheets-publisher'
 
 export interface RosterEntry {
@@ -14,6 +15,9 @@ export interface RosterEntry {
   paid: boolean
   tuition: number | null
   managedLms?: boolean
+  noticePhone?: string | null
+  paidAmount?: number | null
+  paidOn?: string | null
 }
 
 export interface RosterTarget {
@@ -39,12 +43,13 @@ const entrySchema = z.object({
   mode: z.enum(['online','offline']), source: z.enum(['onsite','web']), paid: z.boolean(),
   tuition: z.number().int().positive().max(2147483647).nullable(),
   managedLms: z.boolean().optional(),
-}).refine(e => e.source === 'onsite' || (e.paid && e.tuition !== null))
+  noticePhone: phone.nullish(), paidAmount: z.number().int().positive().nullish(), paidOn: z.iso.date().nullish(),
+}).refine(e => (e.paidAmount == null) === (e.paidOn == null)).refine(e => e.source === 'onsite' || (e.paid && e.tuition !== null))
 
 const metadata = z.object({
   spreadsheetId: z.string(),
   sheets: z.array(z.object({ properties: z.object({
-    sheetId: gid, title: z.string(),
+    sheetId: gid, title: z.string(), hidden: z.boolean().optional(),
     gridProperties: z.object({ rowCount: z.number().int(), columnCount: z.number().int() }).optional(),
   }) })),
   namedRanges: z.array(z.object({ namedRangeId: z.string(), name: z.string(), range: z.object({
@@ -52,10 +57,10 @@ const metadata = z.object({
     startColumnIndex: gid.optional(), endColumnIndex: gid.optional(),
   }) })).optional(),
 })
-const row = z.array(z.union([z.string(), z.number(), z.boolean(), z.null()])).max(12)
+const row = z.array(z.union([z.string(), z.number(), z.boolean(), z.null()])).max(15)
 const values = z.object({
   spreadsheetId: z.string(),
-  valueRanges: z.array(z.object({ range: z.string(), values: z.array(row).min(1).max(maxRows) })).length(2),
+  valueRanges: z.array(z.object({ range: z.string(), values: z.array(row).min(1).max(source.capacity) })).min(2).max(3),
 })
 type Row = z.infer<typeof row>
 type Marker = { namedRangeId: string; name: string; range: { sheetId: number } }
@@ -72,11 +77,12 @@ async function request(api: SheetsApi, path: string, body?: unknown) {
 
 async function read(api: SheetsApi, target: RosterTarget, month: string, headersOnly = false) {
   const root = '/spreadsheets/' + target.spreadsheetId
-  const fields = 'spreadsheetId,sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))' +
+  const fields = 'spreadsheetId,sheets(properties(sheetId,title,hidden,gridProperties(rowCount,columnCount)))' +
     (headersOnly ? '' : ',namedRanges(namedRangeId,name,range(sheetId,startRowIndex,endRowIndex,startColumnIndex,endColumnIndex))')
   const info = metadata.safeParse(await request(api, root + '?fields=' + fields))
   if (!info.success || info.data.spreadsheetId !== target.spreadsheetId) return null
   const ranges: string[] = []
+  let monthWidth = 12
   for (const [id, title] of [[target.masterGid, masterTitle], [target.monthGid, monthTitle(month)]] as const) {
     const matches = info.data.sheets.filter(s => s.properties.sheetId === id || s.properties.title === title)
     const sheet = matches[0]?.properties
@@ -84,17 +90,33 @@ async function read(api: SheetsApi, target: RosterTarget, month: string, headers
     // Never fit a large sheet into a truncated read that might hide a duplicate.
     if (matches.length !== 1 || sheet.sheetId !== id || sheet.title !== title || !grid ||
         grid.columnCount < 12 || grid.rowCount < 2 || grid.rowCount > maxRows) return null
-    ranges.push("'" + title + "'!A2:L" + (headersOnly ? 2 : grid.rowCount))
+    if (!headersOnly && id === target.monthGid) monthWidth = Math.min(15, grid.columnCount)
+    const end = id === target.monthGid ? String.fromCharCode(64 + monthWidth) : 'L'
+    ranges.push("'" + title + "'!A2:" + end + (headersOnly ? 2 : grid.rowCount))
+  }
+  const logs = info.data.sheets.filter(s => s.properties.sheetId === source.sheetId || s.properties.title === source.title)
+  if (logs.length) {
+    const sheet = logs[0].properties
+    const grid = sheet.gridProperties
+    if (logs.length !== 1 || sheet.sheetId !== source.sheetId || sheet.title !== source.title || !sheet.hidden ||
+        !grid || grid.columnCount !== source.header.length || grid.rowCount > source.capacity || grid.rowCount < 2) return null
+    if (!headersOnly) ranges.push("'" + source.title + "'!A1:J" + grid.rowCount)
+  } else if (!headersOnly && info.data.namedRanges?.some(m => m.name.startsWith('regular_log_'))) {
+    return null
   }
   const query = ranges.map(range => 'ranges=' + encodeURIComponent(range)).join('&')
   const result = values.safeParse(await request(api, root + '/values:batchGet?majorDimension=ROWS&valueRenderOption=UNFORMATTED_VALUE&' + query))
   if (!result.success || result.data.spreadsheetId !== target.spreadsheetId) return null
   const tabs = result.data.valueRanges
+  if (tabs.length !== ranges.length || tabs.some((tab, i) => tab.range !== ranges[i])) return null
+  if (tabs[2] && source.header.some((v, i) => tabs[2].values[0][i] !== v)) return null
   for (const [i, header] of [masterHeader, monthHeader].entries()) {
     if (tabs[i].range !== ranges[i] || (headersOnly && tabs[i].values.length !== 1) ||
         header.some((v, j) => tabs[i].values[0][j] !== v)) return null
   }
-  return { master: tabs[0].values.slice(1), monthly: tabs[1].values.slice(1), markers: info.data.namedRanges ?? [] }
+  return { master: tabs[0].values.slice(1), monthly: tabs[1].values.slice(1), markers: info.data.namedRanges ?? [],
+    history: tabs[2]?.values.slice(1) ?? null, masterGid: target.masterGid,
+    monthWidth, monthHeader: tabs[1].values[0], monthRange: ranges[1] }
 }
 
 // A readiness probe must work after the initial seven students have been imported.
@@ -103,21 +125,18 @@ export async function checkRosterHeaders(api: SheetsApi, target: RosterTarget, m
   if (!await read(api,target,month,true)) throw Error('ROSTER_LAYOUT_MISMATCH')
 }
 
-const literal = (v: string | number | null) => v === null ? {} :
-  { userEnteredValue: typeof v === 'string' ? { stringValue: v } : { numberValue: v } }
-const formula = (formulaValue: string) => ({ userEnteredValue: { formulaValue } })
-// The row number is assigned by Sheets on append. Never derive it from a stale row count.
-const key = 'INDEX($A:$A,ROW())'
 const student = 'INDEX($C:$C,ROW())'
 const lookup = (col: number) => formula(`=IF(${key}="","",IF(COUNTIF('전체 학생 명단'!$A$3:$A,${key})<>1,"번호 대조",VLOOKUP(${key},'전체 학생 명단'!$A$3:$K,${col},FALSE)))`)
 function masterFields(e: RosterEntry) {
   const evidence = e.source === 'web' ? '홈페이지 결제' : e.paid ? '별도 수납' : '명단 확인'
   return [e.studentKey,e.studentName,e.studentPhone,e.guardianPhone,monthTitle(e.month),evidence]
 }
-function newStudent(e: RosterEntry) {
+function newStudent(e: RosterEntry, legacy = false) {
   const tracked=e.managedLms ? '관리자 화면 참조' : '미확인'
   return [
-    ...[...masterFields(e),tracked,null,tracked,tracked].map(literal),
+    ...(legacy ? masterFields(e).map(literal) : [literal(e.studentKey), projected(e,0), projected(e,1),
+      projected(e,2), literal(monthTitle(e.month)), projected(e,3)]),
+    ...[tracked,null,tracked,tracked].map(literal),
     formula(`=IF(${key}="","",IF(REGEXMATCH(REGEXREPLACE(TO_TEXT(${student}),"[- .]",""),"^010[0-9]{8}$"),"입력됨","번호 필요"))`),
     literal(null),
   ]
@@ -126,9 +145,11 @@ function monthFields(e: RosterEntry) {
   return [e.mode === 'online' ? '온라인' : '현강', e.classLabel, e.tuition,
     e.source === 'web' ? '발송 완료' : '홈페이지 청구 없음', e.paid ? '확인' : '미확인']
 }
-function newMonth(e: RosterEntry) {
-  return [literal(e.studentKey), lookup(2), ...monthFields(e).map(literal),
-    literal(e.managedLms ? '관리자 화면 참조' : '미등록'), lookup(9), lookup(10), lookup(11), literal(null)]
+function newMonth(e: RosterEntry, legacy = false) {
+  return [literal(e.studentKey), lookup(2), ...monthFields(e).slice(0,4).map(literal),
+    legacy ? literal(monthFields(e)[4]) : projected(e,4),
+    literal(e.managedLms ? '관리자 화면 참조' : '미등록'), lookup(9), lookup(10), lookup(11), literal(null),
+    ...(legacy ? details(e).map(literal) : [projected(e,5), projected(e,6), projected(e,7)])]
 }
 
 // The ID binds a registration. The unique name also fences a second registration
@@ -198,8 +219,54 @@ function conflicts(rows: Row[], person: Row | undefined, e: RosterEntry) {
   return rows.some(r => r !== person && (contacts.has(mobile(r[2])) || contacts.has(mobile(r[3])) ||
     (!mobile(r[2]) && clean(r[1]).replace(/ /g, '') === clean(e.studentName).replace(/ /g, ''))))
 }
-function decide(data: Snapshot, t: RosterTarget, e: RosterEntry) {
+const sameValues = (values: (string | number | null)[], r: Row, start: number) =>
+  values.every((v, i) => (r[start + i] ?? '') === (v ?? ''))
+
+function versions(data: NonNullable<Snapshot>, e: RosterEntry) {
+  const rows = (data.history ?? []).filter(r => r[0] === e.studentKey)
+  const prefix = 'regular_log_' + e.studentKey.replace('-', '_') + '_'
+  const markerList = data.markers.filter(m => m.name.startsWith(prefix) || m.namedRangeId.startsWith(prefix))
+  const keyed = new Map(rows.map(r => [r[1],r]))
+  if (rows.length !== markerList.length || keyed.size !== rows.length) return null
+  for (let i = 1; i <= rows.length; i++) {
+    const name = prefix + i
+    const range = markerList.find(m => m.name === name)?.range
+    if (!keyed.has(e.studentKey + '#' + i) ||
+        range?.startRowIndex !== 1 || range.endRowIndex !== 2 ||
+        (range.startColumnIndex ?? 0) !== 0 || range.endColumnIndex !== 1 ||
+        markerState(markerList, { name, namedRangeId: name, range: { sheetId: data.masterGid } }) !== 'present') return null
+  }
+  return { count: rows.length, current: keyed.get(e.studentKey + '#' + rows.length) }
+}
+
+const headersReady = (data: NonNullable<Snapshot>) => sameValues(detailHeadings, data.monthHeader, 12)
+
+// Only the header can ever require a fixed cell address. If M:O exist, inspect
+// their raw inputs, including formulas rendering as empty, before taking them.
+async function installHeadings(api: SheetsApi, t: RosterTarget, data: NonNullable<Snapshot>) {
+  if (headersReady(data)) return []
+  const sheetId = t.monthGid
+  if (data.monthWidth > 12) {
+    const fields = 'spreadsheetId,sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredValue))))'
+    const grid = gridRead.safeParse(await request(api, '/spreadsheets/' + t.spreadsheetId +
+      '?fields=' + fields + '&ranges=' + encodeURIComponent(data.monthRange)))
+    const tab = grid.success && grid.data.sheets[0]
+    if (!tab || !grid.success || grid.data.spreadsheetId !== t.spreadsheetId || grid.data.sheets.length !== 1 ||
+        tab.properties.sheetId !== sheetId || tab.data[0].startRow !== 1 || tab.data[0].startColumn ||
+        tab.data[0].rowData[0].values?.[0]?.userEnteredValue?.stringValue !== '관리번호' ||
+        tab.data[0].rowData.some(row => row.values?.slice(12).some(c => c.userEnteredValue))) return null
+  }
+  return [
+    ...(data.monthWidth < 15 ? [{ appendDimension: { sheetId, dimension: 'COLUMNS', length: 15 - data.monthWidth } }] : []),
+    { updateCells: { start: { sheetId, rowIndex: 1, columnIndex: 12 }, fields: 'userEnteredValue',
+      rows: [{ values: detailHeadings.map(literal) }] } },
+  ]
+}
+
+async function decide(api: SheetsApi, data: Snapshot, t: RosterTarget, e: RosterEntry) {
   if (!data) return 'review'
+  const version = versions(data,e)
+  if (!version) return 'review'
   const gate = markers(t, e)
   const masterState = markerState(data.markers, gate.master)
   const monthState = markerState(data.markers, gate.month)
@@ -219,11 +286,17 @@ function decide(data: Snapshot, t: RosterTarget, e: RosterEntry) {
   if (months.length || monthState === 'present') {
     const m = months[0]
     if (!person || !m || monthState !== 'present' || m[0] !== e.studentKey || clean(m[1]) !== clean(e.studentName) ||
-        monthFields(e).some((value, i) => (m[i + 2] ?? '') !== (value ?? ''))) return 'review'
+        !sameValues(monthFields(e),m,2) || !sameValues(details(e),m,12) ||
+        ((version.current || e.noticePhone) && !headersReady(data)) ||
+        (version.current && !sameValues(sourceValues(e),version.current,2))) return 'review'
     return 'synced'
   }
   if (data.monthly.length >= maxRows - 2 || !person && data.master.length >= maxRows - 2) return 'review'
-  return [...(person ? [] : append(gate.master, newStudent(e))), ...append(gate.month, newMonth(e))]
+  if (version.current || (data.history?.length ?? 0) >= source.capacity - 1) return 'review'
+  const headings = await installHeadings(api,t,data)
+  if (!headings) return 'review'
+  return [...headings, ...appendVersion(e,1,!data.history,t.masterGid),
+    ...(person ? [] : append(gate.master, newStudent(e))), ...append(gate.month, newMonth(e))]
 }
 
 const gridRead = z.object({
@@ -234,17 +307,17 @@ const gridRead = z.object({
       startRow:gid,startColumn:gid.optional(),
       rowData:z.array(z.object({values:z.array(z.object({
         userEnteredValue:z.record(z.string(),z.unknown()).optional(),
-      }))})).length(1),
+      })).optional()})).min(1).max(maxRows),
     })).length(1),
-  })).length(2),
+  })).min(1).max(2),
 })
 
 // Re-read the actual inputs, not just rendered values, immediately before an edit.
 // A manual formula may have the right result, but it must never be overwritten.
-async function originalCells(api:SheetsApi,t:RosterTarget,e:RosterEntry,masterRow:number,monthRow:number) {
+async function originalCells(api:SheetsApi,t:RosterTarget,e:RosterEntry,masterRow:number,monthRow:number,legacy:boolean) {
   const rows = [
-    {sheet:t.masterGid,title:masterTitle,index:masterRow,end:'F',cells:newStudent(e).slice(0,6)},
-    {sheet:t.monthGid,title:monthTitle(e.month),index:monthRow,end:'G',cells:newMonth(e).slice(0,7)},
+    {sheet:t.masterGid,title:masterTitle,index:masterRow,end:'F',cells:newStudent(e,legacy).slice(0,6)},
+    {sheet:t.monthGid,title:monthTitle(e.month),index:monthRow,end:legacy&&!e.noticePhone?'G':'O',cells:newMonth(e,legacy)},
   ]
   const query=rows.map(r=> 'ranges='+encodeURIComponent(`'${r.title}'!A${r.index+1}:${r.end}${r.index+1}`)).join('&')
   const fields='spreadsheetId,sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredValue))))'
@@ -254,8 +327,10 @@ async function originalCells(api:SheetsApi,t:RosterTarget,e:RosterEntry,masterRo
     const tab=result.data.sheets.find(s=>s.properties.sheetId===row.sheet&&s.properties.title===row.title)
     const grid=tab?.data[0]
     if(!grid||grid.startRow!==row.index||(grid.startColumn??0)!==0)return false
+    if(grid.rowData.length!==1 || !grid.rowData[0].values)return false
     const cells=grid.rowData[0].values
     return row.cells.every((expected,i)=>{
+      if(i>=7 && i<12)return true // Staff notes and unrelated status columns.
       const value=cells[i]?.userEnteredValue
       if(!('userEnteredValue' in expected)||!expected.userEnteredValue)return value===undefined
       const [key,raw]=Object.entries(expected.userEnteredValue)[0]
@@ -282,15 +357,24 @@ async function editPlan(api:SheetsApi,data:Snapshot,t:RosterTarget,old:RosterEnt
   const person=people[0], m=months[0]
   if(person[0]!==next.studentKey||m[0]!==next.studentKey||
     conflicts(data.master,person,old)||conflicts(data.master,person,next))return 'review'
+  const version=versions(data,next)
+  if(!version||((version.current || next.noticePhone) && !headersReady(data)))return 'review'
   const masterRow=data.master.indexOf(person)+2, monthRow=data.monthly.indexOf(m)+2
   // Atomic batch writes leave either the complete old projection or the complete
   // new one. Do not repair mixed snapshots, or append a missing row on retry.
-  const same=(e:RosterEntry)=>masterFields(e).every((v,i)=>(person[i]??'')===(v??'')) &&
-    monthFields(e).every((v,i)=>(m[i+2]??'')===(v??''))
+  const same=(e:RosterEntry)=>sameValues(masterFields(e),person,0) &&
+    sameValues(monthFields(e),m,2) && sameValues(details(e),m,12)
   const done=same(next)
   if(!done&&!same(old))return 'review'
   const current=done?next:old
-  if(!await originalCells(api,t,current,masterRow,monthRow))return 'review'
+  // Legacy literals remain read-only. They can only be acknowledged once an
+  // operator has reconciled both rows manually and all original inputs match.
+  if(!version.current && !done)return 'review'
+  if(!await originalCells(api,t,current,masterRow,monthRow,!version.current))return 'review'
+  if(version.current && !sameValues(sourceValues(current),version.current,2)) {
+    if(sameValues(sourceValues(next),version.current,2))throw Error('REGULAR_ROSTER_READ_UNCONFIRMED')
+    return 'review'
+  }
   if(m[1]!==current.studentName){
     // Recalculation of the verified lookup can lag behind B on the master tab.
     // Keep the old snapshot and retry the read without repeating the write.
@@ -299,18 +383,13 @@ async function editPlan(api:SheetsApi,data:Snapshot,t:RosterTarget,old:RosterEnt
     return 'review'
   }
   if(done)return 'synced'
-  const cell=(sheetId:number,rowIndex:number,columnIndex:number,value:string|null)=>({
-    updateCells:{start:{sheetId,rowIndex,columnIndex},rows:[{values:[literal(value)]}],fields:'userEnteredValue'},
-  })
-  const before=masterFields(old), after=masterFields(next)
-  const plan=[1,2,3,5].filter(i=>before[i]!==after[i]).map(i=>cell(t.masterGid,masterRow,i,after[i]))
-  if(old.paid!==next.paid)plan.push(cell(t.monthGid,monthRow,6,next.paid?'확인':'미확인'))
-  return plan
+  if(!data.history || data.history.length>=source.capacity-1)return 'review'
+  return appendVersion(next,version.count+1,false,t.masterGid)
 }
 
 /** For a confirmed registration only. The caller controls credentials, the private file and DB key allocation. */
 export async function publishRoster(api: SheetsApi, target: RosterTarget, entry: RosterEntry,
-  previous: RosterEntry | null = null): Promise<'synced' | 'review'> {
+  previous: RosterEntry | null = null, beforeWrite?: () => Promise<void>): Promise<'synced' | 'review'> {
   const conf = targetSchema.safeParse(target)
   const parsed = entrySchema.safeParse(entry)
   const prior = entrySchema.nullable().safeParse(previous)
@@ -318,10 +397,11 @@ export async function publishRoster(api: SheetsApi, target: RosterTarget, entry:
   const t = conf.data, e = parsed.data
   const inspect = async () => {
     const data = await read(api,t,e.month)
-    return prior.data ? editPlan(api,data,t,prior.data,e) : decide(data,t,e)
+    return prior.data ? editPlan(api,data,t,prior.data,e) : decide(api,data,t,e)
   }
   const plan = await inspect()
   if (typeof plan === 'string') return plan
+  await beforeWrite?.()
   const result = await request(api, '/spreadsheets/' + t.spreadsheetId + ':batchUpdate', { requests: plan })
   if (result.spreadsheetId !== t.spreadsheetId || !Array.isArray(result.replies) || result.replies.length !== plan.length) {
     throw new Error('REGULAR_ROSTER_WRITE_UNCONFIRMED')
