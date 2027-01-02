@@ -265,6 +265,9 @@ export async function registerWeb(c:Client,key:string,raw:unknown,expectedSnapsh
 export async function reserveFirstBill(c:Client,id:string,account:string,billId:string) {
   return transaction(c,async()=>{
     await config(c,true)
+    if((await c.query("SELECT to_regclass('regular27.billing_guard') IS NOT NULL AS present")).rows[0].present &&
+        !(await c.query('SELECT registration_id FROM regular27.billing_guard WHERE registration_id=$1 AND reason IS NULL',[id])).rows.length)
+      throw new IntakeError('BILL_REVIEW')
     const {rows:[r]}=await c.query(`UPDATE regular27.registrations SET state='reserved'
       WHERE id=$1 AND source='web' AND state='waiting' RETURNING web_quote`,[id])
     if(!r)throw new IntakeError('BILL_REVIEW')

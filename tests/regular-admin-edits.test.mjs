@@ -140,6 +140,25 @@ describe('실장님 직접 등록과 확인 후 수정',()=>{
     await call('PATCH',change(),randomUUID(),409)
     assert.equal((await call('GET',id)).version,0)
   })
+  test('수납액 계산이 한 번 늦어도 첫 안내 번호 정정과 명단 반영을 막지 않는다',async()=>{
+    assert.equal(await sync(),'synced')
+    await call('PATCH',change())
+    let delayed=0
+    const api={async call(method,path,body){
+      const result=await f.api.call(method,path,body)
+      if(method==='GET' && path.includes('values:batchGet') && f.history.length===3 && ++delayed===1)
+        result.valueRanges[1].values[1][13]=''
+      return result
+    }}
+    assert.equal(await syncOne(db,api,targets),'synced')
+    assert.equal(delayed,2)
+    assert.equal(f.writes.length,2)
+    assert.equal((await rosterJob()).write_started,false)
+    await call('PATCH',change({noticePhone:student.studentPhone},1))
+    assert.equal(await sync(),'synced')
+    assert.deepEqual(f.month[1].slice(12),[student.studentPhone,receipt.amount,receipt.paidOn])
+    assert.equal((await rows('SELECT * FROM regular27.discord_pauses')).length,0)
+  })
   test('첫 조회 다섯 번만 실패한 경우에도 수신자 정정 후 수정한 번호만 기록한다',async()=>{
     f.flags.readFailure=true
     for(let n=0;n<5;n++){

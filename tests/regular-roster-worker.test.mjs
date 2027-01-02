@@ -117,6 +117,53 @@ describe('정규반 최초 등록 명단 작업자',()=>{
     assert.equal(f.writes.length,2)
   })
 
+  it('자동 원본을 다시 숨기면 쓰기 전의 대기 건은 5회가 지나도 각각 한 번만 반영된다',async()=>{
+    await onsite(1)
+    await cycles(1)
+    let visible=true
+    const api={async call(method,path,body){
+      if(visible)assert.ok(method==='GET' && path.includes('fields='))
+      const result=await f.api.call(method,path,body)
+      if(visible)for(const s of result.sheets)if(s.properties.sheetId===270017)
+        s.properties={...s.properties,hidden:false}
+      return result
+    }}
+    const due=()=>db.query("UPDATE regular27.roster_jobs SET next_try=now() WHERE state='pending'")
+    await onsite(2)
+    await onsite(3)
+    for(let i=0;i<6;i++){
+      await due()
+      await cycles(2,{api})
+    }
+    assert.deepEqual((await states()).map(r=>[r.state,r.attempts]),[['synced',1],['pending',6],['pending',6]])
+    assert.equal(f.writes.length,1)
+    visible=false
+    await due()
+    await cycles(3,{api})
+    assert.deepEqual((await states()).map(r=>r.state),['synced','synced','synced'])
+    assert.deepEqual(f.month.slice(8).map(row=>row[0]).sort(),['R27-008','R27-009','R27-010'])
+    assert.equal(f.writes.length,3)
+  })
+
+  it('시트 쓰기 후 원본이 노출된 경우 재확인 전까지 추가 쓰기를 하지 않는다',async()=>{
+    await onsite(1)
+    const api={async call(method,path,body){
+      const result=await f.api.call(method,path,body)
+      for(const s of result.sheets??[])if(s.properties.sheetId===270017)
+        s.properties={...s.properties,hidden:false}
+      return result
+    }}
+    await cycles(1,{api})
+    assert.deepEqual(await rows('SELECT state,write_started FROM regular27.roster_jobs'),
+      [{state:'review',write_started:true}])
+    await cycles(1)
+    assert.equal((await states())[0].state,'review')
+    await run(['recheck',dbName,'R27-008'],env,{withClient})
+    await cycles(1)
+    assert.equal((await states())[0].state,'synced')
+    assert.equal(f.writes.length,1)
+  })
+
   it('웹 첫 결제와 현장 명단 확정을 차례로 반영하고 기존 7명과 미납 건은 변경하지 않는다',async t=>{
     t.mock.method(Date,'now',()=>february)
     const original=structuredClone([f.all,f.month])

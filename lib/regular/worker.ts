@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto'
 import {automationTransaction as transaction} from '../daechion/automation-store'
 import type {LedgerClient} from '../daechion/ledger'
 import type {SheetsApi} from '../daechion/sheets-publisher'
-import {checkRosterHeaders,januaryRoster,publishRoster,type RosterEntry,type RosterTarget} from './sheets'
+import {checkRosterHeaders,januaryRoster,publishRoster,RosterSourceVisible,type RosterEntry,type RosterTarget} from './sheets'
 
 export async function seedJanuary(db:LedgerClient,api:SheetsApi,target:RosterTarget) {
   const entries=await januaryRoster(api,target)
@@ -26,7 +26,7 @@ export async function insertJanuary(db:LedgerClient,entries:Awaited<ReturnType<t
   return {imported:entries.length,missingStudentPhone:entries.filter(e=>!e.studentPhone).length}
 }
 
-type Job=RosterEntry & {attempts:number;previousEntry:RosterEntry|null}
+type Job=RosterEntry & {attempts:number;previousEntry:RosterEntry|null;writeStarted:boolean}
 type Targets=Record<string,RosterTarget>
 export function rosterTargets(spreadsheetId:string, raw:string):Targets {
   let map:unknown
@@ -81,12 +81,12 @@ export async function syncOne(db:LedgerClient,api:SheetsApi,targets:Targets) {
       ORDER BY next_try,registration_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
     ), claimed AS (
       UPDATE regular27.roster_jobs j SET attempts=j.attempts+1,lease=$1,next_try=now()+interval '3 minutes'
-      FROM next_job n WHERE n.registration_id=j.registration_id RETURNING j.registration_id,j.attempts,j.previous_entry
+      FROM next_job n WHERE n.registration_id=j.registration_id RETURNING j.registration_id,j.attempts,j.previous_entry,j.write_started
     )
     SELECT r.id,r.student_key AS "studentKey",s.name AS "studentName",s.student_phone AS "studentPhone",
       s.guardian_phone AS "guardianPhone",r.month,r.class_label AS "classLabel",r.source,r.mode,
       (r.paid_amount IS NOT NULL OR r.external_paid) AS paid,r.tuition,c.attempts,c.previous_entry AS "previousEntry",
-      r.notice_phone AS "noticePhone",r.paid_amount AS "paidAmount",r.paid_on::text AS "paidOn",
+      r.notice_phone AS "noticePhone",r.paid_amount AS "paidAmount",r.paid_on::text AS "paidOn",c.write_started AS "writeStarted",
       EXISTS(SELECT 1 FROM regular27.lms_jobs l WHERE l.registration_id=r.id) AS "managedLms"
     FROM claimed c JOIN regular27.registrations r ON r.id=c.registration_id
     JOIN regular27.students s ON s.student_key=r.student_key`,[lease,Object.keys(targets)])
@@ -101,9 +101,13 @@ export async function syncOne(db:LedgerClient,api:SheetsApi,targets:Targets) {
         WHERE registration_id=$1 AND lease=$2 AND state='pending' AND next_try>clock_timestamp()
         RETURNING registration_id`,[job.id,lease])
       if(!reserved.rows.length)throw Error('ROSTER_LEASE_EXPIRED')
+      job.writeStarted=true
     }) : 'review'
-  }catch{
-    state=job.attempts<5?'pending':'review'
+  }catch(error){
+    // A visible source is a file-wide pause. Keep clean jobs on the normal
+    // backoff schedule. Never auto-release a row with an ambiguous prior POST.
+    if(error instanceof RosterSourceVisible) state=job.writeStarted===false?'pending':'review'
+    else state=job.attempts<5?'pending':'review'
   }
   const saved=await db.query(`UPDATE regular27.roster_jobs SET state=$3,lease=NULL,
       write_started=CASE WHEN $3='synced' THEN false ELSE write_started END,

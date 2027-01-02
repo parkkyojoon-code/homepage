@@ -12,6 +12,7 @@ import DeliveryIssues from './DeliveryIssues'
 import BillClosure from './BillClosure'
 import ClosedCorrection from './ClosedCorrection'
 import LmsSafeguards from './LmsSafeguards'
+import BillingRecovery from './BillingRecovery'
 import AlertSettingsPanel from './AlertSettingsPanel'
 import AccessChoice from './AccessChoice'
 import { accessScope } from './quick-registration'
@@ -74,6 +75,7 @@ function textbookLabel(card: StudentCard) {
   return shippingStatus[card.shipping]
 }
 const welcomeStatus = {
+  restored: '재발급으로 전체 안내 전송 완료',
   waiting: '발송 대기', sending: '발송 중', accepted: '발송 접수', review: '확인 필요', manual: '수동 전달 대상',
 }
 
@@ -96,7 +98,7 @@ interface Registration {
   rosterDelayed?: boolean
   lms?: LmsProgress
   discord?: DiscordProgress
-  recovery?: { paused: boolean; beforeIssue?:boolean; canRecheck?: boolean; status: keyof typeof reissueStatus | null; at: string | null }
+  recovery?: { paused: boolean; beforeIssue?:boolean; canRecheck?: boolean; canResumeSetup?:boolean; status: keyof typeof reissueStatus | null; at: string | null }
   card?: StudentCard & { issue: string | null; checkedAt: string | null }
   welcome?: { status: keyof typeof welcomeStatus; recipientLast4?: string; issue: string | null; at: string | null }
 }
@@ -319,7 +321,10 @@ export default function RegularAdminPage() {
   async function changeRecovery(row: Registration, recheck = false) {
     if (paused || !row.recovery) return
     const stop = !row.recovery.paused
-    const notice = recheck
+    const resumeSetup = recheck && row.recovery.canResumeSetup === true
+    const notice = resumeSetup
+      ? '연결된 디스코드 계정과 서버 상태를 다시 확인하고 누락된 학생 역할과 개인관리방 개설만 진행할까요? 초대는 다시 발급하지 않습니다.'
+      : recheck
       ? '연결된 디스코드 계정, 학생 역할과 관리방 접근 권한을 다시 확인할까요? 역할을 부여하거나 방을 새로 만들지 않습니다.'
       : row.recovery.beforeIssue
       ? stop ? '이 학생의 첫 안내 알림톡과 디스코드 연결을 보류할까요? 대치온 등록은 계속됩니다.'
@@ -334,7 +339,7 @@ export default function RegularAdminPage() {
     try {
       const response = await fetch(endpoint + '/discord', {
         method: 'PATCH', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ registrationId: row.id, studentKey: row.studentKey, ...(recheck ? { recheck: true } :
+        body: JSON.stringify({ registrationId: row.id, studentKey: row.studentKey, ...(resumeSetup ? {resumeSetup:true} : recheck ? { recheck: true } :
           { paused: stop, beforeIssue:row.recovery.beforeIssue }) }),
       })
       const result = await response.json()
@@ -488,7 +493,8 @@ export default function RegularAdminPage() {
       {!board && !loadError && <p role="status">수업과 등록 내역을 불러오는 중입니다.</p>}
       <AlertSettingsPanel />
       <DeliveryIssues />
-      {board && <LmsSafeguards />}
+      {board && <BillingRecovery onRefresh={() => void refresh()} />}
+      {board && <LmsSafeguards onRefresh={() => void refresh()} />}
       {board && <>
         {board.billing && <section aria-labelledby="billing-title" className="billing">
           <h2 id="billing-title">
@@ -674,8 +680,8 @@ export default function RegularAdminPage() {
                       onClick={() => { cancelRead(); setLinkTarget(item) }}>
                       전용 링크 {reissueLink(item.discord) ? '재발급' : '발급'}
                     </button>}
-                    {item.recovery?.canRecheck && <button type="button" className="link-button" disabled={paused || !!loadError}
-                      onClick={() => changeRecovery(item, true)}>기존 관리방 권한 재확인</button>}
+                    {(item.recovery?.canRecheck || item.recovery?.canResumeSetup) && <button type="button" className="link-button" disabled={paused || !!loadError}
+                      onClick={() => changeRecovery(item, true)}>{item.recovery.canResumeSetup?'디스코드 최초 연결 재개':'기존 관리방 권한 재확인'}</button>}
                     {item.recovery && <button type="button" className="link-button" disabled={paused || !!loadError}
                       onClick={() => changeRecovery(item)}>
                       {item.recovery.beforeIssue ? '첫 안내 발송' : '디스코드 연결'} {item.recovery.paused ? '다시 허용' : '중지'}
@@ -750,7 +756,7 @@ export default function RegularAdminPage() {
         [data-bill=uncertain] .status strong { color: #ffcf85; }
         [data-bill=paid] .status strong { color: #72e9ac; }
         [data-card=review], [data-welcome=review], [data-sheet=review], [data-lms=review], [data-discord=review] { color: #ffa7a0; font-weight: 700; }
-        [data-card=submitted], [data-welcome=accepted], [data-sheet=synced], [data-lms=done], [data-discord=ready] { color: #72e9ac; }
+        [data-card=submitted], [data-welcome=accepted], [data-welcome=restored], [data-sheet=synced], [data-lms=done], [data-discord=ready] { color: #72e9ac; }
         [data-welcome=sending], [data-lms=running], [data-discord=creating], [data-discord=checking] { color: #9cbfff; }
         [data-lms=manual] { color: #ffcf85; }
         [data-card=missing], [data-shipping=incomplete], [data-discord=expired], [data-discord=rules], [data-discord=invite], [data-discord=invite_expired] { color: #ffcf85; }

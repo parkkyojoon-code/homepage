@@ -4,6 +4,23 @@
 -- delay only while it is actionable, with a stable clock across polling.
 DO $holds$
 BEGIN
+  IF to_regclass('regular27.welcome_recovery') IS NOT NULL THEN
+    CREATE OR REPLACE VIEW regular27.guide_status AS
+      SELECT registration_id,state FROM regular27.welcome_recovery;
+  ELSE
+    CREATE OR REPLACE VIEW regular27.guide_status AS
+      SELECT NULL::uuid AS registration_id,NULL::text AS state WHERE false;
+  END IF;
+  IF to_regclass('regular27.billing_guard') IS NOT NULL THEN
+    CREATE OR REPLACE VIEW regular27.invoice_holds AS
+      SELECT registration_id,reason,
+        CASE WHEN reason='stale' AND event_at<=now()-interval '24 hours'
+          THEN event_at+interval '24 hours' ELSE event_at END AS since
+        FROM regular27.billing_guard WHERE reason IS NOT NULL;
+  ELSE
+    CREATE OR REPLACE VIEW regular27.invoice_holds AS
+      SELECT NULL::uuid AS registration_id,NULL::text AS reason,NULL::timestamptz AS since WHERE false;
+  END IF;
   IF to_regclass('regular27.lms_guard') IS NULL THEN
     CREATE OR REPLACE VIEW regular27.processing_holds AS
       SELECT NULL::uuid AS registration_id,NULL::text AS problem,NULL::timestamptz AS since WHERE false;
@@ -12,15 +29,18 @@ BEGIN
       SELECT c.registration_id,'preflight_' || c.issue AS problem,c.issue_since AS since
         FROM regular27.lms_bill_checks c JOIN regular27.registrations r ON r.id=c.registration_id
         WHERE r.state='waiting' AND c.issue IS NOT NULL
+          AND NOT EXISTS(SELECT FROM regular27.invoice_holds h WHERE h.registration_id=r.id)
+      UNION ALL
+      SELECT registration_id,reason,since FROM regular27.invoice_holds
       UNION ALL
       SELECT g.registration_id,g.reason,
         CASE WHEN g.reason='stale' AND g.event_at<=now()-interval '24 hours'
              THEN g.event_at+interval '24 hours' ELSE g.event_at END
-        FROM regular27.lms_guard g WHERE g.can_manage AND g.reason IS NOT NULL;
+        FROM regular27.lms_guard g WHERE g.reason IS NOT NULL;
   END IF;
 END
 $holds$;
-REVOKE ALL ON regular27.processing_holds FROM PUBLIC;
+REVOKE ALL ON regular27.processing_holds,regular27.guide_status,regular27.invoice_holds FROM PUBLIC;
 CREATE OR REPLACE VIEW regular27.alert_candidates WITH (security_barrier=true) AS
 WITH last_card AS (
   SELECT registration_id, max(checked_at) OVER () + interval '15 minutes' AS due
@@ -63,6 +83,7 @@ LEFT JOIN regular27.welcome_messages w ON w.registration_id=r.id
 LEFT JOIN regular27.card_checks c ON c.registration_id=r.id
 LEFT JOIN last_card file ON file.registration_id=r.id
 LEFT JOIN regular27.delivery_status wd ON wd.receipt_id=w.receipt_id AND wd.channel='welcome'
+LEFT JOIN regular27.guide_status guide ON guide.registration_id=r.id
 LEFT JOIN LATERAL (
   SELECT receipt_id, state, requested_at, reserved_at, finished_at
   FROM regular27.discord_reissues
@@ -93,6 +114,7 @@ CROSS JOIN LATERAL (SELECT
 CROSS JOIN LATERAL (VALUES
   ('paid', CASE WHEN r.source='web' AND e.registration_id IS NOT NULL THEN 'paid' END, r.confirmed_at),
   ('billing', CASE
+    WHEN r.state='waiting' AND hold.problem='paused' THEN NULL
     WHEN r.state='waiting' AND hold.problem IS NOT NULL THEN hold.problem
     WHEN r.state='waiting' AND b.registration_id IS NULL AND f.bill_overdue<=now() THEN 'delayed'
     WHEN b.phase='review' AND b.reason='quote' AND b.sent_at IS NULL THEN 'quote'
@@ -123,7 +145,10 @@ CROSS JOIN LATERAL (VALUES
     CASE WHEN l.tag_state='review' THEN greatest(l.tag_updated_at,l.finished_at) ELSE f.tag_overdue END),
   ('welcome', CASE WHEN f.can_link THEN CASE
     WHEN d.registration_id IS NULL AND r.confirmed_at<=now()-interval '15 minutes' THEN 'delayed'
-    WHEN d.state='issued' AND d.generation=1 AND q.receipt_id IS NULL AND wd.state IN ('failed','timeout') THEN wd.state
+    WHEN guide.state='delivered' THEN NULL
+    WHEN wd.state IN ('failed','timeout') AND (guide.state IS NOT NULL OR
+      (d.state='issued' AND d.generation=1 AND q.receipt_id IS NULL)) THEN wd.state
+    WHEN guide.state='unknown' AND w.state IN ('review','sending') THEN 'unconfirmed'
     WHEN d.state='issued' AND d.generation=1 AND q.receipt_id IS NULL AND
       (w.state='review' OR (w.state='sending' AND w.reserved_at<=now()-interval '2 minutes'))
       THEN 'unconfirmed' END END,

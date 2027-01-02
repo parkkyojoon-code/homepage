@@ -87,7 +87,7 @@ describe('정규반 디스코드 입장과 개인관리방',()=>{
   }),ports)
   let bot
   before(async()=>{
-    for(const file of ['001_initial.sql','002_billing.sql','003_lms.sql','004_discord.sql'])
+    for(const file of ['001_initial.sql','002_billing.sql','003_lms.sql','004_discord.sql','005_welcome.sql','006_recovery.sql'])
       await db.exec(readFileSync(new URL('../db/regular/'+file,import.meta.url),'utf8'))
   })
   after(()=>db.close())
@@ -419,6 +419,81 @@ describe('정규반 디스코드 입장과 개인관리방',()=>{
     assert.equal(bot.invites,0)
     assert.equal(bot.roles,1)
     assert.equal(bot.rooms,1)
+  })
+
+  const resume=(reg,action={resumeSetup:true},ports={})=>regularDiscordAdmin(new Request(origin,{
+    method:'PATCH',headers:{Origin:origin,'Content-Type':'application/json'},
+    body:JSON.stringify({registrationId:reg.id,studentKey:reg.studentKey,...action}),
+  }),{...admin,recovery:true,...ports})
+  const recovery=async()=> (await (await regularAdmin(new Request(origin),{...admin,recovery:true})).json())
+    .registrations[0].recovery
+  for (const mode of ['회원 조회','방 부족','역할 부여 뒤 방 부족']) {
+    it(mode+' 장애 복구 후 관리자가 승인한 최초 연결만 재개하며 역할과 방을 중복 생성하지 않는다',async()=>{
+      const reg=await onsite()
+      await connect(reg)
+      bot.status='member'
+      const original={...bot}
+      const full=async()=>{throw new DiscordProviderError('room',true,60,true)}
+      if(mode==='회원 조회') bot.member=async()=>{throw new DiscordProviderError('network',true,10,true)}
+      else if(mode==='방 부족') bot.planRoom=full
+      else bot.createRoom=async()=>{bot.planRoom=full;return full()}
+      for(let n=1;n<=5;n++){
+        await due()
+        assert.equal(await run(),n<5?'pending':'review')
+      }
+      const info=await recovery()
+      assert.equal(info.canRecheck,undefined)
+      assert.equal(info.canResumeSetup,true)
+      assert.equal((await resume(reg,{recheck:true})).status,409)
+      assert.equal((await resume(reg,{recheck:true,resumeSetup:true})).status,400)
+      assert.equal((await resume(reg,undefined,{authed:async()=>false})).status,401)
+      assert.equal((await resume({...reg,studentKey:'R27-999'})).status,409)
+      assert.equal((await resume(reg,{paused:true})).status,200)
+      assert.equal((await recovery()).canResumeSetup,undefined)
+      assert.equal((await resume(reg)).status,409)
+      assert.equal((await resume(reg,{paused:false})).status,200)
+      assert.equal(await run(),'empty')
+      bot.member=original.member
+      bot.planRoom=original.planRoom
+      bot.createRoom=original.createRoom
+      const accepted=await resume(reg)
+      assert.deepEqual(await accepted.json(),{recheck:true})
+      assert.equal((await resume(reg)).status,409)
+      assert.equal(await run(),'ready')
+      assert.equal(await run(),'empty')
+      assert.deepEqual([bot.invites,bot.roles,bot.rooms],[0,1,1])
+    })
+  }
+
+  it('초대·역할·방 쓰기 결과가 불명확한 경우 최초 연결 재개가 쓰기를 반복하지 않는다',async()=>{
+    const reg=await onsite()
+    await connect(reg)
+    await db.query(`UPDATE regular27.discord_links SET state='review',next_try=NULL,issue='room',
+      failures=4,role_started=true,room_started=true,guild_id=$1,role_id=$2,category_id=$3`,
+      [config.guildId,config.classes.sat.roleId,config.classes.sat.categoryId])
+    assert.equal((await recovery()).canRecheck,true)
+    assert.equal((await resume(reg)).status,409)
+    await db.exec("UPDATE regular27.discord_links SET room_started=false,issue='invite'")
+    assert.equal((await resume(reg)).status,409)
+    await db.exec("UPDATE regular27.discord_links SET issue='network'")
+    bot.status='member'
+    assert.equal((await resume(reg)).status,200)
+    assert.equal(await run(),'review')
+    assert.equal((await resume(reg)).status,409)
+    assert.deepEqual([bot.invites,bot.roles,bot.rooms],[0,0,0])
+  })
+
+  it('회원 조회 재개 때 서버 미가입이면 초대를 자동으로 만들지 않는다',async()=>{
+    const reg=await onsite()
+    await connect(reg)
+    const member=bot.member
+    bot.member=async()=>{throw new DiscordProviderError('network',true,10,true)}
+    for(let n=0;n<5;n++){await due();await run()}
+    bot.member=member
+    assert.equal((await resume(reg)).status,200)
+    assert.equal(await run(),'invite')
+    assert.equal(await run(),'empty')
+    assert.deepEqual([bot.invites,bot.roles,bot.rooms],[0,0,0])
   })
 
   it('다른 반 설정, 운영진 계정이나 불분명한 회원 조회를 미가입으로 간주하지 않는다',async()=>{

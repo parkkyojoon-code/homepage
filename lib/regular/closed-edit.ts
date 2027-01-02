@@ -8,25 +8,34 @@ import {closedEditSchema,studentSchema} from './policy'
 
 // Only the most recent, independently verified unpaid closure can represent
 // a student for a new application. Do not edit any bill or frozen web quote.
-const eligible=`SELECT r.id,r.edit_version AS version,r.student_key,
+async function eligible(db:LedgerClient) {
+  const recovery=(await db.query("SELECT to_regclass('regular27.bill_actions') IS NOT NULL AS present")).rows[0].present
+  const alternative=recovery ? `OR EXISTS (SELECT FROM regular27.bill_actions a
+    WHERE a.registration_id=r.id AND (
+      (a.action='cancel' AND b.registration_id IS NULL) OR
+      (a.action='unissued' AND a.bill_id=b.bill_id AND NOT b.observed AND b.phase='uncertain'
+        AND b.reason='read_failed' AND b.paid_at IS NULL AND b.sent_at IS NULL AND b.check_token IS NULL)))` : ''
+  return `SELECT r.id,r.edit_version AS version,r.student_key,
   jsonb_build_object('name',s.name,'studentPhone',s.student_phone,'guardianPhone',s.guardian_phone) AS student
   FROM regular27.registrations r JOIN regular27.students s USING(student_key)
-  JOIN regular27.bills b ON b.registration_id=r.id
-  JOIN regular27.bill_closures c ON c.registration_id=r.id AND c.bill_id=b.bill_id
-  WHERE r.id=$1 AND r.source='web' AND r.state='closed' AND c.state='closed'
+  LEFT JOIN regular27.bills b ON b.registration_id=r.id
+  WHERE r.id=$1 AND r.source='web' AND r.state='closed'
     AND NOT s.preexisting AND r.paid_amount IS NULL AND r.paid_on IS NULL AND r.confirmed_at IS NULL
-    AND b.phase='review' AND b.reason='destroyed' AND b.paid_at IS NULL AND b.check_token IS NULL
-    AND b.checked_at IS NOT NULL AND b.next_check IS NULL
+    AND ((b.phase='review' AND b.reason='destroyed' AND b.paid_at IS NULL AND b.check_token IS NULL
+      AND b.checked_at IS NOT NULL AND b.next_check IS NULL AND EXISTS (
+        SELECT FROM regular27.bill_closures c WHERE c.registration_id=r.id AND c.bill_id=b.bill_id AND c.state='closed'))
+      ${alternative})
     AND NOT EXISTS (SELECT 1 FROM regular27.registrations other
       WHERE other.student_key=r.student_key AND other.id<>r.id
         AND (other.state<>'closed' OR other.created_at>=r.created_at))
     AND NOT EXISTS (SELECT 1 FROM regular27.lms_jobs WHERE registration_id=r.id)
     AND NOT EXISTS (SELECT 1 FROM regular27.roster_jobs WHERE registration_id=r.id)`
+}
 
 const unavailable='미납 종결 후 새 접수가 없는 마지막 신청만 정정할 수 있습니다.'
 export async function closedDetails(db:LedgerClient,id:string) {
   if(!z.uuidv4().safeParse(id).success)throw new EditError('신청 번호를 확인해 주세요.',400)
-  const {rows:[row]}=await db.query(eligible,[id])
+  const {rows:[row]}=await db.query(await eligible(db),[id])
   if(!row)throw new EditError(unavailable)
   return {id:row.id,version:row.version,student:row.student}
 }
@@ -45,7 +54,7 @@ export async function correctClosed(db:LedgerClient,key:string,raw:unknown) {
       if(prior.fingerprint!==fingerprint)throw new EditError('이전 요청과 내용이 다릅니다.')
       return {ok:true,duplicate:true}
     }
-    const {rows:[row]}=await db.query(eligible+' FOR UPDATE OF r,s,b,c',[id])
+    const {rows:[row]}=await db.query(await eligible(db)+' FOR UPDATE OF r,s',[id])
     if(!row||row.version!==version)throw new EditError(unavailable+' 신청 정보를 다시 확인해 주세요.')
     const original=studentSchema.parse(row.student)
     if(isDeepStrictEqual(student,original))throw new EditError('정정할 내용이 없습니다.',400)

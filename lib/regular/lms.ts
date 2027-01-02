@@ -11,7 +11,7 @@ import { decidePayment } from './payment'
 import { parseStudent,parseWeb,type WebQuote } from './policy'
 import { isExtraProductId,operonId,regularProductPattern } from './public'
 import { canSelectLessons, pinnedTargets, regularStudentTag, type lmsIssues } from './lms-store'
-import { RegularIdentityError, resolveRegularStudent } from './lms-identity'
+import { checkRegularLogin, RegularIdentityError, resolveRegularStudent } from './lms-identity'
 
 type Course=Omit<LessonCourse,'weeklyLectures'> & {weeklyLectures:{id:number;name:string}[]}
 interface Ports {
@@ -54,17 +54,22 @@ const extend="lease_until=now()+interval '10 minutes'"
 
 async function claim(db:LedgerClient,scope:Scope,includeTags:boolean,guard:boolean) {
   const lease=randomUUID()
-  // Recover exhausted read-only failures, including pre-upgrade jobs. Respect
-  // the worker's original date/ID scope and never restart an ambiguous write.
+  // A linked login is pinned to its numeric ID. Recheck it on every retry.
+  // Never replay an uncertain creation, enrollment or browser write.
   const {rows:[job]}=await db.query(`WITH candidate AS (
     SELECT l.registration_id FROM regular27.lms_jobs l JOIN regular27.registrations r ON r.id=l.registration_id
     WHERE r.state='confirmed' AND ((l.state='pending' AND l.next_try<=now()) OR
       (l.state='running' AND l.lease_until<=now()) OR
       (l.state='review' AND l.attempts>=5 AND l.next_try<=now()
        AND l.issue IN ('auth','catalog','payment_read','lookup','busy')
-       AND NOT l.creation_attempted AND l.student_id IS NULL
+       AND ((NOT l.creation_attempted AND l.student_id IS NULL
        AND NOT EXISTS (SELECT 1 FROM regular27.lms_grants g
-         WHERE g.registration_id=l.registration_id AND (g.state<>'pending' OR g.lesson_ids IS NOT NULL))))
+         WHERE g.registration_id=l.registration_id AND (g.state<>'pending' OR g.lesson_ids IS NOT NULL)))
+       ${guard ? `OR (l.student_id IS NOT NULL
+         AND (r.source='onsite' OR r.confirmed_at>now()-interval '24 hours')
+         AND NOT EXISTS (SELECT FROM regular27.lms_grants g WHERE g.registration_id=l.registration_id
+           AND NOT (g.state='done' OR (g.state='pending' AND g.lesson_ids IS NULL)
+             OR (g.state='enrolled' AND g.first_lesson_id IS NULL))))` : ''})))
       AND ((r.student_key=$1 AND r.id=$2::uuid) OR r.confirmed_at>=$3::timestamptz)
       ${guard ? `AND (r.source='web' OR EXISTS(SELECT FROM regular27.lms_guard g
           WHERE g.registration_id=l.registration_id AND g.reason IS NULL))` : ''}
@@ -202,8 +207,8 @@ function selectLessons(courses:Course[],lectureId:number,firstLessonId:number|nu
   return firstLessonId ? [firstLessonId] : course.weeklyLectures.map(week=>week.id)
 }
 
-type ReadonlyCatalog={tenantId:string;api:Pick<Ports['api'],'me'|'lectures'>}
-type CheckIssue='tenant'|'course'|'lesson'|'catalog'|'legacy'|'quote'
+type ReadonlyCatalog={tenantId:string;api:Pick<Ports['api'],'me'|'lectures'|'students'|'student'>}
+type CheckIssue='tenant'|'course'|'lesson'|'catalog'|'legacy'|'quote'|'identity'|'lookup'
 async function verifyOffer(row:Row,ports:ReadonlyCatalog):Promise<CheckIssue|null> {
   if (row.held) return 'legacy'
   if (!row.offered || !frozenJob(row,'80000000000000000000')) return 'quote'
@@ -218,8 +223,11 @@ async function verifyOffer(row:Row,ports:ReadonlyCatalog):Promise<CheckIssue|nul
     if (String((await ports.api.me()).tenantId)!==pinned.tenantId) return 'tenant'
     const courses=await ports.api.lectures(pinned.targets.map(t=>t.lectureId))
     for (const target of pinned.targets) selectLessons(courses,target.lectureId,target.firstLessonId)
+    const {name,studentPhone,guardianPhone}=original.student
+    await checkRegularLogin(ports.api,{name,studentPhone,...(guardianPhone ? {guardianPhone} : {})})
     return null
   } catch(error) {
+    if (error instanceof RegularIdentityError) return error.code==='lookup' ? 'lookup' : 'identity'
     if (error instanceof Halt && (error.issue==='course' || error.issue==='lesson')) return error.issue
     if (error instanceof DaechionError && ['ambiguous_lecture','invalid_lecture'].includes(error.code)) return 'lesson'
     return 'catalog'

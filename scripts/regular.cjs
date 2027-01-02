@@ -10,6 +10,7 @@ const {seedJanuary,rosterTargets,syncOne,requeueReview,checkRoster,missingRoster
 
 const reliability=['012_access_checks.sql','013_bill_closure.sql','014_delivery_checks.sql','015_incident_times.sql','016_recipient_verification.sql']
 const safeguards=['017_roster_writes.sql','018_lms_safeguards.sql','019_notice_holds.sql']
+const processing=['020_billing_recovery.sql','021_lms_recovery.sql','022_welcome_recovery.sql']
 const updates={
   'migrate-billing':'002_billing.sql','migrate-lms':'003_lms.sql','migrate-discord':'004_discord.sql',
   'migrate-welcome':'005_welcome.sql','migrate-recovery':'006_recovery.sql','migrate-admin-edits':'007_admin_edits.sql',
@@ -18,6 +19,7 @@ const updates={
   'migrate-alerts':'011_operational_alerts.sql',
   'migrate-reliability':reliability,
   'migrate-safeguards':safeguards,
+  'migrate-processing':processing,
 }
 
 // One operation per connection. A stop finishes the current Sheets write and
@@ -93,6 +95,13 @@ async function run(args,env,deps={}) {
       await db.query('BEGIN')
       try{
         await db.query("SET LOCAL lock_timeout='5s'")
+        if(command==='migrate-processing'){
+          const {rows:[schema]}=await db.query(`SELECT to_regclass('regular27.lms_guard') IS NOT NULL
+            AND EXISTS(SELECT FROM pg_constraint WHERE conrelid='regular27.discord_pauses'::regclass
+              AND conname='notice_hold_registration')
+            AND to_regclass('regular27.bill_actions') IS NULL AS ready`)
+          if(!schema.ready)throw Error('PROCESSING_REQUIRES_SCHEMA_019')
+        }
         if(command==='migrate-safeguards'){
           const {rows:[schema]}=await db.query(`SELECT to_regclass('regular27.recipient_checks') IS NOT NULL
             AND to_regclass('regular27.lms_bill_checks') IS NULL AS ready`)
@@ -107,7 +116,11 @@ async function run(args,env,deps={}) {
         // service can list another course. A missing role rolls back 010.
         if(command==='migrate-products')
           await db.query(readFileSync(path.resolve(__dirname,'../db/regular-ops/product-roles.sql'),'utf8'))
-        if(upgrade||command==='migrate'||command==='migrate-safeguards')
+        if(command==='migrate-processing'){
+          await db.query(readFileSync(path.resolve(__dirname,'../db/regular-ops/billing-recovery-roles.sql'),'utf8'))
+          await db.query(readFileSync(path.resolve(__dirname,'../db/regular-ops/welcome-recovery-roles.sql'),'utf8'))
+        }
+        if(upgrade||command==='migrate'||command==='migrate-safeguards'||command==='migrate-processing')
           await db.query(readFileSync(path.resolve(__dirname,'../db/regular-ops/alert-candidates.sql'),'utf8'))
         if(upgrade){
           await db.query(readFileSync(path.resolve(__dirname,'../db/regular-ops/alert-roles.sql'),'utf8'))

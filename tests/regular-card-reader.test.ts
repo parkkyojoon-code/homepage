@@ -182,6 +182,26 @@ test('연결 검수는 확정 학생 없이도 원본을 읽고 공백 행을 �
   assert.deepEqual(await check([old], student, locked), missing)
 })
 
+test('등록 전 응답의 배송지에 남은 수식과 체크박스는 올해 온라인·현강 카드 조회를 막지 않는다', async () => {
+  const old = { ...response, timestamp: '2026-11-30T23:59:59+09:00' }
+  const locked = { ...config, requirePriorResponse: true }
+  for (const value of [{formulaValue: '=TRIM(O2)'}, {boolValue: true}]) {
+    const data = (previous: Row, field = 8) => fixture([response,second,previous], (doc, step) => {
+      if (step === 2) Object.assign(doc.sheets[0].data[field].rowData[3].values[0], {userEnteredValue:value})
+    }).api
+    assert.deepEqual(await verifyCardSource(data(old),locked), {checkedColumns:10,prior:1,current:2,needsReview:0})
+    const results = await readCards(data(old),locked,[student,onsite])
+    assert.deepEqual(results.get(student.studentKey), submitted)
+    assert.deepEqual(results.get(onsite.studentKey), {status:'submitted',reason:null,shipping:'pickup'})
+    // A formula is never an authoritative timestamp, proof of prior identity,
+    // or a literal answer at the first instant of this year's intake.
+    await assert.rejects(readCards(data(old,1),config,[student]), /CARD_READ_UNCONFIRMED/)
+    await assert.rejects(readCards(data(old,3),locked,[student]), /CARD_READ_UNCONFIRMED/)
+    for (const timestamp of [null,'날짜 불명',config.startsAt])
+      await assert.rejects(readCards(data({...old,timestamp}),config,[student]), /CARD_READ_UNCONFIRMED/)
+  }
+})
+
 test('홈페이지의 새 현강 ID는 등록 반과 지역이 하나로 일치할 때만 연결한다', async () => {
   const active = { classId: 'room', mode: 'offline', campus: '대치', schedule: '토요일', enabled: true }
   const mapped = { ...config, classAnswers: { web: ['온라인 수강생'] }, campusAnswers: { 대치: ['서울 대치'] } }

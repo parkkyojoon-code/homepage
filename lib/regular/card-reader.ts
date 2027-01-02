@@ -87,6 +87,10 @@ const grid = z.object({
           userEnteredValue: z.union([
             z.strictObject({ stringValue: z.string() }),
             z.strictObject({ numberValue: z.number() }),
+            // Validate shape here and accept only literals when reading the
+            // current intake. Old form rows may have staff checkboxes/formulas.
+            z.strictObject({ formulaValue: z.string() }),
+            z.strictObject({ boolValue: z.boolean() }),
           ]).optional(),
         })).max(maxColumns).default([]),
       })).min(1).max(maxRows),
@@ -95,10 +99,13 @@ const grid = z.object({
 })
 type GridData = z.output<typeof grid>['sheets'][number]['data'][number]
 
-function cellValue(row: GridData['rowData'][number] | undefined, col = 0) {
+function cellValue(row: GridData['rowData'][number] | undefined, col = 0, historical = false) {
   const value = row?.values[col]?.userEnteredValue
   if (!value) return null
-  return 'stringValue' in value ? value.stringValue : value.numberValue
+  if ('stringValue' in value) return value.stringValue
+  if ('numberValue' in value) return value.numberValue
+  if (historical) return null // Never use a formula as proof of a prior response.
+  return unreadable()
 }
 
 function columnName(index: number) {
@@ -254,12 +261,17 @@ async function checkedSnapshot(api: SheetsApi, source: CardConfig) {
   let prior = 0, current = 0, needsReview = 0
   const length = Math.max(...Array.from(byHeader.values(), values => values.length))
   for (let i = 1; i < length; i++) {
-    const read = (key: Header) => cellValue(byHeader.get(key)?.[i])
-    const stamp = read(h.timestamp), name = read(h.name), phone = read(h.studentPhone)
-    if (stamp === null && name === null && phone === null) continue
+    const stamp = cellValue(byHeader.get(h.timestamp)?.[i])
     const when = submittedAt(stamp)
+    // Only a trustworthy literal timestamp can exempt an archived row from
+    // current cell validation. Ambiguous dates still follow the usual checks.
+    const historical = when < start
+    const name = cellValue(byHeader.get(h.name)?.[i],0,historical)
+    const phone = cellValue(byHeader.get(h.studentPhone)?.[i],0,historical)
+    if (!historical) for (const column of byHeader.values()) cellValue(column[i])
+    if (stamp === null && name === null && phone === null) continue
     if (!Number.isFinite(when) || when > Date.now() || !normalized(name) || !mobile(phone)) needsReview++
-    else if (when < start) prior++
+    else if (historical) prior++
     else current++
   }
   if (source.requirePriorResponse && !prior) unreadable()

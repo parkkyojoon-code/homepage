@@ -61,7 +61,7 @@ export default function ClosedCorrection({id,onRefresh}:{id:string;onRefresh:()=
         <label>보호자 번호 (선택)<input name="guardianPhone" type="tel" defaultValue={displayPhone(current.student.guardianPhone??'')}/></label>
         <label>확인 담당자<input name="checkedBy" required maxLength={40}/></label>
         <label>정정 사유<input name="reason" required maxLength={200}/></label>
-        <label><input type="checkbox" name="identityChecked" required/> 학생 본인과 기존 미납 종결 내역을 대조했습니다.</label>
+        <label><input type="checkbox" name="identityChecked" required/> 학생 본인과 기존 신청 종결 내역을 대조했습니다.</label>
         <button disabled={busy} type="submit">정정 내용 확인</button>
         <button disabled={busy} type="button" onClick={()=>{setCurrent(null);setMessage('')}}>닫기</button>
       </form>}

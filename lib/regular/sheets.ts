@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { setTimeout as pause } from 'node:timers/promises'
 import { appendVersion, detailHeadings, details, formula, key, literal, projected, source, sourceValues } from './roster-details'
 import type { SheetsApi } from '../daechion/sheets-publisher'
 
@@ -66,6 +67,10 @@ type Row = z.infer<typeof row>
 type Marker = { namedRangeId: string; name: string; range: { sheetId: number } }
 const monthTitle = (month: string) => month.slice(0, 4) + '년 ' + Number(month.slice(-2)) + '월'
 
+// The known source can be unhidden temporarily by an editor. Do not read
+// its contents or write while visible, and do not confuse it with a wrong ID.
+export class RosterSourceVisible extends Error {}
+
 async function request(api: SheetsApi, path: string, body?: unknown) {
   try {
     return await api.call(body ? 'POST' : 'GET', path, body)
@@ -98,8 +103,12 @@ async function read(api: SheetsApi, target: RosterTarget, month: string, headers
   if (logs.length) {
     const sheet = logs[0].properties
     const grid = sheet.gridProperties
-    if (logs.length !== 1 || sheet.sheetId !== source.sheetId || sheet.title !== source.title || !sheet.hidden ||
+    if (logs.length !== 1 || sheet.sheetId !== source.sheetId || sheet.title !== source.title ||
         !grid || grid.columnCount !== source.header.length || grid.rowCount > source.capacity || grid.rowCount < 2) return null
+    if (!sheet.hidden) {
+      if (headersOnly) return null
+      throw new RosterSourceVisible('REGULAR_ROSTER_SOURCE_VISIBLE')
+    }
     if (!headersOnly) ranges.push("'" + source.title + "'!A1:J" + grid.rowCount)
   } else if (!headersOnly && info.data.namedRanges?.some(m => m.name.startsWith('regular_log_'))) {
     return null
@@ -159,6 +168,9 @@ function markers(t: RosterTarget, e: RosterEntry) {
   const masterId = 'regular_student_' + keyPart
   return {
     master: { namedRangeId: masterId, name: masterId, range: { sheetId: t.masterGid } },
+    // Use the same unique name to fence concurrent automated and staff
+    // projections. The ID distinguishes a read-only, staff-maintained row.
+    staff: { namedRangeId: 'regular_staff_' + keyPart, name: masterId, range: { sheetId: t.masterGid } },
     month: { namedRangeId: 'regular_registration_' + e.id.replace(/-/g, '').toLowerCase(),
       name: 'regular_' + e.month.replace('-', '') + '_' + keyPart, range: { sheetId: t.monthGid } },
   }
@@ -170,10 +182,23 @@ function markerState(list: Marker[], expected: Marker) {
   return hits.length === 1 && namedRangeId === expected.namedRangeId && name === expected.name &&
     range.sheetId === expected.range.sheetId ? 'present' : 'conflict'
 }
+function masterKind(list: Marker[], gate: ReturnType<typeof markers>) {
+  const hits = list.filter(m => m.name.toLowerCase() === gate.master.name.toLowerCase() ||
+    m.namedRangeId === gate.master.namedRangeId || m.namedRangeId === gate.staff.namedRangeId)
+  if (!hits.length) return 'absent'
+  if (hits.length === 1) {
+    if (markerState(hits, gate.master) === 'present') return 'master'
+    if (markerState(hits, gate.staff) === 'present') return 'staff'
+  }
+  return 'conflict'
+}
+function anchor(marker: Marker) {
+  return { addNamedRange: { namedRange: { ...marker, range: { ...marker.range,
+    startRowIndex: 1, endRowIndex: 2, startColumnIndex: 0, endColumnIndex: 1 } } } }
+}
 function append(marker: Marker, cells: unknown[]) {
   return [
-    { addNamedRange: { namedRange: { ...marker, range: { ...marker.range,
-      startRowIndex: 1, endRowIndex: 2, startColumnIndex: 0, endColumnIndex: 1 } } } },
+    anchor(marker),
     { appendCells: { sheetId: marker.range.sheetId, rows: [{ values: cells }], fields: 'userEnteredValue' } },
   ]
 }
@@ -186,6 +211,20 @@ function matchesRosterMonth(value: Row[number], month: string) {
   const [year, monthNumber] = month.split('-').map(Number)
   const start = (index: number) => (Date.UTC(year, index, 1) - Date.UTC(1899, 11, 30)) / 86400000
   return value >= start(monthNumber - 1) && value < start(monthNumber)
+}
+
+function matchingPerson(person: Row, e: RosterEntry) {
+  return person[0] === e.studentKey && clean(person[1]) === clean(e.studentName) &&
+    matchesRosterMonth(person[4], e.month) && mobile(person[2]) === e.studentPhone &&
+    (!e.guardianPhone || mobile(person[3]) === e.guardianPhone)
+}
+
+function staffMatches(person: Row, e: RosterEntry, old?: RosterEntry) {
+  // A guardian known only to the school remains on the staff row. If a
+  // managed guardian was removed, require the same correction in the row.
+  return matchingPerson(person,e) && (!old?.guardianPhone || e.guardianPhone || !mobile(person[3])) &&
+    (!clean(person[5]) || clean(person[5]) === masterFields(e)[5]) &&
+    !person.slice(0,6).some(v => typeof v === 'boolean')
 }
 
 // Seed only the seven January identities. No card responses, addresses or financial claims.
@@ -241,6 +280,21 @@ function versions(data: NonNullable<Snapshot>, e: RosterEntry) {
 
 const headersReady = (data: NonNullable<Snapshot>) => sameValues(detailHeadings, data.monthHeader, 12)
 
+// A batch is atomic, but M:O can render a little later than its source.
+// Retry reads only if the revision already exists and only expected non-empty
+// outputs are blank. A different amount must go through conflict handling.
+function awaitingDetails(data: Snapshot, e: RosterEntry) {
+  if (!data || !headersReady(data)) return false
+  const current = versions(data,e)?.current
+  if (!current || !sameValues(sourceValues(e),current,2)) return false
+  const rows = data.monthly.filter(r => clean(r[0]).toUpperCase() === e.studentKey)
+  const m = rows[0]
+  if (rows.length !== 1 || m[0] !== e.studentKey || !sameValues(monthFields(e),m,2)) return false
+  const expected = details(e)
+  return !sameValues(expected,m,12) &&
+    expected.every((value,i) => (m[12+i] ?? '') === '' || m[12+i] === value)
+}
+
 // Only the header can ever require a fixed cell address. If M:O exist, inspect
 // their raw inputs, including formulas rendering as empty, before taking them.
 async function installHeadings(api: SheetsApi, t: RosterTarget, data: NonNullable<Snapshot>) {
@@ -268,7 +322,7 @@ async function decide(api: SheetsApi, data: Snapshot, t: RosterTarget, e: Roster
   const version = versions(data,e)
   if (!version) return 'review'
   const gate = markers(t, e)
-  const masterState = markerState(data.markers, gate.master)
+  const masterState = masterKind(data.markers, gate)
   const monthState = markerState(data.markers, gate.month)
   if (masterState === 'conflict' || monthState === 'conflict') return 'review'
   const matches = (r: Row) => clean(r[0]).toUpperCase() === e.studentKey
@@ -276,13 +330,14 @@ async function decide(api: SheetsApi, data: Snapshot, t: RosterTarget, e: Roster
   const months = data.monthly.filter(matches)
   if (people.length > 1 || months.length > 1) return 'review'
   const person = people[0]
-  if (person && (person[0] !== e.studentKey || clean(person[1]) !== clean(e.studentName) ||
-      !matchesRosterMonth(person[4], e.month) ||
-      mobile(person[2]) !== e.studentPhone || (e.guardianPhone && mobile(person[3]) !== e.guardianPhone))) return 'review'
+  if (person) {
+    const matchesEntry = masterState === 'master' ? matchingPerson(person,e) : staffMatches(person,e)
+    if (!matchesEntry) return 'review'
+  }
   if (conflicts(data.master,person,e)) return 'review'
   // Rows maintained by staff, partial results, or a moved/deleted projection
   // are never "repaired" by replacing data or appending to fill a gap.
-  if (masterState === 'present' && (!person || monthState !== 'present')) return 'review'
+  if (masterState !== 'absent' && (!person || monthState !== 'present')) return 'review'
   if (months.length || monthState === 'present') {
     const m = months[0]
     if (!person || !m || monthState !== 'present' || m[0] !== e.studentKey || clean(m[1]) !== clean(e.studentName) ||
@@ -295,8 +350,9 @@ async function decide(api: SheetsApi, data: Snapshot, t: RosterTarget, e: Roster
   if (version.current || (data.history?.length ?? 0) >= source.capacity - 1) return 'review'
   const headings = await installHeadings(api,t,data)
   if (!headings) return 'review'
+  if (person && !await originalCells(api,t,e,data.master.indexOf(person)+2,null,false,person)) return 'review'
   return [...headings, ...appendVersion(e,1,!data.history,t.masterGid),
-    ...(person ? [] : append(gate.master, newStudent(e))), ...append(gate.month, newMonth(e))]
+    ...(person ? [anchor(gate.staff)] : append(gate.master, newStudent(e))), ...append(gate.month, newMonth(e))]
 }
 
 const gridRead = z.object({
@@ -314,10 +370,17 @@ const gridRead = z.object({
 
 // Re-read the actual inputs, not just rendered values, immediately before an edit.
 // A manual formula may have the right result, but it must never be overwritten.
-async function originalCells(api:SheetsApi,t:RosterTarget,e:RosterEntry,masterRow:number,monthRow:number,legacy:boolean) {
+async function originalCells(api:SheetsApi,t:RosterTarget,e:RosterEntry,masterRow:number,monthRow:number|null,legacy:boolean,
+  staff?:Row) {
+  const masterCells = staff ? Array.from({length:6},(_,i)=>{
+    const value=staff[i]
+    return literal(value==='' || value==null || typeof value==='boolean' ? null : value)
+  }) : newStudent(e,legacy).slice(0,6)
   const rows = [
-    {sheet:t.masterGid,title:masterTitle,index:masterRow,end:'F',cells:newStudent(e,legacy).slice(0,6)},
-    {sheet:t.monthGid,title:monthTitle(e.month),index:monthRow,end:legacy&&!e.noticePhone?'G':'O',cells:newMonth(e,legacy)},
+    {sheet:t.masterGid,title:masterTitle,index:masterRow,end:'F',cells:masterCells},
+    ...(monthRow===null ? [] : [
+      {sheet:t.monthGid,title:monthTitle(e.month),index:monthRow,end:legacy&&!e.noticePhone?'G':'O',cells:newMonth(e,legacy)},
+    ]),
   ]
   const query=rows.map(r=> 'ranges='+encodeURIComponent(`'${r.title}'!A${r.index+1}:${r.end}${r.index+1}`)).join('&')
   const fields='spreadsheetId,sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredValue))))'
@@ -339,13 +402,16 @@ async function originalCells(api:SheetsApi,t:RosterTarget,e:RosterEntry,masterRo
   })
 }
 
-// Only an acknowledged, machine-created row pair may be edited. Locate each
-// independently by key because staff may have sorted the two tabs differently.
+// Locate each row independently by key. Staff-maintained master values
+// must already agree with the correction. Only append to the hidden history.
 async function editPlan(api:SheetsApi,data:Snapshot,t:RosterTarget,old:RosterEntry,next:RosterEntry) {
   if(!data || old.id!==next.id || old.studentKey!==next.studentKey || old.month!==next.month ||
     old.mode!==next.mode || old.source!==next.source || old.classLabel!==next.classLabel ||
     old.tuition!==next.tuition)return 'review'
-  for(const marker of Object.values(markers(t,next))){
+  const gate=markers(t,next)
+  const kind=masterKind(data.markers,gate)
+  if(kind==='conflict')return 'review'
+  for(const marker of kind==='absent' ? [gate.month] : [gate[kind],gate.month]){
     if(markerState(data.markers,marker)!=='present')return 'review'
     const range=data.markers.find(m=>m.namedRangeId===marker.namedRangeId)?.range
     if(!range||range.startRowIndex!==1||range.endRowIndex!==2||
@@ -360,31 +426,39 @@ async function editPlan(api:SheetsApi,data:Snapshot,t:RosterTarget,old:RosterEnt
   const version=versions(data,next)
   if(!version||((version.current || next.noticePhone) && !headersReady(data)))return 'review'
   const masterRow=data.master.indexOf(person)+2, monthRow=data.monthly.indexOf(m)+2
+  const staff=kind!=='master'
+  // Older registrations with a pre-entered master row have only a month
+  // marker. Bind these on the next verified correction, never by name alone.
+  if(staff && (!version.current || !staffMatches(person,next,old)))return 'review'
   // Atomic batch writes leave either the complete old projection or the complete
   // new one. Do not repair mixed snapshots, or append a missing row on retry.
-  const same=(e:RosterEntry)=>sameValues(masterFields(e),person,0) &&
+  const same=(e:RosterEntry)=>(staff || sameValues(masterFields(e),person,0)) &&
     sameValues(monthFields(e),m,2) && sameValues(details(e),m,12)
-  const done=same(next)
-  if(!done&&!same(old))return 'review'
+  const reflectsNext=same(next)
+  if(!reflectsNext&&!same(old))return 'review'
+  // A staff member may already have reconciled the master. A matching
+  // displayed monthly row alone does not prove the history was advanced.
+  const done=reflectsNext && (!staff || version.current && sameValues(sourceValues(next),version.current,2))
   const current=done?next:old
   // Legacy literals remain read-only. They can only be acknowledged once an
   // operator has reconciled both rows manually and all original inputs match.
   if(!version.current && !done)return 'review'
-  if(!await originalCells(api,t,current,masterRow,monthRow,!version.current))return 'review'
+  if(!await originalCells(api,t,current,masterRow,monthRow,!version.current,staff ? person : undefined))return 'review'
   if(version.current && !sameValues(sourceValues(current),version.current,2)) {
     if(sameValues(sourceValues(next),version.current,2))throw Error('REGULAR_ROSTER_READ_UNCONFIRMED')
     return 'review'
   }
-  if(m[1]!==current.studentName){
+  if(staff ? clean(m[1])!==clean(next.studentName) : m[1]!==current.studentName){
     // Recalculation of the verified lookup can lag behind B on the master tab.
     // Keep the old snapshot and retry the read without repeating the write.
     if(done && old.studentName!==next.studentName && m[1]===old.studentName)
       throw Error('REGULAR_ROSTER_READ_UNCONFIRMED')
     return 'review'
   }
-  if(done)return 'synced'
+  const bind=kind==='absent'?[anchor(gate.staff)]:[]
+  if(done)return bind.length?bind:'synced'
   if(!data.history || data.history.length>=source.capacity-1)return 'review'
-  return appendVersion(next,version.count+1,false,t.masterGid)
+  return [...bind, ...appendVersion(next,version.count+1,false,t.masterGid)]
 }
 
 /** For a confirmed registration only. The caller controls credentials, the private file and DB key allocation. */
@@ -396,7 +470,20 @@ export async function publishRoster(api: SheetsApi, target: RosterTarget, entry:
   if (!conf.success || !parsed.success || !prior.success) return 'review'
   const t = conf.data, e = parsed.data
   const inspect = async () => {
-    const data = await read(api,t,e.month)
+    let data = await read(api,t,e.month)
+    const pending = awaitingDetails(data,e) ? e
+      : prior.data && awaitingDetails(data,prior.data) ? prior.data : null
+    if (pending) {
+      for (const delay of [1500, 3000]) {
+        await pause(delay)
+        data = await read(api,t,e.month)
+        if (!awaitingDetails(data,pending)) break
+      }
+      // A stale or missing revision on the second read must never turn a
+      // previously observed write into a fresh append.
+      const latest = data && versions(data,e)?.current
+      if (!latest || !sameValues(sourceValues(pending),latest,2)) return 'review'
+    }
     return prior.data ? editPlan(api,data,t,prior.data,e) : decide(api,data,t,e)
   }
   const plan = await inspect()

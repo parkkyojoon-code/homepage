@@ -8,7 +8,7 @@ const path='/api/admin/regular/lms-safeguards'
 const formatter=new Intl.DateTimeFormat('ko-KR',{
   timeZone:'Asia/Seoul',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23',
 })
-export default function LmsSafeguards() {
+export default function LmsSafeguards({onRefresh}:{onRefresh?:()=>void}) {
   const [items,setItems]=useState<LmsBoard>([])
   const [busy,setBusy]=useState(false)
   const [failed,setFailed]=useState(false)
@@ -40,25 +40,26 @@ export default function LmsSafeguards() {
     const {id,binding,lastAction,action}=item
     const checkedBy=window.prompt('확인자 이름을 입력해 주세요.')?.trim()
     if (!checkedBy || !window.confirm(item.studentKey+' · '+item.classLabel+'\n'+
-        (action==='pause'?'대치온 계정 생성과 자동 수강 등록을 중지할까요?':
+        (action==='retry'?'수납 내역과 학생, 대치온 계정, 강의 권한을 대조하셨나요? 학생과 수납 정보를 다시 확인하고 미완료 단계만 재개합니다.':
+        action==='pause'?'대치온 계정 생성과 자동 수강 등록을 중지할까요?':
         '현재 수납 내역, 학생 정보와 수강 반을 다시 확인했나요? 앞으로 24시간 동안 대치온 자동 등록을 허용합니다.'))) return
     setBusy(true)
     try {
       const res=await fetch(path,{method:'POST',redirect:'error',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({id,binding,lastAction,action,checkedBy,confirmed:true})})
       const data=await res.json()
-      setMessage(res.ok ? item.studentKey+(action==='pause'?' 자동 등록을 중지했습니다.':' 수납을 재확인했습니다.') :
+      setMessage(res.ok ? item.studentKey+(action==='retry'?' 등록 재검사를 요청했습니다.':action==='pause'?' 자동 등록을 중지했습니다.':' 수납을 재확인했습니다.') :
         data.error??'로그인 상태를 확인해 주세요.')
     } catch {setMessage('처리 결과를 받지 못했습니다. 다시 조회해 주세요.')}
-    finally {setBusy(false);refresh(v=>v+1)}
+    finally {setBusy(false);refresh(v=>v+1);onRefresh?.()}
   }
   if(!items.length&&!failed&&!message)return null
   return <section aria-label="대치온 처리 점검">
     {failed&&<p role="alert">대치온 사전 점검과 직접 등록 대기 내역을 불러오지 못했습니다.</p>}
     {message&&<p role="status">{message}</p>}
     <details>
-      <summary>대치온 점검 · 직접 등록 대기 {items.length}건</summary>
-      <p>웹 신청은 원래 강의와 로그인 번호를 다시 확인한 뒤 청구합니다. 직접 등록은 24시간이 지나면 수납 재확인이 필요합니다. 자동 등록을 중지해도 기존 권한은 유지됩니다.</p>
+      <summary>대치온 점검 · 등록 대기 및 재개 {items.length}건</summary>
+      <p>청구 전 학생 정보가 다르면 대치온에서 계정을 대조해 주세요. 신청서가 잘못됐다면 미발송 신청을 종결한 뒤 다시 신청해 주세요. 직접 등록은 24시간이 지나면 수납 재확인이 필요합니다. 자동 등록 중지 시 기존 권한과 학생 안내는 유지됩니다.</p>
       <button type="button" disabled={busy} onClick={()=>refresh(v=>v+1)}>다시 조회</button>
       <ul>{items.map(item=><li key={item.id}>
         <strong>{item.studentKey} · {item.classLabel}</strong>
@@ -69,7 +70,7 @@ export default function LmsSafeguards() {
           {h.overdue?' · 기존 주문의 계정 생성 여부를 대조해 주세요.':' · 처리 중으로 잠시 후 다시 확인합니다.'}
         </>}</p>)}
         {item.action?<button type="button" disabled={busy||failed} onClick={()=>void change(item)}>
-          {item.action==='pause'?'자동 등록 중지':'수납 재확인 후 재개'}
+          {item.action==='retry'?'학생·수납 대조 후 등록 재개':item.action==='pause'?'자동 등록 중지':'수납 재확인 후 재개'}
         </button>:item.source==='onsite'&&<p>이미 시작된 작업은 대치온 계정과 권한을 직접 대조해 주세요.</p>}
       </li>)}</ul>
     </details>

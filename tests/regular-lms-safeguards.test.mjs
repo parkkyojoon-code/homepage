@@ -66,6 +66,7 @@ describe('청구 전 대치온 확인과 직접 등록의 안전한 중지',()=>
       CALL regular27.refresh_lms_claim_sources();`)
     assert.equal((await one('SELECT missing FROM regular27.lms_source_check')).missing,false)
     for (const name of ['worker-roles','reliability-roles','safeguard-roles']) await db.exec(sql('regular-ops/'+name+'.sql'))
+    await db.exec(sql('regular-ops/alert-candidates.sql'))
   })
   after(()=>db.close())
   beforeEach(async()=>{
@@ -213,5 +214,139 @@ describe('청구 전 대치온 확인과 직접 등록의 안전한 중지',()=>
     assert.equal((await admin(resume)).status,409)
     assert.equal((await board())[0].action,null)
     assert.deepEqual(created,[])
+  })
+  const profile=(n=1)=>({id:n,name:student(n).name,active:true,studentPhoneNumber:student(n).studentPhone,
+    parentPhoneNumber:student(n).guardianPhone,parentPhoneNumber2:null})
+  function readyForAccess() {
+    ports.access={isAvailable:()=>true,refreshSession:async()=>({refreshed:true}),
+      ensureFirstLessonAccess:async p=>{
+        await p.beforeWrite()
+        await p.recordEnrollment()
+        return {studentId:p.studentId,lectureId:p.lectureId,weeklyLectureIds:[p.weeklyLectureId],verified:true,firstVideoVerified:true}
+      }}
+  }
+  const paidWeb=async()=>{
+    await submit()
+    assert.equal(await preflight(),'ready')
+    assert.equal(await dispatch(),'sent')
+    const paidAt=new Date(Date.now()+1000).toISOString()
+    ports.payment.read=async billId=>({billId,state:'F',amountWon:10500,paidAt})
+    await db.exec('UPDATE regular27.bills SET next_check=now()')
+    assert.equal(await asRole('billing',()=>pollNextPayment(db,ports.payment,{all:true})),'paid')
+    readyForAccess()
+  }
+  for (const [label,change,issue] of [
+    ['이름 불일치',()=>[{...profile(),name:'동명이인'}],'identity'],
+    ['다른 학생과 보호자 번호 공유',()=>[profile(),profile(2)],'identity'],
+    ['학생 번호 일치·보호자 조회 누락',phone=>phone===student(1).studentPhone?[profile()]:[],'identity'],
+    ['학생 조회 실패',()=>{throw Error('network')},'lookup'],
+  ])it(label+' 시 청구 전 보류, 정상 대조 후에만 청구',async()=>{
+    await submit()
+    ports.api.students=async phone=>change(phone)
+    ports.api.student=async()=>profile()
+    assert.equal(await preflight(),'review')
+    assert.equal((await board())[0].reason,issue)
+    assert.equal((await one("SELECT problem FROM regular27.alert_candidates WHERE stage='billing'")).problem,'preflight_'+issue)
+    assert.equal(await dispatch(),'empty')
+    assert.equal(created.length+sent.length,0)
+    await db.exec('UPDATE regular27.lms_bill_checks SET next_try=now()')
+    ports.api.students=async()=>[profile()]
+    assert.equal(await preflight(),'ready')
+    assert.equal(await dispatch(),'sent')
+    assert.equal(await one("SELECT problem FROM regular27.alert_candidates WHERE stage='billing'"),undefined)
+    assert.equal(created.length,0)
+    assert.equal(sent.length,1)
+  })
+  it('24시간이 지난 웹 신청은 학생 조회를 반복하지 않고 다음 신청을 먼저 확인한다',async()=>{
+    await submit(1)
+    await db.exec("UPDATE regular27.registrations SET created_at=now()-interval '25 hours'")
+    await submit(2)
+    const lookedUp=[]
+    ports.api.students=async phone=>{lookedUp.push(phone);return []}
+    assert.equal(await preflight(),'ready')
+    assert.equal(await preflight(),'empty')
+    assert.deepEqual(lookedUp.sort(),[student(2).studentPhone,student(2).guardianPhone].sort())
+    assert.equal(await dispatch(),'sent')
+    assert.equal(await dispatch(),'empty')
+    assert.equal(sent.length,1)
+  })
+  it('수납 후 드러난 대치온 이름 불일치 정정과 재검사는 같은 신청에 한 번만 적용',async()=>{
+    await paidWeb()
+    const correct={...profile(),name:'가상학생 정정'}
+    ports.api.students=async()=>[correct]
+    ports.api.student=async()=>correct
+    assert.equal(await enroll(),'review')
+    const [before]=await board()
+    assert.equal(before.reason,'identity')
+    assert.equal(before.action,'retry')
+    const {editRegistration}=await import('../.regular-build/lib/regular/admin-edits.js')
+    await editRegistration(db,randomUUID(),{id:before.id,version:0,student:{...student(1),name:correct.name},
+      noticePhone:student(1).studentPhone,checkedBy:'검수',acknowledged:true,reason:'이름 대조 및 정정'})
+    assert.equal((await admin(action(before))).status,409)
+    const retry=action((await board())[0])
+    assert.equal((await admin(retry)).status,200)
+    assert.equal((await admin(retry)).status,409)
+    assert.equal(await enroll(),'done')
+    assert.equal(await enroll(),'empty')
+    assert.equal(created.length,0)
+    assert.equal(sent.length,1)
+    assert.equal((await one('SELECT state FROM regular27.lms_grants')).state,'done')
+  })
+  const afterFailure=async()=>{
+    await paidWeb()
+    ports.access.ensureFirstLessonAccess=async()=>{throw Error('CONTENT_SESSION_BUSY')}
+    for(let i=1;i<=5;i++){
+      assert.equal(await enroll(),i<5?'pending':'review')
+      await db.exec('UPDATE regular27.lms_jobs SET next_try=now()')
+    }
+    readyForAccess()
+  }
+  it('계정 연결 후 5회 연속 권한 변경 전 오류가 나면 동일 ID와 승인 내역을 다시 확인하고 복구',async()=>{
+    await afterFailure()
+    assert.equal(await enroll(),'done')
+    assert.equal(created.length,1)
+    assert.equal(sent.length,1)
+    assert.equal(await enroll(),'empty')
+  })
+  it('연결된 대치온 ID가 달라졌다면 재검사해도 다른 학생에게 권한을 주지 않는다',async()=>{
+    await afterFailure()
+    ports.api.students=async()=>[{...profile(),id:5}]
+    assert.equal(await enroll(),'review')
+    const [item]=await board()
+    assert.equal(item.reason,'binding')
+    assert.equal((await admin(action(item))).status,200)
+    assert.equal(await enroll(),'review')
+    assert.equal(created.length,1)
+    assert.equal((await one('SELECT state FROM regular27.lms_grants')).state,'pending')
+  })
+  it('5회 실패 후 결제가 취소됐으면 다음 조회에서 권한을 열지 않는다',async()=>{
+    await afterFailure()
+    ports.payment.read=async billId=>({billId,state:'C'})
+    assert.equal(await enroll(),'review')
+    assert.equal((await one('SELECT issue FROM regular27.lms_jobs')).issue,'payment')
+    assert.equal((await one('SELECT state FROM regular27.lms_grants')).state,'pending')
+  })
+  it('직접 등록 후 계정만 연결된 상태에서 24시간 경과 시 대조 후 재개, 결과 불명은 제외',async()=>{
+    const {onlineClass}=await adminClasses(db)
+    await confirmOnsite(db,randomUUID(),{classId:onlineClass.classId,student:student(1),checkedBy:'검수',
+      evidence:{kind:'external',reference:'검수'},manualAccess:false})
+    readyForAccess()
+    ports.access.ensureFirstLessonAccess=async()=>{throw Error('CONTENT_SESSION_BUSY')}
+    assert.equal(await enroll(),'pending')
+    await db.exec("UPDATE regular27.registrations SET confirmed_at=now()-interval '25 hours';UPDATE regular27.lms_jobs SET next_try=now()")
+    readyForAccess()
+    assert.equal(await enroll(),'empty')
+    const [item]=await board()
+    assert.equal(item.reason,'stale')
+    assert.equal(item.action,'retry')
+    assert.equal((await one("SELECT problem FROM regular27.alert_candidates WHERE stage='lms'")).problem,'stale')
+    await db.exec("UPDATE regular27.lms_grants SET state='writing',lesson_ids='[211]'")
+    assert.equal((await admin(action(item))).status,409)
+    assert.equal((await board())[0].action,null)
+    await db.exec("UPDATE regular27.lms_grants SET state='pending',lesson_ids=NULL")
+    assert.equal((await admin(action((await board())[0]))).status,200)
+    assert.equal(await enroll(),'done')
+    assert.equal(created.length,1)
+    assert.equal(sent.length,0)
   })
 })

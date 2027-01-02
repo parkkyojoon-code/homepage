@@ -94,10 +94,14 @@ export async function verifyNextBillClosure(db:LedgerClient,provider:PaymentProv
         WHERE id=$1 AND source='web' AND state='reserved' RETURNING id`,[id])
       if(rows.length!==1)throw Error('REGULAR_CLOSURE_CONFLICT')
     }
+    const waiting=outcome==='blocked' && account===job.account && observation.state==='W'
+      && observation.billId===billId && observation.amountWon===null && observation.paidAt===null
+      && observation.unpaidWaiting!==false
+      && (await db.query("SELECT to_regclass('regular27.bill_actions') IS NOT NULL AS present")).rows[0].present===true
     const {rows}=await db.query(`UPDATE regular27.bill_closures
       SET state=$3,finished_at=now(),check_token=NULL,lease_until=NULL
       WHERE request_key=$1 AND check_token=$2 AND state='queued' RETURNING request_key`,
-      [job.request_key,token,outcome])
+      [job.request_key,token,waiting?'blocked_unpaid':outcome])
     if(rows.length!==1)throw Error('REGULAR_CLOSURE_CONFLICT')
     return outcome
   })

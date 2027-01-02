@@ -10,7 +10,7 @@ const reviewText = {
   cancelled: '결제 취소 내역입니다. 미납 파기와 구분하여 기존 수납·환불 내역을 대조해 주세요.',
   destroyed: '청구서가 파기되었습니다. 수납 내역을 확인해 주세요.',
   amount: '승인 금액과 신청 금액이 다릅니다.',
-  time: '결제 승인 시각을 확인해 주세요.',
+  time: '승인 시각이 누락되었거나 맞지 않습니다. 같은 청구번호로 자동 재확인 후에도 계속 표시되면 결제선생 수납 내역과 대조해 주세요.',
   read_failed: '결제선생 조회가 지연되고 있습니다. 같은 번호로 다시 조회합니다.',
   send_unknown: '발송 응답을 확인하지 못했습니다. 재발송 없이 같은 번호로 조회합니다.',
 }
@@ -66,6 +66,22 @@ function status(row: Record<string, unknown>): Status {
 const statusColumns = `r.state, b.bill_id, b.paid_at, b.phase, b.reason, b.read_failures,
   b.reserved_at < now()-interval '1 minute' AS overdue`
 
+// Old preview databases have no guard yet. Do not turn an acknowledged
+// operator hold into an apparent "still sending" or a worker outage.
+async function waitingHolds(db:LedgerClient,ids:string[]) {
+  const holds=new Map<string,string>()
+  if (ids.length && (await db.query("SELECT to_regclass('regular27.billing_guard') IS NOT NULL AS present")).rows[0].present) {
+    const {rows}=await db.query(`SELECT g.registration_id,coalesce(g.reason,c.issue) AS reason
+      FROM regular27.billing_guard g LEFT JOIN regular27.lms_bill_checks c USING(registration_id,binding)
+      WHERE g.registration_id=ANY($1::uuid[]) AND (g.reason IS NOT NULL OR c.issue='identity')`,[ids])
+    for(const r of rows)holds.set(String(r.registration_id),r.reason==='paused' ?
+      '담당자가 청구를 보류했습니다.' : r.reason==='identity' ?
+      '청구 전 대치온 학생 정보 대조가 필요합니다. 오타가 있다면 신청을 종결하고 본인 확인 후 정정해 주세요.' :
+      '접수 후 24시간이 지났거나 정보가 바뀌어 발송 전 확인이 필요합니다.')
+  }
+  return holds
+}
+
 export async function billingBoard(db: LedgerClient) {
   const {rows} = await db.query(`SELECT ${statusColumns}, r.id, r.student_key,
       CASE WHEN r.state='closed' THEN coalesce(r.web_quote->'student'->>'name',s.name) ELSE s.name END AS name,
@@ -86,16 +102,19 @@ export async function billingBoard(db: LedgerClient) {
     LEFT JOIN regular27.bills b ON b.registration_id=r.id
     WHERE r.source='web' AND (r.web_quote->>'productId') ~ $1 ORDER BY r.created_at DESC,r.id`, [regularProductPattern])
   const closures=new Map<string,string>()
+  const holds=await waitingHolds(db,rows.filter(r=>r.state==='waiting').map(r=>String(r.id)))
   const destroyed=rows.filter(r=>r.state==='reserved' && r.phase==='review' && r.reason==='destroyed' && r.checked_at && !r.paid_at)
   if (destroyed.length && await closureAvailable(db)) {
     for (const r of destroyed) closures.set(String(r.id),'available')
     const {rows:history}=await db.query(`SELECT DISTINCT ON (registration_id) registration_id,state
       FROM regular27.bill_closures WHERE registration_id=ANY($1::uuid[])
       ORDER BY registration_id,(state<>'retry') DESC,requested_at DESC`,[[...closures.keys()]])
-    for (const row of history) closures.set(String(row.registration_id),String(row.state))
+    for (const row of history) closures.set(String(row.registration_id),
+      row.state==='blocked_unpaid' ? 'blocked' : String(row.state))
   }
   return rows.map(row => {
-    const current = status(row)
+    const held = holds.get(String(row.id))
+    const current = held ? 'review' : status(row)
     const closure=closures.get(String(row.id))
     // Alert staff when a worker missed its deadline. Never change the receipt,
     // issue another bill or treat an ordinary unpaid bill as a failed payment.
@@ -111,7 +130,7 @@ export async function billingBoard(db: LedgerClient) {
     return {studentKey:row.student_key, studentName:row.name, classLabel:row.class_label, total:row.total,
       registrationId:row.id, payerLast4:/^\d{4}$/.test(String(row.suffix)) ? row.suffix : '미확인',
       billId:row.reason==='quote' && !row.checked_at ? null : row.bill_id,
-      status:current, issue:current==='closed'?null:delay ?? issue, ...(closure ? {closure} : {}),
+      status:current, issue:current==='closed'?null:held ?? delay ?? issue, ...(closure ? {closure} : {}),
       ...(delay?{delayed:true}:{}), paidOn:row.paid_on}
   })
 }
@@ -120,7 +139,7 @@ export async function billingBoard(db: LedgerClient) {
 export async function readReceiptStatus(db: LedgerClient, key: string, snapshot: string, productId: string = operonId) {
   if (!isRegularProductId(productId) || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(key) ||
       !/^[a-f0-9]{64}$/.test(snapshot)) return null
-  const {rows:[row]} = await db.query(`SELECT ${statusColumns}, r.source
+  const {rows:[row]} = await db.query(`SELECT ${statusColumns}, r.source,r.id
     FROM regular27.requests a JOIN regular27.registrations r ON r.id=a.registration_id
     LEFT JOIN regular27.bills b ON b.registration_id=r.id
     WHERE a.request_key=$1 AND a.source='web' AND r.web_quote->>'snapshot'=$2
@@ -128,6 +147,7 @@ export async function readReceiptStatus(db: LedgerClient, key: string, snapshot:
   if (!row) return null
   if (row.source === 'onsite') return 'onsite' as const
   const state = status(row)
+  if (state==='queued' && (await waitingHolds(db,[String(row.id)])).size) return 'review' as const
   if (state === 'queued' || state === 'sending' || state === 'uncertain') return 'processing' as const
   return state
 }

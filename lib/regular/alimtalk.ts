@@ -42,6 +42,15 @@ export interface AlimtalkProvider {
   send(input:z.input<typeof message>):Promise<{accepted:boolean;messageId?:string}>
 }
 
+// Use the same reviewed fields and masking for an explicitly requested replacement.
+export function welcomeFields(name:string,mode:string,courseName:string,label:string,notionUrl:string) {
+  const letters=Array.from(name.replace(/[^\p{L}]/gu,''))
+  const studentLabel=letters.length<2?'*':letters[0]+'*'+(letters.length>2?letters.at(-1):'')
+  const prefix=courseName+' · '
+  return {kind:mode==='online'?'online' as const:'offline' as const,courseName,
+    classLabel:label.startsWith(prefix)?label.slice(prefix.length):label,studentLabel,notionUrl}
+}
+
 export function checkAlimtalkLinks(settings:z.input<typeof links>) {
   if (!links.safeParse(settings).success) throw Error('ALIMTALK_CONFIGURATION_REQUIRED')
 }

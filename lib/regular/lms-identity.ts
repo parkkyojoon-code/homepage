@@ -50,14 +50,16 @@ async function read<T>(lookup: () => Promise<T>): Promise<T> {
   }
 }
 
-async function refresh(port: StudentPort, id: number, input: StudentInput) {
+type StudentLookup = Pick<StudentPort, 'students' | 'student'>
+
+async function refresh(port: StudentLookup, id: number, input: StudentInput) {
   const profile = await read(() => port.student(id))
   if (profile?.id !== id) throw new RegularIdentityError('binding')
   verify(profile, input)
   return profile
 }
 
-async function find(port: StudentPort, input: StudentInput, knownId?: number) {
+async function find(port: StudentLookup, input: StudentInput, knownId?: number) {
   const phones = input.guardianPhone ? [input.studentPhone, input.guardianPhone] : [input.studentPhone]
   let id: number | undefined
   let missing = false
@@ -76,6 +78,12 @@ async function find(port: StudentPort, input: StudentInput, knownId?: number) {
   if (id === undefined) return null
   if (missing) throw new RegularIdentityError('identity')
   return refresh(port, id, input)
+}
+
+// Both a verified existing login and no matching login are eligible. Never
+// reserve a creation or call the write API while checking an unpaid request.
+export async function checkRegularLogin(port:StudentLookup, raw:StudentInput) {
+  await find(port,loginInput(raw))
 }
 
 export async function resolveRegularStudent(port: StudentPort, raw: StudentInput, options: IdentityOptions):

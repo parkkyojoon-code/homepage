@@ -57,6 +57,9 @@ export async function sendNextBill(db:LedgerClient, provider:BillingProvider, sc
     const ready = await db.query('SELECT singleton FROM regular27.intake WHERE singleton AND roster_imported_at IS NOT NULL FOR UPDATE')
     if (!ready.rows.length) throw Error('REGULAR_NOT_READY')
     const gated=requireGate || (await db.query("SELECT to_regclass('regular27.lms_bill_ready') IS NOT NULL AS present")).rows[0].present===true
+    // During a rolling upgrade an older schema has no way to reapprove an
+    // expired order. In that case fail closed after the same 24-hour window.
+    const guarded=gated && (await db.query("SELECT to_regclass('regular27.billing_guard') IS NOT NULL AS present")).rows[0].present===true
     const skipped:string[]=[]
     let row:Row
     for (;;) {
@@ -67,6 +70,7 @@ export async function sendNextBill(db:LedgerClient, provider:BillingProvider, sc
         AND (($2::text IS NOT NULL AND r.student_key=$2) OR r.created_at >= $3::timestamptz)
         AND ($4::uuid IS NULL OR r.id=$4)
         AND NOT (r.id=ANY($5::uuid[]))
+        ${guarded ? '' : "AND r.created_at>statement_timestamp()-interval '24 hours'"}
         ${gated ? 'AND EXISTS(SELECT FROM regular27.lms_bill_ready ok WHERE ok.registration_id=r.id)' : ''}
         AND NOT EXISTS(SELECT 1 FROM regular27.bills b WHERE b.registration_id=r.id)
       ORDER BY r.created_at,r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED`,
@@ -119,13 +123,17 @@ export async function pollNextPayment(db:LedgerClient, provider:PaymentProvider,
   const {rows:[bill]} = await db.query(`WITH due AS (
     SELECT b.registration_id,r.web_quote->>'productId' AS product_id
     FROM regular27.bills b JOIN regular27.registrations r ON r.id=b.registration_id
-    WHERE b.next_check<=now() AND b.phase IN ('waiting','uncertain','sending') AND b.paid_at IS NULL
+    WHERE ((b.next_check<=now() AND b.phase IN ('waiting','uncertain','sending'))
+      OR (b.phase='review' AND b.reason='time' AND b.read_failures<4
+        AND b.checked_at<=now()-interval '1 minute')) AND b.paid_at IS NULL
       AND r.source='web' AND r.state='reserved' AND (r.web_quote->>'productId') ~ $1
       AND ($2::text IS NULL OR r.student_key=$2)
       AND ($4::uuid IS NULL OR r.id=$4)
-    ORDER BY b.next_check,b.registration_id LIMIT 1 FOR UPDATE OF b SKIP LOCKED
+    ORDER BY coalesce(b.next_check,b.checked_at+interval '1 minute'),b.registration_id LIMIT 1 FOR UPDATE OF b SKIP LOCKED
     )
-    UPDATE regular27.bills b SET check_token=$3,next_check=now()+interval '1 minute',
+    UPDATE regular27.bills b SET check_token=$3,
+      next_check=CASE WHEN phase<>'review' THEN now()+interval '1 minute' END,
+      checked_at=CASE WHEN phase='review' THEN now() ELSE checked_at END,
       phase=CASE WHEN phase='sending' THEN 'uncertain' ELSE phase END
     FROM due WHERE b.registration_id=due.registration_id RETURNING b.registration_id,b.bill_id,b.account,due.product_id`,
     [regularProductPattern,'studentKey' in target ? target.studentKey : null,token,
@@ -138,12 +146,12 @@ export async function pollNextPayment(db:LedgerClient, provider:PaymentProvider,
   }
   const now = Date.now()
   return transaction(db,async () => {
-    const {rows:[r]} = await db.query(`SELECT b.registration_id,b.bill_id,b.reserved_at,b.read_failures,
+    const {rows:[r]} = await db.query(`SELECT b.registration_id,b.bill_id,b.reserved_at,b.read_failures,b.phase,
         r.tuition+r.textbook_fee AS total,r.section,
         r.section=r.web_quote->'section' AND coalesce(r.section->>'productId',$6)=$5 AS section_matches
       FROM regular27.bills b JOIN regular27.registrations r ON r.id=b.registration_id
       WHERE b.registration_id=$1 AND b.bill_id=$2 AND b.account=$3 AND b.check_token=$4
-        AND b.paid_at IS NULL AND b.phase IN ('waiting','uncertain')
+        AND b.paid_at IS NULL AND (b.phase IN ('waiting','uncertain') OR (b.phase='review' AND b.reason='time'))
         AND r.state='reserved' AND r.source='web' AND r.web_quote->>'productId'=$5
       FOR UPDATE OF b,r`,[bill.registration_id,bill.bill_id,bill.account,token,bill.product_id,operonId])
     if (!r) return 'stale'
@@ -155,9 +163,16 @@ export async function pollNextPayment(db:LedgerClient, provider:PaymentProvider,
       await confirmRegistration(db,String(r.registration_id),decision,now)
       await enqueueLms(db,String(r.registration_id),r.section)
       phase='paid'
+    } else if (r.phase==='review' && decision.state!=='review') {
+      // Once an approval was seen, a W or an unknown response cannot
+      // release the slot. Retry the same ID without ever sending again.
+      phase='review'
+      reason='time'
+      failures=Number(r.read_failures)+1
     } else if (decision.state === 'review') {
       phase='review'
-      reason=decision.reason
+      reason=r.phase==='review' && decision.reason==='destroyed' ? 'amount' : decision.reason
+      if (reason==='time') failures=r.phase==='review' ? Number(r.read_failures)+1 : 1
     } else if (decision.state === 'waiting') {
       phase='waiting'
       const age = now - new Date(r.reserved_at as string).getTime()

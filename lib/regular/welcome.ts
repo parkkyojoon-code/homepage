@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto'
 import {z} from 'zod'
 import type {LedgerClient} from '../daechion/ledger'
-import type {AlimtalkProvider} from './alimtalk'
+import {welcomeFields,type AlimtalkProvider} from './alimtalk'
 import {operon} from './public'
 import {automationTransaction} from '../daechion/automation-store'
 import {mintDiscordLink,requireRoster} from './discord-store'
@@ -22,14 +22,6 @@ export function welcomeSettings(settings:Settings) {
   if (!notionUrl||!sheetId?.trim()||!origin?.startsWith('https://')||origin.length>255||
       !URL.canParse(origin)||new URL(origin).origin!==origin) throw Error('INVALID_WELCOME_CONFIG')
   return {origin,sheetId,notionUrl}
-}
-
-// The student can choose a guardian or another trusted recipient. Never send
-// their full name, login details or payer information to that number.
-function maskedStudent(name:string) {
-  const letters=Array.from(name.replace(/[^\p{L}]/gu,''))
-  if (letters.length<2) return '*'
-  return letters[0]+'*'+(letters.length>2?letters.at(-1):'')
 }
 
 // Only a confirmed, unissued registration may reserve a send. Committing before
@@ -60,16 +52,11 @@ export async function runNextWelcome(db:LedgerClient,provider:AlimtalkProvider,s
       return null
     const id=String(row.id),receiptId=randomUUID()
     const {token}=await mintDiscordLink(db,id)
-    const kind=row.mode==='online'?'online' as const:'offline' as const
     await db.query(`INSERT INTO regular27.welcome_messages(registration_id,receipt_id,state)
       VALUES ($1,$2,'sending')`,[id,receiptId])
-    // The roster combines both labels. The approved templates use two separate fields.
-    const label=String(row.class_label)
-    const prefix=row.product_name ? row.product_name+' · ' : ''
-    return {receiptId,phone:String(row.notice_phone),kind,token,origin:cfg.origin,
-      courseName:String(row.product_name ?? operon.name),classLabel:label.startsWith(prefix)?label.slice(prefix.length):label,
-      studentLabel:maskedStudent(String(row.name)),
-      notionUrl:cfg.notionUrl}
+    return {receiptId,phone:String(row.notice_phone),token,origin:cfg.origin,
+      ...welcomeFields(String(row.name),String(row.mode),String(row.product_name ?? operon.name),
+        String(row.class_label),cfg.notionUrl)}
   })
   if (!job) return 'empty'
   let messageId:string|null=null

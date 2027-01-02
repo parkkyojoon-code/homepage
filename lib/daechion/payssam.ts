@@ -11,6 +11,7 @@ export interface BillingProvider {
 export type PaymentObservation = { state: 'UNKNOWN' } | {
   state: 'F' | 'W' | 'C' | 'D'; billId: string; amountWon: number | null; paidAt: string | null
   unpaidDestroyed?: boolean
+  unpaidWaiting?: boolean
 }
 export interface PaymentProvider {
   readonly accountId: string
@@ -81,16 +82,18 @@ export function payssamBillingProvider(settings: {
         const data = parsed.data
         const amount = /^\d{1,10}$/.test(data.appr_price ?? '') ? Number(data.appr_price) : null
         const validAmount = amount !== null && amount > 0 && amount <= 2147483647 ? amount : null
-        if (data.appr_state === 'F' && validAmount === null) return { state: 'UNKNOWN' }
-        if (options?.verifyDestroyed && data.appr_state === 'D') {
+        if (data.appr_state === 'F' && validAmount === null && !options?.verifyDestroyed) return { state: 'UNKNOWN' }
+        if (options?.verifyDestroyed && (data.appr_state === 'D' || data.appr_state === 'W')) {
           // D invalidates an unpaid bill. Reject contradictory approval or
           // refund evidence before normalization could hide a malformed value.
           const empty=z.literal('').nullish()
-          const unpaidDestroyed=z.object({
+          const unpaid=z.object({
             appr_price:z.string().regex(/^0*$/).nullish(),appr_dt:empty,appr_origin_dt:empty,
             appr_num:empty,appr_origin_num:empty,appr_cancel_dt:empty,appr_cash_num:empty,
           }).safeParse(raw).success
-          return {state:'D',billId,amountWon:validAmount,paidAt:null,unpaidDestroyed}
+          return data.appr_state==='D'
+            ? {state:'D',billId,amountWon:validAmount,paidAt:null,unpaidDestroyed:unpaid}
+            : {state:'W',billId,amountWon:validAmount,paidAt:null,unpaidWaiting:unpaid}
         }
         return { state: data.appr_state, billId, amountWon: validAmount, paidAt: data.appr_state === 'F' ? approvalTimestamp(data.appr_dt) : null }
       } catch { return { state: 'UNKNOWN' } }

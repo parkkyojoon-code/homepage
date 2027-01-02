@@ -38,6 +38,8 @@ const reasons: Record<Stage, Record<string,string>> = {
   paid: { paid: '홈페이지 결제 확인 완료' },
   billing: { quote: '신청 정보 또는 금액 불일치', send_unknown: '발송 결과 미확인',
     preflight_legacy:'기존 주문의 계정 생성 기록 대조 필요',preflight_quote:'청구 전 신청 내용 대조 필요',
+    preflight_identity:'청구 전 대치온 학생 이름·연락처 대조 필요',preflight_lookup:'청구 전 대치온 학생 조회 실패',
+    stale:'청구 전 24시간 경과 또는 신청 정보 변경으로 재확인 필요',
     preflight_course:'청구 전 강의 개설 상태 확인 필요',preflight_lesson:'청구 전 차시 구성 확인 필요',
     preflight_tenant:'청구 전 대치온 사업장 대조 필요',preflight_catalog:'청구 전 대치온 조회 실패' },
   payment: {

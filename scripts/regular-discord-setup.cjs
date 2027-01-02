@@ -13,7 +13,8 @@ const {saveInitialDraft,addDraftCampus,readDraft,summary}=require('./regular-ope
 
 const migrations=['001_initial','002_billing','003_lms','004_discord','005_welcome','006_recovery','007_admin_edits','008_manual_lms','009_external_paid','010_products','011_operational_alerts',
       '012_access_checks','013_bill_closure','014_delivery_checks','015_incident_times','016_recipient_verification',
-      '017_roster_writes','018_lms_safeguards','019_notice_holds']
+      '017_roster_writes','018_lms_safeguards','019_notice_holds',
+      '020_billing_recovery','021_lms_recovery','022_welcome_recovery']
 const role='regular27_discord'
 const safe=new Set(['INVALID_TARGET','UNSAFE_SETUP','EXISTING_SCHEMA_OR_ROLE','INVALID_INITIAL_ROSTER',
   'DRAFT_MAPPING','DRAFT_NOT_EMPTY_OR_NOT_READY','DRAFT_MISMATCH','INVALID_DRAFT','DRAFT_EXPIRED','DRAFT_CAMPUS_EXISTS',

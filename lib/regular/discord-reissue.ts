@@ -1,7 +1,8 @@
 import {createHash, randomBytes, randomUUID} from 'node:crypto'
 import {automationTransaction as transaction} from '../daechion/automation-store'
 import type {LedgerClient} from '../daechion/ledger'
-import type {AlimtalkProvider} from './alimtalk'
+import {welcomeFields,type AlimtalkProvider} from './alimtalk'
+import {safeNotionUrl} from './welcome-links'
 import {operon} from './public'
 import {parseStudent} from './policy'
 import {rosterVersion} from './welcome-readiness'
@@ -73,7 +74,7 @@ async function recipient(db:LedgerClient,receipt:string) {
   return row && row.recipient_hash===recipientHash(receipt,row) ? row : null
 }
 
-async function claim(db:LedgerClient) {
+async function claim(db:LedgerClient,notionUrl?:string) {
   const {rows:[job]}=await db.query<{receipt_id:string}>(`SELECT q.receipt_id
     FROM regular27.discord_reissues q JOIN regular27.discord_links d USING(registration_id)
     WHERE q.state='queued' ORDER BY q.requested_at,q.receipt_id LIMIT 1 FOR UPDATE OF d SKIP LOCKED`)
@@ -89,27 +90,42 @@ async function claim(db:LedgerClient) {
       WHERE receipt_id=$1 AND state='queued'`,[receiptId])
     return 'cancelled'
   }
-  return {receiptId,phone:target.noticePhone,courseName:target.product_name ?? operon.name}
+  const courseName=target.product_name ?? operon.name
+  const basic={receiptId,phone:target.noticePhone}
+  // The parent link is locked. An earlier full replacement without a final
+  // outcome cannot authorize a second full send. Old schemas are link-only.
+  if((await db.query("SELECT to_regclass('regular27.welcome_recovery') IS NOT NULL AS ready")).rows[0].ready){
+    const {rows:[need]}=await db.query<{mode:string;label:string}>(`SELECT r.mode,r.class_label AS label
+      FROM regular27.welcome_recovery w JOIN regular27.registrations r ON r.id=w.registration_id
+      WHERE w.registration_id=$1 AND w.state='needed'`,[target.registration_id])
+    if(need){
+      const guide=safeNotionUrl(notionUrl)
+      if(!guide)throw Error('REGULAR_GUIDE_REQUIRED')
+      await db.query('UPDATE regular27.discord_reissues SET includes_welcome=true WHERE receipt_id=$1',[receiptId])
+      return {...basic,...welcomeFields(target.name,need.mode,courseName,need.label,guide)}
+    }
+  }
+  return {...basic,courseName,kind:'reissue' as const}
 }
 
 // The worker commits a one-shot reservation before calling SOLAPI. A crash or
 // uncertain response cannot trigger an automatic retry or burn the current link.
 export async function runNextReissue(db:LedgerClient,provider:AlimtalkProvider,
-  settings:Settings & {origin:string}):Promise<Outcome> {
+  settings:Settings & {origin:string;notionUrl?:string}):Promise<Outcome> {
   const {sheetId,origin}=settings
   if (!origin?.startsWith('https://') || origin.length>255 || !URL.canParse(origin) ||
       new URL(origin).origin!==origin) throw Error('INVALID_REISSUE_CONFIG')
   await rosterVersion(db,sheetId)
   await db.query(`UPDATE regular27.discord_reissues SET state='review',finished_at=now()
     WHERE state='sending' AND reserved_at<=now()-interval '2 minutes'`)
-  const job=await transaction(db,()=>claim(db))
+  const job=await transaction(db,()=>claim(db,settings.notionUrl))
   if (!job) return 'empty'
   if (job==='cancelled') return job
 
   const token=randomBytes(32).toString('base64url')
   let messageId:string|null=null
   try {
-    const result=await provider.send({...job,kind:'reissue',origin,token})
+    const result=await provider.send({...job,origin,token})
     if (result.accepted===true && typeof result.messageId==='string' &&
         /^[A-Za-z0-9_-]{1,120}$/.test(result.messageId)) messageId=result.messageId
   } catch { /* Provider diagnostics can include the private link and phone. */ }

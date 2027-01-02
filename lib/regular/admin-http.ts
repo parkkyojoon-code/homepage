@@ -133,7 +133,10 @@ export async function regularAdmin(request:Request,ports:AdminPorts) {
 const linkRequest=z.strictObject({
   registrationId:z.uuidv4(),studentKey:z.string().regex(/^R27-\d{3,10}$/),reissue:z.boolean(),
 })
-const recheckRequest=linkRequest.omit({reissue:true}).extend({recheck:z.literal(true)})
+const recheckRequest=z.union([
+  linkRequest.omit({reissue:true}).extend({recheck:z.literal(true)}),
+  linkRequest.omit({reissue:true}).extend({resumeSetup:z.literal(true)}),
+])
 const pauseRequest=linkRequest.omit({reissue:true}).extend({paused:z.boolean(),beforeIssue:z.literal(true).optional()})
 
 export async function regularDiscordAdmin(request:Request,ports:AdminPorts) {
@@ -151,7 +154,7 @@ export async function regularDiscordAdmin(request:Request,ports:AdminPorts) {
       if(recheck.success){
         await ports.run(async db=>{
           await requireRoster(db,ports.discordSheet)
-          await recheckDiscordRoom(db,recheck.data.registrationId,recheck.data.studentKey)
+          await recheckDiscordRoom(db,recheck.data.registrationId,recheck.data.studentKey,'resumeSetup' in recheck.data)
         })
         return json({recheck:true})
       }

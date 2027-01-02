@@ -2,12 +2,19 @@ import { automationTransaction as transaction } from '../daechion/automation-sto
 import type { LedgerClient } from '../daechion/ledger'
 import { DiscordFlowError } from './discord-contract'
 
+// Distinguish read-only reconciliation from explicitly authorizing a first
+// setup. Never clear a write fence, reset an identity or re-issue an invite.
+const reviewable=`d.state='review' AND d.lease IS NULL AND d.discord_id IS NOT NULL
+  AND d.guild_id IS NOT NULL AND d.role_id IS NOT NULL AND d.category_id IS NOT NULL`
+const existingRoom='(d.room_id IS NOT NULL OR d.room_started)'
+const unfinishedSetup=`d.room_id IS NULL AND NOT d.room_started
+  AND d.failures>=4 AND d.issue IN ('network','room')`
+
 export async function withRecoveryBoard(db:LedgerClient,rows:Record<string,unknown>[]) {
   const result=await db.query(`SELECT e.registration_id,p.paused_at IS NOT NULL AS paused,
     d.registration_id IS NULL AS before_issue,
-    (d.state='review' AND p.paused_at IS NULL AND d.discord_id IS NOT NULL
-      AND d.guild_id IS NOT NULL AND d.role_id IS NOT NULL AND d.category_id IS NOT NULL
-      AND (d.room_id IS NOT NULL OR d.room_started)) AS can_recheck,
+    (p.paused_at IS NULL AND ${reviewable} AND ${existingRoom}) AS can_recheck,
+    (p.paused_at IS NULL AND ${reviewable} AND ${unfinishedSetup}) AS can_resume_setup,
     CASE WHEN q.state='sending' AND q.reserved_at<=now()-interval '2 minutes' THEN 'review'
       WHEN q.state='queued' AND q.requested_at<=now()-interval '5 minutes' THEN 'cancelled'
       ELSE q.state END AS status,q.requested_at
@@ -22,20 +29,21 @@ export async function withRecoveryBoard(db:LedgerClient,rows:Record<string,unkno
     return {...row,recovery:{paused:info.paused,status:info.status,
       ...(info.before_issue===true && {beforeIssue:true}),
       ...(info.can_recheck===true && {canRecheck:true}),
+      ...(info.can_resume_setup===true && {canResumeSetup:true}),
       at:info.requested_at?new Date(String(info.requested_at)).toISOString():null}}
   })
 }
 
 // A stored room pins verification to that exact ID. When its create response
 // was lost, room_started fences off *both* role and room writes in provision().
-export async function recheckDiscordRoom(db:LedgerClient,id:string,key:string){
+// The setup action preserves role_started. If Discord no longer shows the
+// existing role the worker stops rather than issuing the same role again.
+export async function recheckDiscordRoom(db:LedgerClient,id:string,key:string,resumeSetup=false){
   const {rows}=await db.query(`UPDATE regular27.discord_links d
     SET state='checking',next_try=now(),failures=0,invite_requested=false,issue=NULL
     FROM regular27.discord_eligible e
     WHERE e.registration_id=d.registration_id AND e.registration_id=$1 AND e.student_key=$2
-      AND d.state='review' AND d.lease IS NULL AND d.discord_id IS NOT NULL
-      AND d.guild_id IS NOT NULL AND d.role_id IS NOT NULL AND d.category_id IS NOT NULL
-      AND (d.room_id IS NOT NULL OR d.room_started)
+      AND ${reviewable} AND ${resumeSetup?unfinishedSetup:existingRoom}
     RETURNING d.registration_id`,[id,key])
   if(!rows.length)throw new DiscordFlowError('conflict')
 }

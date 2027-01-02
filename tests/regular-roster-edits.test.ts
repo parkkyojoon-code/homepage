@@ -153,6 +153,95 @@ test('수납액과 수납 상태의 일괄 쓰기에 실패하면 둘 다 그대
   assert.equal(f.writes.length,1)
 })
 
+test('같은 학생의 수기 전체 명단을 보존하고 수납액과 안내 번호를 월별 명단에만 자동 반영한다',async()=>{
+  const f=fixture()
+  const initial={...before,paid:true,noticePhone:entry.studentPhone}
+  const prior=[entry.studentKey,entry.studentName,'010-0000-0008','010-0000-0028','2027년 1월',
+    '별도 수납','있음','','완료','연결','입력됨','담당자 메모']
+  f.all.push([...prior])
+  assert.equal(await f.publish(initial),'synced')
+  assert.ok(f.ranges.some(m=>m.namedRangeId==='regular_staff_R27_008' && m.name==='regular_student_R27_008'))
+  const next={...initial,paidAmount:439000,paidOn:'2027-01-03',noticePhone:'01000005555'}
+  f.all.splice(1,0,['R27-003','다른 학생','01000000003'])
+  f.flags.lostReply=true
+  await assert.rejects(edit(f,next,initial),/WRITE_UNCONFIRMED/)
+  f.flags.lostReply=false
+  assert.equal(await edit(f,next,initial),'synced')
+  assert.deepEqual(f.all[2],prior)
+  assert.deepEqual(f.month[1].slice(12),[next.noticePhone,next.paidAmount,next.paidOn])
+  assert.equal(f.history.length,3)
+  assert.equal(f.writes.length,2)
+  assert.ok(f.writes.flat().every(change=>change.appendCells?.sheetId!==target.masterGid &&
+    change.updateCells?.start?.sheetId!==target.masterGid))
+})
+
+test('수기 행의 정보가 바뀌면 담당자 대조 후 월별 반영을 재개하고 과거 표식 누락도 복구한다',async()=>{
+  for(const legacy of [false,true]){
+    const f=fixture()
+    const initial={...before,noticePhone:entry.studentPhone}
+    const next={...initial,studentPhone:'01000005555',paid:true,paidAmount:439000,paidOn:'2027-01-03'}
+    const prior=[entry.studentKey,entry.studentName,entry.studentPhone,entry.guardianPhone!,'2027년 1월','명단 확인']
+    f.all.push([...prior])
+    assert.equal(await f.publish(initial),'synced')
+    if(legacy)f.ranges.splice(f.ranges.findIndex(m=>m.namedRangeId.startsWith('regular_staff_')),1)
+    assert.equal(await edit(f,next,initial),'review')
+    assert.deepEqual(f.all[1],prior)
+    f.all[1][5]='별도 수납'
+    assert.equal(await edit(f,next,initial),'review')
+    f.all[1][2]=next.studentPhone
+    if(legacy){
+      // Even if the rendered row already matches, the verified source must
+      // also advance. Keep the monthly formulas intact in this simulation.
+      f.month[1][6]='확인'
+      f.month[1][13]=next.paidAmount
+      f.month[1][14]=next.paidOn
+    }
+    assert.equal(await edit(f,next,initial),'synced')
+    assert.equal(await edit(f,next,initial),'synced')
+    assert.equal(f.writes.length,2)
+    assert.equal(f.history[2][3],next.studentPhone)
+    assert.deepEqual(f.month[1].slice(12),[next.noticePhone,next.paidAmount,next.paidOn])
+    assert.equal(f.ranges.filter(m=>m.namedRangeId==='regular_staff_R27_008').length,1)
+  }
+})
+
+test('수기 학생 행을 연결할 때 수식·중복·변경된 수기 등록 근거를 신뢰하지 않는다',async()=>{
+  for(const change of [
+    (f:Book)=>{f.inputs.set(f.all[1],[{},{},{userEnteredValue:{formulaValue:'=B2'}}])},
+    (f:Book)=>{f.all.push([...f.all[1]])},
+    (f:Book)=>{f.all[1][5]='별도 수납'},
+  ]){
+    const f=fixture()
+    f.all.push([entry.studentKey,entry.studentName,entry.studentPhone,entry.guardianPhone!,'2027년 1월','명단 확인'])
+    change(f)
+    assert.equal(await f.publish(before),'review')
+    assert.equal(f.writes.length,0)
+  }
+  const f=await inserted()
+  f.ranges.splice(f.ranges.findIndex(m=>m.namedRangeId.startsWith('regular_student_')),1)
+  assert.equal(await edit(f,{...before,noticePhone:entry.studentPhone}),'review')
+  assert.equal(f.writes.length,1)
+})
+
+test('첫 기록 뒤 수납액이 계속 비어 있으면 제한된 조회만 재시도하고 중복 기록 없이 확인을 요청한다',async()=>{
+  const f=fixture()
+  const paid={...before,paid:true,noticePhone:entry.studentPhone,paidAmount:439000,paidOn:'2027-01-03'}
+  let reads=0
+  const api={async call(...args:Parameters<typeof f.api.call>){
+    const result=await f.api.call(...args)
+    if(args[1].includes('values:batchGet') && f.history.length){
+      reads++
+      const ranges=result.valueRanges as {values:(number|string)[][]}[]
+      ranges[1].values[1][13]=''
+    }
+    return result
+  }}
+  assert.equal(await publishRoster(api,target,paid),'review')
+  assert.equal(reads,3)
+  assert.equal(await f.publish(paid),'synced')
+  assert.equal(f.writes.length,1)
+})
+
 test('자동 기록 원본이나 수납 상세 수식이 손상되면 정정하지 않는다',async()=>{
   for (const alter of [
     (f:Book)=>{f.history.splice(1,1)},
