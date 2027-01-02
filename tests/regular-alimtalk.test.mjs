@@ -18,6 +18,12 @@ const notice={
 const record={statusCode:'2000',messageId:'accepted-1',customFields:{pkjmathReceiptId:notice.receiptId}}
 const success={groupInfo:{count:{registeredSuccess:1,registeredFailed:0}},messageList:[record]}
 
+test('버튼에 들어갈 노션 주소가 100자를 초과하면 솔라피 호출 전 중단한다',()=>{
+  const url=guide.replace('guide-', 'g'.repeat(60)+'-')
+  assert.ok(url.length>100)
+  assert.throws(()=>solapiAlimtalkProvider({...settings,notionUrl:url}),/CONFIGURATION_REQUIRED/)
+})
+
 test('정규반 알림톡 3종은 지정된 번호와 템플릿만 사용하고 문자 대체 발송을 막는다',async()=>{
   for (const origin of [live,qa]) for (const kind of ['online','offline','reissue']) {
     const requests=[]
@@ -34,12 +40,13 @@ test('정규반 알림톡 3종은 지정된 번호와 템플릿만 사용하고 
     assert.match(init.headers.Authorization,/^HMAC-SHA256 apiKey=fixture, date=\S+, salt=[a-f0-9]{32}, signature=[a-f0-9]{64}$/)
     const variables={
       '#{강의명}':notice.courseName,'#{유효시간}':'48',
-      '#{연결주소}':new URL(origin).hostname+'/regular/discord#link='+notice.token,
+      '#{연결주소}':new URL(origin).hostname+(origin===qa?'/d#':'/regular/discord#link=')+notice.token,
     }
     if (kind!=='reissue') Object.assign(variables,{
       '#{학생명}':notice.studentLabel,'#{수강반}':notice.classLabel,
       '#{안내주소}':guide.slice(8),'#{수강주소}':'parkkyojoon.daechion.com',
     })
+    for(const [k,value] of Object.entries(variables))if(k.endsWith('주소}'))assert.ok(('https://'+value).length<=100)
     assert.deepEqual(JSON.parse(init.body),{
       messages:[{type:'ATA',to:notice.phone,customFields:record.customFields,
         kakaoOptions:{pfId:settings.pfId,templateId:settings.templates[kind],disableSms:true,variables}}],

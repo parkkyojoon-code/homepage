@@ -4,9 +4,11 @@ import {safeNotionUrl} from './welcome-links'
 
 // SOLAPI web-link buttons include the literal "https://" before each variable.
 // No message may choose a different host or Notion page from the verified web app.
-const origin=z.string().refine(value=>value==='https://pkjmath.com'||
-  value==='https://regular27-link-check-production.up.railway.app')
-const notionUrl=z.string().transform(value=>safeNotionUrl(value)??'').pipe(z.string().min(1).max(300))
+const preview='https://regular27-link-check-production.up.railway.app'
+const origin=z.string().refine(value=>value==='https://pkjmath.com'||value===preview)
+// SOLAPI 1048 counts the complete resolved button URL, including https://.
+const buttonLimit=100
+const notionUrl=z.string().transform(value=>safeNotionUrl(value)??'').pipe(z.string().min(1).max(buttonLimit))
 const links=z.object({origin,notionUrl})
 const withoutScheme=(url:string)=>url.slice('https://'.length)
 const validHours='48'
@@ -47,7 +49,7 @@ export function checkAlimtalkLinks(settings:z.input<typeof links>) {
 function variables(input:z.output<typeof message>) {
   const shared={
     '#{강의명}':input.courseName,'#{유효시간}':validHours,
-    '#{연결주소}':withoutScheme(input.origin)+'/regular/discord#link='+input.token,
+    '#{연결주소}':withoutScheme(input.origin)+(input.origin===preview?'/d#':'/regular/discord#link=')+input.token,
   }
   if (input.kind==='reissue') return shared
   return {
@@ -69,6 +71,9 @@ export function solapiAlimtalkProvider(settings:z.input<typeof config> & {fetche
       if (!parsed.success || parsed.data.origin!==origin) return {accepted:false}
       if (parsed.data.kind!=='reissue' && parsed.data.notionUrl!==checked.data.notionUrl) return {accepted:false}
       const {receiptId,phone,kind}=parsed.data
+        const fields=variables(parsed.data)
+        if(Object.entries(fields).some(([key,value])=>key.endsWith('주소}') && ('https://'+value).length>buttonLimit))
+          return {accepted:false}
       const date=new Date().toISOString(),salt=randomBytes(16).toString('hex')
       const signature=createHmac('sha256',apiSecret).update(date+salt).digest('hex')
       const response=await request('https://api.solapi.com/messages/v4/send-many/detail',{
@@ -77,7 +82,7 @@ export function solapiAlimtalkProvider(settings:z.input<typeof config> & {fetche
           Authorization:`HMAC-SHA256 apiKey=${apiKey}, date=${date}, salt=${salt}, signature=${signature}`},
         body:JSON.stringify({
           messages:[{type:'ATA',to:phone,customFields:{pkjmathReceiptId:receiptId},
-            kakaoOptions:{pfId,templateId:templates[kind],disableSms:true,variables:variables(parsed.data)}}],
+            kakaoOptions:{pfId,templateId:templates[kind],disableSms:true,variables:fields}}],
           showMessageList:true,allowDuplicates:false,strict:true,
         }),
       })

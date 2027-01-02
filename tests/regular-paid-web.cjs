@@ -16,6 +16,28 @@ const clientId='100000000000000012'
 const student={name:'가상학생',studentPhone:'01000000123'}
 let stage='bootstrap'
 
+async function checkCompactLink(){
+  const html=await new Promise((resolve,reject)=>{
+    require('node:http').get({host:'127.0.0.1',port:8080,path:'/d',headers:{host:domain},
+      signal:AbortSignal.timeout(5000)},res=>{
+      let s=''
+      res.on('data',b=>{s+=b})
+      res.on('end',()=>resolve({s,headers:res.headers,status:res.statusCode}))
+    }).on('error',reject)
+  })
+  assert.equal(html.status,200)
+  assert.equal(html.headers['referrer-policy'],'no-referrer')
+  assert.match(html.headers['cache-control'],/no-store/)
+  const [,nonce,code]=html.s.match(/<script nonce="([^"]+)">([^<]+)<\/script>/)
+  assert.ok(html.headers['content-security-policy'].includes("'nonce-"+nonce+"'"))
+  const token='a-_'.repeat(14)+'1'
+  for(const hash of ['#'+token,'','#'+token+'a','#'+token.slice(1),'#link='+token]){
+    let out
+    require('node:vm').runInNewContext(code,{location:{hash,replace:v=>{out=v}}},{timeout:1000})
+    assert.equal(out,'/regular/discord#link='+(hash==='#'+token?token:''))
+  }
+}
+
 async function exercise(db,web) {
   stage='checkout'
   const pin={tenantId:'qa-academy',title:'[검수 전용] 오페론',lectureId:'101',first:'201',second:'202'}
@@ -43,8 +65,9 @@ async function exercise(db,web) {
       assert.deepEqual([type,to,kakao.templateId,kakao.disableSms],
         ['ATA',student.studentPhone,tokens.length?'qa-reissue':'qa-online',true])
       const link=new URL('https://'+kakao.variables['#{연결주소}'])
-      assert.equal(link.origin+link.pathname+link.search,origin+'/regular/discord')
-      const token=new URLSearchParams(link.hash.slice(1)).get('link')
+      assert.equal(link.origin+link.pathname+link.search,origin+'/d')
+      assert.equal(link.href.length,100)
+      const token=link.hash.slice(1)
       assert.ok(token && !tokens.includes(token))
       tokens.push(token)
       return Response.json({groupInfo:{count:{registeredSuccess:1,registeredFailed:0}},
@@ -130,6 +153,8 @@ async function main(){
     process.env.REGULAR27_SHEET_ID=qa.sheet
     server=await listen()
     if(!server.listening)await once(server,'listening')
+    stage='compact-link'
+    await checkCompactLink()
     await exercise({query:db.query.bind(db),exec:sql=>db.query(sql)},localRequest(domain,8080))
     console.log('PAID_WEB_VERIFIED')
   }finally{

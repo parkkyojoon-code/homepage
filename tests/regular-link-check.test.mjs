@@ -53,6 +53,9 @@ it('검수 웹은 고정된 소켓과 공개 경로만 사용한다',()=>{
     for (const method of ['GET','POST','PATCH']) assert.equal(allowed(method,path),false)
   }
   assert.equal(allowed('GET','/regular/discord?auth=failed'),true)
+  assert.equal(allowed('GET','/d'),true)
+  assert.equal(allowed('GET','/d?link=anything'),false)
+  assert.equal(allowed('POST','/d'),false)
   assert.equal(allowed('GET','/_next/static/chunks/01234.js'),true)
   assert.equal(allowed('GET','/api/regular/discord/callback?code=test'),true)
   assert.equal(allowed('POST','/api/regular/discord'),true)

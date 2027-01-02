@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-require-imports -- Disposable Railway service. */
 'use strict'
 const {createServer,request}=require('node:http')
+const {randomBytes}=require('node:crypto')
 
 // Strip dispatch credentials in the web process before loading application
 // modules. The separate operator process retains its own environment.
@@ -19,7 +20,7 @@ function allowed(method,url) {
   const path=url.split('?')[0]
   if (method==='POST') return path==='/api/regular/discord' || path==='/api/regular/discord/reissue'
   if (method!=='GET' && method!=='HEAD') return false
-  return path==='/regular/discord' || path==='/api/regular/discord/callback' ||
+  return url==='/d' || path==='/regular/discord' || path==='/api/regular/discord/callback' ||
     /^\/_next\/static\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_.~-]+\.(?:js|css|woff2?)$/.test(path)
 }
 
@@ -56,6 +57,19 @@ async function checkWeb(env) {
   })
 }
 
+// The token remains in the fragment, entirely outside HTTP requests and logs.
+// An absent or malformed fragment deliberately triggers recovery, not session reuse.
+function compactLink(res) {
+  const nonce=randomBytes(18).toString('base64')
+  res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'private, no-store',
+    'Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff',
+    'Content-Security-Policy':"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'nonce-"+nonce+"'"})
+  res.end('<!doctype html><html lang="ko"><meta charset="utf-8"><title>디스코드 연결</title>'+
+    '<noscript>연결하려면 자바스크립트를 허용해 주세요.</noscript><script nonce="'+nonce+'">'+
+    'const hash=location.hash;location.replace("/regular/discord#link="+(/^#[A-Za-z0-9_-]{43}$/.test(hash)?hash.slice(1):""))'+
+    '</script></html>')
+}
+
 async function listen() {
   const host=process.env.RAILWAY_PUBLIC_DOMAIN
   const port=Number(process.env.PORT||8080)
@@ -67,6 +81,7 @@ async function listen() {
     if (req.url==='/health' && req.method==='GET') return res.writeHead(200).end('ok')
     if (req.headers.host!==host || !allowed(req.method,req.url) || req.headers['next-action'])
       return res.writeHead(404).end()
+    if (req.url==='/d') return compactLink(res)
     try { await handle(req,res) }
     catch {
       if (!res.headersSent) res.writeHead(500)

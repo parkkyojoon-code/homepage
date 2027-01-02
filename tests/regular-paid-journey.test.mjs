@@ -123,10 +123,11 @@ test('오페론 1,200원 검수용 한 건으로 결제부터 알림톡 링크, 
   const [{type,to,kakaoOptions:kakao}]=messages
   assert.deepEqual([type,to,kakao.templateId,kakao.disableSms],['ATA',student.studentPhone,'qa-online',true])
   const link=new URL('https://'+kakao.variables['#{연결주소}'])
-  assert.equal(link.origin+link.pathname,origin+'/regular/discord')
+  assert.equal(link.origin+link.pathname+link.search,origin+'/d')
+  assert.equal(link.href.length,100)
   assert.equal('https://'+kakao.variables['#{안내주소}'],notionUrl)
   assert.equal(kakao.variables['#{수강주소}'],'parkkyojoon.daechion.com')
-  const token=new URLSearchParams(link.hash.slice(1)).get('link')
+  const token=link.hash.slice(1)
   const endpoint=origin+'/api/regular/discord'
   const cookies=[]
   async function post(action,fields={}){
