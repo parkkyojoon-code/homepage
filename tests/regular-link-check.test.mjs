@@ -5,6 +5,20 @@ import { allowed, localRequest, prepareWebEnvironment } from '../workers/regular
 import { operate } from '../workers/regular/link-check/operator.cjs'
 
 const env={RAILWAY_SERVICE_NAME:'regular27-link-check',RAILWAY_PUBLIC_DOMAIN:'example-check.up.railway.app'}
+it('실결제 검수는 전용 웹과 전용 DB로만 연결하고 현장등록과 학생 확정을 차단한다',async()=>{
+  const pinned={...env,REGULAR27_LINK_PAID_MODE:'paid',REGULAR27_LINK_DB_PASSWORD:'a'.repeat(64),
+    REGULAR27_LINK_DB_PIN:'B'.repeat(64),REGULAR27_WELCOME_GUIDE_REVIEWED:'true',
+    RAILWAY_SERVICE_ID:'080e2db7-96cf-4810-a0ae-98d90e99b889',RAILWAY_PROJECT_ID:'75da712b-20f4-43f2-a63f-83983335ec97',
+    RAILWAY_ENVIRONMENT_ID:'f147765c-61a7-4cf6-a871-04572a020ef7',
+    RAILWAY_PUBLIC_DOMAIN:'regular27-link-check-production.up.railway.app'}
+  for(const key of Object.keys(pinned))assert.throws(()=>settings({...pinned,[key]:'wrong'}))
+  const cfg=settings({...pinned,REGULAR27_DISCORD_LOGIN_ONLY:'false',DAECHION_DATABASE_URL:'unexpected'})
+  assert.equal(cfg.REGULAR27_SHEET_ID,'isolated-operon-payment-qa-only')
+  assert.equal(cfg.REGULAR27_DISCORD_LOGIN_ONLY,'true')
+  assert.match(cfg.DAECHION_DATABASE_URL,/^postgresql:\/\/operon_link_reader:.*@postgres\.railway\.internal:5432\/operon_link_checkout_qa\?sslmode=verify-ca&/)
+  for(const command of ['prepare','send-welcome','send-reissue'])
+    await assert.rejects(operate(null,command,pinned),/LINK_CHECK_REFUSED/)
+})
 it('자체 점검은 다른 호스트와 로그인 콜백, 관리자 경로로 요청을 보내지 않는다',async()=>{
   const post=localRequest(env.RAILWAY_PUBLIC_DOMAIN,8080)
   const origin='https://'+env.RAILWAY_PUBLIC_DOMAIN

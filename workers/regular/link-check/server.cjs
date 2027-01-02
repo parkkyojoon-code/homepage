@@ -75,13 +75,23 @@ async function listen() {
   }).listen(port,'0.0.0.0',()=>console.log('LINK_CHECK_WEB_READY'))
 }
 if (require.main===module) {
-  prepareWebEnvironment(process.env)
-  listen().then(async server=>{
+  async function start(){
+    const paid=require('./paid.cjs')
+    const mode=paid.mode(process.env)
+    await paid.probe(process.env)
+    if (mode==='probe') {
+      createServer((req,res)=>res.writeHead(req.url==='/health'?200:503).end()).listen(Number(process.env.PORT||8080),'0.0.0.0')
+      return
+    }
+    prepareWebEnvironment(process.env)
+    delete process.env.REGULAR27_LINK_DB_PASSWORD
+    const server=await listen()
     if (!server.listening) await require('node:events').once(server,'listening')
     if (process.env.REGULAR27_WELCOME_GUIDE_REVIEWED==='true') {
       await checkWeb(process.env)
       console.log('LINK_CHECK_WELCOME_REISSUE_READY')
     }
-  }).catch(()=>{console.error('LINK_CHECK_WEB_FAILED');process.exit(1)})
+  }
+  start().catch(()=>{console.error('LINK_CHECK_WEB_FAILED');process.exit(1)})
 }
 module.exports={allowed,prepareWebEnvironment,listen,localRequest}

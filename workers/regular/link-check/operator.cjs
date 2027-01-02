@@ -8,6 +8,7 @@ const {run}=require('../../../scripts/regular-followup.cjs')
 // Run only from a private container shell. Neither build, startup, HTTP nor
 // re-deployment invokes this entrypoint. One PG session serializes both sends.
 async function operate(db,command,env,dispatch=run) {
+  if(require('./paid.cjs').mode(env)!=='socket')throw Error('LINK_CHECK_REFUSED')
   const cfg={...env,...settings(env)}
   if (command==='prepare') {
     await seed(db,{name:env.REGULAR27_QA_NAME,studentPhone:env.REGULAR27_QA_PHONE})

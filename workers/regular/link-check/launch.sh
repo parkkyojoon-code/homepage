@@ -8,6 +8,10 @@ if [ -n "${DATABASE_URL:-}${DAECHION_DATABASE_URL:-}${LECTURES_DATABASE_URL:-}" 
   exit 1
 fi
 unset PGDATABASE PGHOSTADDR PGSERVICE PGSERVICEFILE PGPASSWORD PGPASSFILE PGOPTIONS PGSSLMODE PGUSER PGPORT PGHOST PGDATA
+if [ -n "${REGULAR27_LINK_PAID_MODE:-}${REGULAR27_LINK_DB_PASSWORD:-}" ]; then
+  # Paid preview has its own persistent DB and no onsite operator or automatic sends.
+  exec node /app/workers/regular/link-check/server.cjs
+fi
 export PGHOST=/tmp PGPORT=5432 PGUSER=postgres PGDATABASE=regular27_link_check
 export DAECHION_DATABASE_URL='postgresql://postgres@localhost:5432/regular27_link_check?host=%2Ftmp'
 data="$(mktemp -d /tmp/regular27-link.XXXXXXXX)"
